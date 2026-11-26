@@ -1,6 +1,7 @@
 //! What the two halves share, and the constructors.
 
 use core::{
+  mem,
   num::NonZeroUsize,
   panic::AssertUnwindSafe,
   task::{Poll, Waker},
@@ -15,6 +16,7 @@ use crate::{
   options::{LaneOptions, Malformed, Options},
   policy::{DefaultPolicy, Policy},
   receiver::Receiver,
+  reentry,
   remaining::{Remaining, free},
   reserves::Reserves,
   ring::Ring,
@@ -131,6 +133,17 @@ impl<T, S> LaneState<T, S> {
   }
 }
 
+/// A permit's unit while its commit runs: given back when dropped, as on a refused push or an
+/// unwind out of the policy's `stamp`, and forgotten once the push claims its position, where the
+/// unit becomes the item's room.
+struct Refund<'a, T, S>(&'a LaneState<T, S>);
+
+impl<T, S> Drop for Refund<'_, T, S> {
+  fn drop(&mut self) {
+    wake(self.0.release());
+  }
+}
+
 pub(crate) struct Shared<T, L: Lane, Y: Policy<L>> {
   lanes: PerLane<LaneState<T, Y::Stamp>, L>,
   /// Each index's lane, read once at the construction: the receiving side never calls back into
@@ -198,6 +211,12 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     self.lanes.at(index)
   }
 
+  /// The channel's address: the name the re-entry marker knows it by.
+  #[inline]
+  pub(crate) fn address(&self) -> usize {
+    core::ptr::from_ref(self).addr()
+  }
+
   /// The lane at `index`, as read at the construction.
   #[inline]
   pub(crate) fn name(&self, index: usize) -> L {
@@ -222,16 +241,20 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   }
 
   /// Commits `item` through a permit of lane `index`, or hands it back where the lane closed after
-  /// the permit was granted; the permit's room is let go then.
+  /// the permit was granted; the permit's room is let go then, and also where the policy's `stamp`
+  /// unwinds before the commit.
   pub(crate) fn commit(&self, index: usize, item: T) -> Result<(), T> {
     let state = self.lane_at(index);
+    let refund = Refund(state);
     match state.ring.push(item, || self.policy.stamp()) {
       Ok(_) => {
+        // The unit is the item's room now, and the receiver's waker runs after this.
+        mem::forget(refund);
         wake(state.arrivals.wake_one());
         Ok(())
       }
       Err(item) => {
-        wake(state.release());
+        drop(refund);
         Err(item)
       }
     }
@@ -388,6 +411,9 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     self.shut(&mut wakers);
     let mut ahead = Vec::new();
     if let Some(choice) = &self.choice {
+      // A receive in progress holds a `Receiver`, so no policy can drop the last one from inside
+      // a choice of this channel; the refusal stands guard all the same.
+      reentry::refuse(self.address(), "dropped the last receiver");
       let mut choice = lock(choice);
       for (index, slot) in choice.ahead.iter_mut().enumerate() {
         if let Some(popped) = slot.take() {
