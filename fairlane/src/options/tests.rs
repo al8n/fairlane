@@ -146,6 +146,16 @@ fn check_refuses_no_lanes() {
 }
 
 #[test]
+fn check_refuses_more_lanes_than_a_channel_holds() {
+  use crate::testing::Wide;
+
+  let options = Options::<Wide<257>>::from_fn(|_| LaneOptions::new(cap(1)));
+  assert_eq!(options.check(), Err(Malformed::TooManyLanes));
+  let options = Options::<Wide<256>>::from_fn(|_| LaneOptions::new(cap(1)));
+  assert_eq!(options.check(), Ok(()));
+}
+
+#[test]
 fn check_refuses_indices_that_do_not_round_trip() {
   let options = Options::<Folded>::from_fn(|_| LaneOptions::new(cap(1)));
   assert_eq!(options.check(), Err(Malformed::Indices(1)));
@@ -187,6 +197,11 @@ fn malformed_says_which_lane() {
     Malformed::NoLanes.to_string(),
     "the lane vocabulary has no lane"
   );
+  assert_eq!(
+    Malformed::TooManyLanes.to_string(),
+    format!("the lane vocabulary has more than {MAX_LANES} lanes, the most a channel has")
+  );
+  assert_eq!(MAX_LANES, 256, "the number the docs write out");
 }
 
 /// Not under miri: they reach no `unsafe` of this crate, and serde_json's own error path trips
@@ -204,6 +219,26 @@ mod serde_tests {
     let json = serde_json::to_string(&express).unwrap();
     assert_eq!(json, r#"{"capacity":8,"express":true}"#);
     assert_eq!(serde_json::from_str::<LaneOptions>(&json).unwrap(), express);
+  }
+
+  /// A format that is not self-describing, which reads a struct by position, round-trips every
+  /// presence of `express` and whole options.
+  #[test]
+  fn serde_round_trips_a_binary_format() {
+    let plain = LaneOptions::new(cap(8));
+    for options in [plain, plain.with_express(true), plain.with_express(false)] {
+      let bytes = postcard::to_allocvec(&options).unwrap();
+      assert_eq!(
+        postcard::from_bytes::<LaneOptions>(&bytes).unwrap(),
+        options
+      );
+    }
+    let options = tiers().with_lane(Tier::Batch, LaneOptions::new(cap(9)).with_express(false));
+    let bytes = postcard::to_allocvec(&options).unwrap();
+    assert_eq!(
+      postcard::from_bytes::<Options<Tier>>(&bytes).unwrap(),
+      options
+    );
   }
 
   #[test]

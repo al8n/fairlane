@@ -1,6 +1,7 @@
 //! What the two halves share, and the constructors.
 
 use core::{
+  any::Any,
   mem,
   num::NonZeroUsize,
   panic::AssertUnwindSafe,
@@ -19,12 +20,12 @@ use crate::{
   reentry,
   remaining::{Remaining, free},
   reserves::Reserves,
-  ring::Ring,
+  ring::{Refused, Ring},
   sender::Sender,
   snapshot::{Reading, Snapshot},
-  sync::{Arc, AtomicBool, AtomicUsize, Mutex, Ordering, lock},
+  sync::{Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering, lock},
   waiters::{Key, State, Waiters},
-  wake::{Wakes, wake, wake_all},
+  wake::{Wakes, dispose, wake, wake_all},
 };
 
 /// A channel of several lanes, with the default policy: a count and a time, whichever comes first
@@ -32,8 +33,8 @@ use crate::{
 ///
 /// # Errors
 ///
-/// [`Malformed`], by name: no lane; a [`Lane`] whose indices do not round-trip; an express lane
-/// behind one that is not; a capacity that cannot be held as a ring.
+/// [`Malformed`], by name: no lane, or more than 256; a [`Lane`] whose indices do not round-trip;
+/// an express lane behind one that is not; a capacity that cannot be held as a ring.
 ///
 /// ```
 /// use core::num::NonZeroUsize;
@@ -62,6 +63,8 @@ use crate::{
 pub fn channel<T, L: Lane>(
   options: Options<L>,
 ) -> Result<Halves<T, L, DefaultPolicy<L>>, Malformed> {
+  // The lane count first: the default policy keeps numbers per lane.
+  Options::<L>::check_count()?;
   pair(&options, DefaultPolicy::default())
 }
 
@@ -119,8 +122,16 @@ pub(crate) struct LaneState<T, S> {
   pub(crate) reserves: Reserves,
   pub(crate) arrivals: Arrivals,
   pub(crate) capacity: usize,
+  /// Whether the receiving side pops this lane's oldest item ahead, to read its stamp: a lane
+  /// that is not express, of a channel of two lanes or more, under a policy whose stamp is not
+  /// zero-sized.
+  pub(crate) lookahead: bool,
   /// 1 while the choice lock holds this lane's oldest item, popped to read its stamp; 0 else.
   pub(crate) ahead: AtomicUsize,
+  /// On a lane with a lookahead, every item taken out: the snapshot's `received`, stored by the
+  /// holder of the choice lock and by the last receiver's drain. On a lane without one, that is
+  /// the ring's head.
+  pub(crate) taken: AtomicU64,
 }
 
 impl<T, S> LaneState<T, S> {
@@ -145,7 +156,9 @@ impl<T, S> Drop for Refund<'_, T, S> {
 }
 
 pub(crate) struct Shared<T, L: Lane, Y: Policy<L>> {
-  lanes: PerLane<LaneState<T, Y::Stamp>, L>,
+  /// One state per lane, by index, on the heap: a channel of many lanes is built without an array
+  /// of lane states on the stack.
+  lanes: Box<[LaneState<T, Y::Stamp>]>,
   /// Each index's lane, read once at the construction: the receiving side never calls back into
   /// `Lane` to name an item's lane.
   names: PerLane<L, L>,
@@ -168,24 +181,35 @@ pub(crate) struct Shared<T, L: Lane, Y: Policy<L>> {
 impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   fn new(options: &Options<L>, policy: Y) -> Result<Self, Malformed> {
     options.check()?;
-    let lanes = lane_count::<L>() >= 2;
+    let count = lane_count::<L>();
+    let lanes = count >= 2;
     let express = PerLane::from_array(Array::from_fn(|index| options.is_express_at(index)));
-    let states = Array::try_from_fn(|index| {
-      let capacity = options.lane_at(index).capacity().get();
-      // A stamp matters only to the policy, which never sees an express lane, nor the one lane
-      // of a channel of one.
-      let stamped = lanes && !*express.at(index);
-      Ok(LaneState {
-        ring: Ring::new(capacity, stamped).ok_or(Malformed::Capacity(index))?,
-        remaining: Remaining::new(capacity),
+    // A stamp matters only to the policy, which never sees an express lane, nor the one lane of a
+    // channel of one.
+    let stamped = |index: usize| lanes && !*express.at(index);
+    let capacity = |index: usize| options.lane_at(index).capacity().get();
+    // Every ring's layout is checked before the first ring is allocated, so a lane that cannot be
+    // held is refused with nothing built.
+    if let Some(index) =
+      (0..count).find(|&index| !Ring::<T, Y::Stamp>::fits(capacity(index), stamped(index)))
+    {
+      return Err(Malformed::Capacity(index));
+    }
+    let mut states = Vec::with_capacity(count);
+    for index in 0..count {
+      states.push(LaneState {
+        ring: Ring::new(capacity(index), stamped(index)).ok_or(Malformed::Capacity(index))?,
+        remaining: Remaining::new(capacity(index)),
         reserves: Reserves::new(),
         arrivals: Arrivals::new(),
-        capacity,
+        capacity: capacity(index),
+        lookahead: stamped(index) && size_of::<Y::Stamp>() != 0,
         ahead: AtomicUsize::new(0),
-      })
-    })?;
+        taken: AtomicU64::new(0),
+      });
+    }
     Ok(Self {
-      lanes: PerLane::from_array(states),
+      lanes: states.into_boxed_slice(),
       names: PerLane::from_fn(|lane| lane),
       express,
       choice: lanes.then(|| Mutex::new(Choice::new())),
@@ -208,7 +232,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
 
   #[inline]
   pub(crate) fn lane_at(&self, index: usize) -> &LaneState<T, Y::Stamp> {
-    self.lanes.at(index)
+    &self.lanes[index]
   }
 
   /// The channel's address: the name the re-entry marker knows it by.
@@ -241,8 +265,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   }
 
   /// Commits `item` through a permit of lane `index`, or hands it back where the lane closed after
-  /// the permit was granted; the permit's room is let go then, and also where the policy's `stamp`
-  /// unwinds before the commit.
+  /// the permit was granted, or has spent its positions; the permit's room is let go then, and
+  /// also where the policy's `stamp` unwinds before the commit.
   pub(crate) fn commit(&self, index: usize, item: T) -> Result<(), T> {
     let state = self.lane_at(index);
     let refund = Refund(state);
@@ -253,11 +277,30 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         wake(state.arrivals.wake_one());
         Ok(())
       }
-      Err(item) => {
+      Err(Refused::Closed(item)) => {
+        drop(refund);
+        Err(item)
+      }
+      Err(Refused::Exhausted(item)) => {
+        // Closed before the refund, so that the room lands on a closed lane and grants nobody.
+        self.close_lane(index);
         drop(refund);
         Err(item)
       }
     }
+  }
+
+  /// Closes lane `index` alone, its ring's positions spent: its room, the reserves in its line and
+  /// the receivers in its line, as a close does each lane. The ring is marked already, and the
+  /// channel stays open. Every push that finds the lane so runs it, so the lane's waiters never
+  /// wait on the thread that spent its last position.
+  fn close_lane(&self, index: usize) {
+    let state = self.lane_at(index);
+    let mut wakers = Vec::new();
+    state.reserves.close(&state.remaining, &mut wakers);
+    state.ring.close();
+    state.arrivals.close(&mut wakers);
+    wake_all(wakers);
   }
 
   /// Closes every lane, in index order: its room first, so that no reserve is granted, then its
@@ -280,11 +323,11 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// wakers go onto `wakers`.
   fn shut(&self, wakers: &mut Vec<Waker>) -> bool {
     let first = !self.closing.swap(true, Ordering::SeqCst);
-    for state in self.lanes.as_slice() {
+    for state in self.lanes.iter() {
       state.reserves.close(&state.remaining, wakers);
       state.ring.close();
     }
-    for state in self.lanes.as_slice() {
+    for state in self.lanes.iter() {
       state.arrivals.close(wakers);
     }
     // `Release`, after every mark: a thread that reads the flag set (`Acquire`) sees every lane
@@ -362,12 +405,21 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
 
   pub(crate) fn snapshot(&self) -> Snapshot<L> {
     let readings = Array::from_fn(|index| {
-      let state = self.lanes.at(index);
-      // An item the choice lock holds ahead is still queued: popped from the ring, not taken.
-      let ahead = state.ahead.load(Ordering::Relaxed) as u64;
-      let received = state.ring.received().saturating_sub(ahead);
+      let state = &self.lanes[index];
+      // One reading each. An item the choice lock holds ahead is popped and not taken, so a lane
+      // with a lookahead counts its takes apart: its head moves at the pop, and `head - ahead`
+      // would rise and fall again across one move into the lookahead.
+      let received = if state.lookahead {
+        state.taken.load(Ordering::Relaxed)
+      } else {
+        state.ring.received()
+      };
       let committed = state.ring.committed();
-      let queued = usize::try_from(committed.saturating_sub(received)).unwrap_or(usize::MAX);
+      // Derived from two readings: received first, so that the difference is never below what
+      // was queued at the second; clamped to what the lane can hold.
+      let queued = usize::try_from(committed.saturating_sub(received))
+        .unwrap_or(usize::MAX)
+        .min(state.capacity);
       let remaining = free(state.remaining.load());
       Reading {
         queued,
@@ -417,25 +469,42 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       let mut choice = lock(choice);
       for (index, slot) in choice.ahead.iter_mut().enumerate() {
         if let Some(popped) = slot.take() {
-          self.lanes.at(index).ahead.store(0, Ordering::Relaxed);
+          let state = &self.lanes[index];
+          state.ahead.store(0, Ordering::Relaxed);
+          state.taken.store(popped.ordinal + 1, Ordering::Relaxed);
           ahead.push((index, popped.item));
         }
       }
     }
     // Each item is dropped after the choice lock is let go, under its own catch. The close has
     // emptied every line, so a room given back here grants no reserve.
+    let mut payloads = Vec::new();
     for (index, item) in ahead {
-      wakers.extend(self.lanes.at(index).release());
-      let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(item)));
+      wakers.extend(self.lanes[index].release());
+      contain(item, &mut payloads);
     }
-    for state in self.lanes.as_slice() {
+    for state in self.lanes.iter() {
       while let Some(popped) = state.ring.pop() {
+        if state.lookahead {
+          state.taken.store(popped.ordinal + 1, Ordering::Relaxed);
+        }
         wakers.extend(state.release());
-        let item = popped.item;
-        let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(item)));
+        contain(popped.item, &mut payloads);
       }
     }
+    // The panics are disposed of once both drains are done: a payload whose own drop panics
+    // then stops no drain.
+    for payload in payloads {
+      dispose(payload);
+    }
     wake_all(wakers);
+  }
+}
+
+/// Drops `item` under its own catch, keeping the panic of a destructor that panics in `payloads`.
+fn contain<T>(item: T, payloads: &mut Vec<Box<dyn Any + Send>>) {
+  if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(move || drop(item))) {
+    payloads.push(payload);
   }
 }
 

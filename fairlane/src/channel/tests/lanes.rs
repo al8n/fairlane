@@ -350,3 +350,95 @@ fn a_single_receive_asks_the_policy_once() {
     "the panic took no item"
   );
 }
+
+/// A lane whose positions are spent closes alone. The send that finds it so gets its item back,
+/// a later reserve of the lane resolves `Closed`, and the channel and its other lanes stay open.
+#[test]
+fn a_lane_closes_alone_at_its_last_position() {
+  use crate::ring::LAST;
+
+  let (tx, rx) = channel_with::<u32, Three, _>(three(1, false), Strict).unwrap();
+  tx.shared().lane_at(1).ring.skip_to(LAST);
+  tx.try_send(Three::B, 1).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut waiting = tx.reserve(Three::B);
+  assert!(poll_with(&mut waiting, &waker).is_pending());
+  assert_eq!(rx.try_recv().unwrap().unwrap().ordinal(), LAST);
+  assert!(probe.take(), "the room went to the waiting reserve");
+  let Poll::Ready(Ok(permit)) = poll_with(&mut waiting, &waker) else {
+    panic!("the waiting reserve holds the room");
+  };
+  assert_eq!(
+    permit.send(2),
+    Err(SendError(2)),
+    "every position of B is spent"
+  );
+
+  let mut late = tx.reserve(Three::B);
+  assert!(matches!(
+    poll_with(&mut late, &waker),
+    Poll::Ready(Err(Closed))
+  ));
+  assert_eq!(tx.try_send(Three::B, 3), Err(TrySendError::Closed(3)));
+  assert!(!tx.is_closed(), "the channel stays open");
+  tx.try_send(Three::C, 4).unwrap();
+  assert_eq!(rx.try_recv().unwrap().unwrap().lane(), Three::C);
+  let mut batch = Vec::new();
+  assert_eq!(
+    rx.try_recv_many(&mut batch, Quota::up_to(1).lanes(Three::B..=Three::B)),
+    Err(RecvManyError::Ended),
+    "lane B is closed and empty"
+  );
+}
+
+/// A hand-written vocabulary of more lanes than a channel holds is refused by name, by both
+/// constructors of a channel of several lanes.
+#[test]
+fn more_lanes_than_a_channel_holds_are_refused() {
+  use crate::testing::Wide;
+
+  let options = || Options::<Wide<257>>::from_fn(|_| LaneOptions::new(cap(1)));
+  assert_eq!(
+    channel::<u32, Wide<257>>(options()).unwrap_err(),
+    Malformed::TooManyLanes
+  );
+  assert_eq!(
+    channel_with::<u32, Wide<257>, _>(options(), Strict).unwrap_err(),
+    Malformed::TooManyLanes
+  );
+}
+
+/// The most lanes a channel holds, built and used on a thread with a 256 KiB stack: a receive
+/// under the default policy with several lanes in view, a waiting reserve, and a snapshot, each
+/// keep their per-lane readings on that stack.
+#[test]
+fn the_most_lanes_fit_a_small_stack() {
+  use crate::testing::Wide;
+
+  std::thread::Builder::new()
+    .stack_size(256 * 1024)
+    .spawn(|| {
+      let options = Options::<Wide<256>>::from_fn(|_| LaneOptions::new(cap(1)));
+      let (tx, rx) = channel::<u32, Wide<256>>(options).unwrap();
+      tx.try_send(Wide(255), 1).unwrap();
+      tx.try_send(Wide(254), 2).unwrap();
+      tx.try_send(Wide(0), 3).unwrap();
+      let (probe, waker) = Probe::new();
+      let mut waiting = tx.reserve(Wide(0));
+      assert!(poll_with(&mut waiting, &waker).is_pending());
+      assert_eq!(tx.snapshot().senders_waiting(Wide(0)), 1);
+      let mut batch = Vec::new();
+      assert_eq!(rx.try_recv_many(&mut batch, 3), Ok(3));
+      assert!(
+        probe.take(),
+        "the room of lane 0 went to its waiting reserve"
+      );
+      assert!(matches!(
+        poll_with(&mut waiting, &waker),
+        Poll::Ready(Ok(_))
+      ));
+    })
+    .unwrap()
+    .join()
+    .unwrap();
+}
