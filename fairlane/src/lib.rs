@@ -11,7 +11,6 @@
 #![cfg_attr(docsrs, allow(unused_attributes))]
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
-#![cfg_attr(not(test), allow(dead_code))]
 
 #[cfg(all(loom, not(feature = "loom")))]
 compile_error!("`--cfg loom` builds fairlane on loom, which needs fairlane's `loom` feature");
@@ -21,7 +20,7 @@ compile_error!(
   "fairlane needs 64-bit atomics: a ring position, which is an item's ordinal, is an `AtomicU64`"
 );
 
-pub use channel::bounded;
+pub use channel::{bounded, channel, channel_with};
 #[cfg(feature = "test-util")]
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
 pub use clock::ManualClock;
