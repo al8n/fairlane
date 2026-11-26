@@ -2,10 +2,18 @@
 //! the like. The channel may answer wrongly for such a caller, but it never writes to a lane it
 //! holds no room in, and loses no item and no room.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::{
+  panic::AssertUnwindSafe,
+  sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::panic::catch_unwind;
 
 use super::*;
-use crate::{Strict, lane::Lane};
+use crate::{
+  LaneView, Policy, Strict,
+  lane::Lane,
+  testing::{Faults, Three},
+};
 
 /// A lane whose `index` answers from a switch: it passes the round trip at construction and
 /// changes its answer later.
@@ -71,4 +79,250 @@ fn a_permit_keeps_the_lane_it_reserved() {
     (received.lane(), received.ordinal(), received.into_item()),
     (Fickle::A, 0, 7)
   );
+}
+
+/// A stamp policy whose `stamp` panics while armed, and counts its calls.
+#[derive(Default)]
+struct Stamping {
+  armed: AtomicBool,
+  stamps: AtomicUsize,
+}
+
+impl Policy<Three> for Stamping {
+  type Stamp = u64;
+
+  fn stamp(&self) -> u64 {
+    self.stamps.fetch_add(1, Ordering::SeqCst);
+    if self.armed.load(Ordering::SeqCst) {
+      panic!("a stamp that panics");
+    }
+    0
+  }
+
+  fn owed(&self, _: &LaneView<Three, u64>) -> Option<Three> {
+    None
+  }
+}
+
+fn stamped() -> (Sender<u32, Three, Stamping>, Receiver<u32, Three, Stamping>) {
+  let options = Options::from_fn(|_| LaneOptions::new(cap(1)));
+  channel_with(options, Stamping::default()).unwrap()
+}
+
+/// A `stamp` that panics during a permit's send gives the permit's room back: nothing was
+/// committed, and the lane's one unit is free again.
+#[test]
+fn a_stamp_that_panics_gives_the_room_back() {
+  let (tx, _rx) = stamped();
+  let permit = tx.try_reserve(Three::B).unwrap();
+  tx.policy().armed.store(true, Ordering::SeqCst);
+  let sent = catch_unwind(AssertUnwindSafe(move || permit.send(1)));
+  tx.policy().armed.store(false, Ordering::SeqCst);
+  assert!(sent.is_err(), "the stamp panicked");
+  let snapshot = tx.snapshot();
+  assert_eq!(
+    (snapshot.queued(Three::B), snapshot.remaining(Three::B)),
+    (0, 1)
+  );
+  assert!(tx.try_reserve(Three::B).is_ok());
+}
+
+/// A permit sent after the channel closed hands its item back without calling `stamp`.
+#[test]
+fn a_send_after_the_close_calls_no_stamp() {
+  let (tx, _rx) = stamped();
+  let permit = tx.try_reserve(Three::B).unwrap();
+  assert!(tx.close());
+  tx.policy().armed.store(true, Ordering::SeqCst);
+  assert_eq!(permit.send(5), Err(SendError(5)));
+  assert_eq!(tx.policy().stamps.load(Ordering::SeqCst), 0);
+}
+
+/// A lane whose `==` panics.
+#[derive(Debug, Clone, Copy)]
+enum Touchy {
+  A,
+  B,
+}
+
+impl PartialEq for Touchy {
+  fn eq(&self, _: &Self) -> bool {
+    panic!("a lane's `==` panics")
+  }
+}
+
+impl Eq for Touchy {}
+
+impl Lane for Touchy {
+  type N = typenum::U2;
+
+  fn index(self) -> usize {
+    self as usize
+  }
+
+  fn from_index(index: usize) -> Option<Self> {
+    [Self::A, Self::B].get(index).copied()
+  }
+
+  fn as_str(self) -> &'static str {
+    match self {
+      Self::A => "a",
+      Self::B => "b",
+    }
+  }
+}
+
+/// With two lanes in view, a receive's choice and its passed-over counts compare no lanes: a lane
+/// whose `==` panics costs no item and no room.
+#[test]
+fn a_receive_never_compares_lanes() {
+  let options = Options::from_fn(|_| LaneOptions::new(cap(2)));
+  let (tx, rx) = channel_with::<u32, Touchy, Strict>(options, Strict).unwrap();
+  tx.try_send(Touchy::B, 1).unwrap();
+  tx.try_send(Touchy::A, 2).unwrap();
+  let mut batch = Vec::new();
+  assert_eq!(rx.try_recv_many(&mut batch, 2), Ok(2));
+  let items: Vec<u32> = batch.iter().map(|received| *received.item()).collect();
+  assert_eq!(items, [2, 1]);
+  let snapshot = tx.snapshot();
+  assert_eq!(
+    (snapshot.remaining(Touchy::A), snapshot.remaining(Touchy::B)),
+    (2, 2)
+  );
+}
+
+/// On a channel of one lane, the reserve granted an item's room is woken only once the item is in
+/// the caller's batch: a waker that panics there costs no item, and the grant stands.
+#[test]
+fn a_waker_that_panics_costs_a_batch_no_item() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 7).unwrap();
+  let faults = StdArc::new(Faults::default());
+  let faulty = faults.waker();
+  let mut waiting = tx.reserve(Single);
+  assert!(poll_with(&mut waiting, &faulty).is_pending());
+
+  faults.wake_panics.store(true, SeqCst);
+  let mut batch = Vec::new();
+  let unwound = catch_unwind(AssertUnwindSafe(|| rx.try_recv_many(&mut batch, 1)));
+  faults.wake_panics.store(false, SeqCst);
+  assert!(unwound.is_err(), "the granted reserve's waker panicked");
+  let items: Vec<u32> = batch.iter().map(|received| *received.item()).collect();
+  assert_eq!(items, [7], "the item is the caller's");
+  assert!(
+    matches!(poll_with(&mut waiting, &faulty), Poll::Ready(Ok(_))),
+    "the grant stands"
+  );
+}
+
+/// What a re-entrant policy does inside `owed`.
+#[derive(Debug, Clone, Copy)]
+enum Call {
+  Nothing,
+  Receive,
+  WaitForRoom,
+}
+
+/// A policy that calls back into its own channel from `owed`, through handles it is given.
+struct Reentrant {
+  call: std::sync::Mutex<Call>,
+  rx: std::sync::Mutex<Option<Receiver<u32, Three, Reentrant>>>,
+  tx: std::sync::Mutex<Option<Sender<u32, Three, Reentrant>>>,
+}
+
+impl Policy<Three> for Reentrant {
+  type Stamp = ();
+
+  fn stamp(&self) {}
+
+  fn owed(&self, _: &LaneView<Three, ()>) -> Option<Three> {
+    let call = *self.call.lock().unwrap();
+    match call {
+      Call::Nothing => {}
+      Call::Receive => {
+        let rx = self.rx.lock().unwrap().clone().unwrap();
+        let _ = rx.try_recv();
+      }
+      Call::WaitForRoom => {
+        let tx = self.tx.lock().unwrap().clone().unwrap();
+        let _ = tx.send_blocking(Three::C, 9);
+      }
+    }
+    None
+  }
+}
+
+/// A channel whose policy holds its own handles, with lanes B and C full: two lanes in view, so
+/// every receive asks the policy.
+fn reentrant(
+  call: Call,
+) -> (
+  Sender<u32, Three, Reentrant>,
+  Receiver<u32, Three, Reentrant>,
+) {
+  let options = Options::from_fn(|_| LaneOptions::new(cap(1)));
+  let policy = Reentrant {
+    call: std::sync::Mutex::new(Call::Nothing),
+    rx: std::sync::Mutex::new(None),
+    tx: std::sync::Mutex::new(None),
+  };
+  let (tx, rx) = channel_with(options, policy).unwrap();
+  *rx.policy().rx.lock().unwrap() = Some(rx.clone());
+  *tx.policy().tx.lock().unwrap() = Some(tx.clone());
+  tx.try_send(Three::B, 1).unwrap();
+  tx.try_send(Three::C, 2).unwrap();
+  *tx.policy().call.lock().unwrap() = call;
+  (tx, rx)
+}
+
+/// The policy's own handles go, so that the channel is not kept alive by itself.
+fn release(tx: &Sender<u32, Three, Reentrant>) {
+  tx.policy().rx.lock().unwrap().take();
+  tx.policy().tx.lock().unwrap().take();
+}
+
+fn message(payload: Box<dyn core::any::Any + Send>) -> String {
+  payload
+    .downcast::<String>()
+    .map(|message| *message)
+    .unwrap_or_default()
+}
+
+/// A policy that receives from its own channel inside a choice is refused by name. The receive
+/// unwinds with nothing lost, and the same thread receives again afterwards: the marker went with
+/// the unwind.
+#[test]
+fn a_policy_that_receives_from_its_channel_is_refused() {
+  let (tx, rx) = reentrant(Call::Receive);
+  let refused = catch_unwind(AssertUnwindSafe(|| rx.try_recv())).unwrap_err();
+  assert!(message(refused).contains("received on the channel it serves"));
+  *tx.policy().call.lock().unwrap() = Call::Nothing;
+  let snapshot = tx.snapshot();
+  assert_eq!(
+    (snapshot.queued(Three::B), snapshot.queued(Three::C)),
+    (1, 1)
+  );
+  assert_eq!(rx.try_recv().unwrap().unwrap().lane(), Three::B);
+  release(&tx);
+}
+
+/// A policy that waits for room in its own channel, inside a choice, is refused by name instead of
+/// parking for ever, and the receive unwinds with no room lost.
+#[test]
+fn a_policy_that_waits_for_room_in_its_channel_is_refused() {
+  let (tx, rx) = reentrant(Call::WaitForRoom);
+  let refused = catch_unwind(AssertUnwindSafe(|| rx.try_recv())).unwrap_err();
+  assert!(message(refused).contains("waited for room on the channel it serves"));
+  *tx.policy().call.lock().unwrap() = Call::Nothing;
+  let snapshot = tx.snapshot();
+  assert_eq!(
+    (
+      snapshot.queued(Three::C),
+      snapshot.remaining(Three::C),
+      snapshot.senders_waiting(Three::C)
+    ),
+    (1, 0, 0)
+  );
+  assert_eq!(rx.try_recv().unwrap().unwrap().lane(), Three::B);
+  release(&tx);
 }
