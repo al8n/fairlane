@@ -366,28 +366,34 @@ fn a_disconnect_wakes_its_waiters_before_dropping_items() {
   );
 }
 
-/// A panic payload that hands the permit it owns on as the payload of a panic of its own.
-struct HandsOver(Option<crate::OwnedPermit<u32, Single, DefaultPolicy<Single>>>);
+type OtherPermit = crate::OwnedPermit<u32, Single, DefaultPolicy<Single>>;
+
+/// A panic payload that panics, at its drop, with the next link of a chain, and the last link with
+/// the permit it carries.
+struct HandsOver(usize, Option<OtherPermit>);
 
 impl Drop for HandsOver {
   fn drop(&mut self) {
-    if let Some(permit) = self.0.take() {
-      std::panic::panic_any(permit);
+    let permit = self.1.take();
+    match self.0 {
+      0 => std::panic::panic_any(permit),
+      links => std::panic::panic_any(HandsOver(links - 1, permit)),
     }
   }
 }
 
-/// An item whose drop panics with a `HandsOver` payload.
-struct Passes(Option<crate::OwnedPermit<u32, Single, DefaultPolicy<Single>>>);
+/// An item whose drop panics with the first link of a long chain of `HandsOver` payloads.
+struct Passes(Option<OtherPermit>);
 
 impl Drop for Passes {
   fn drop(&mut self) {
-    std::panic::panic_any(HandsOver(self.0.take()));
+    std::panic::panic_any(HandsOver(16, self.0.take()));
   }
 }
 
-/// A drained item's panic payload whose drop panics with a payload of its own is disposed of in
-/// turn: the second payload, another channel's permit, is dropped, and its room is given back.
+/// A drained item's panic payload whose drop panics with a payload of its own, and so on along a
+/// long chain, is disposed of link by link to the end: the last payload, another channel's permit,
+/// is dropped, and its room is given back.
 #[test]
 fn a_disposal_drops_the_payload_its_payload_hands_on() {
   let (other, other_rx) = bounded::<u32>(cap(1)).unwrap();
@@ -405,6 +411,93 @@ fn a_disposal_drops_the_payload_its_payload_hands_on() {
     "the permit's room is back"
   );
   drop(other_rx);
+}
+
+/// A batch that grants the room of every item it takes to a waiting reserve wakes every one of
+/// them, past the few wakers it keeps inline: each waker's place is made before its item is taken.
+#[test]
+fn a_batch_wakes_every_reserve_it_grants() {
+  use crate::testing::Three;
+
+  const ITEMS: usize = 12;
+
+  let (tx, rx) = bounded::<u32>(cap(ITEMS)).unwrap();
+  for item in 0..ITEMS {
+    tx.try_send(Single, item as u32).unwrap();
+  }
+  let mut waiting: Vec<_> = (0..ITEMS)
+    .map(|_| {
+      let (probe, waker) = Probe::new();
+      let mut reserve = tx.reserve(Single);
+      assert!(poll_with(&mut reserve, &waker).is_pending());
+      (probe, waker, reserve)
+    })
+    .collect();
+  let mut batch = Vec::new();
+  assert_eq!(rx.try_recv_many(&mut batch, ITEMS), Ok(ITEMS));
+  for (probe, waker, reserve) in &mut waiting {
+    assert!(probe.take(), "every granted reserve is woken");
+    assert!(matches!(poll_with(reserve, waker), Poll::Ready(Ok(_))));
+  }
+
+  let options = Options::from_fn(|_| LaneOptions::new(cap(ITEMS / 2)));
+  let (tx, rx) = channel::<u32, Three>(options).unwrap();
+  for item in 0..ITEMS / 2 {
+    tx.try_send(Three::B, item as u32).unwrap();
+    tx.try_send(Three::C, item as u32).unwrap();
+  }
+  let mut waiting: Vec<_> = [Three::B, Three::C]
+    .into_iter()
+    .flat_map(|lane| (0..ITEMS / 2).map(move |_| lane))
+    .map(|lane| {
+      let (probe, waker) = Probe::new();
+      let mut reserve = tx.reserve(lane);
+      assert!(poll_with(&mut reserve, &waker).is_pending());
+      (probe, waker, reserve)
+    })
+    .collect();
+  let mut batch = Vec::new();
+  assert_eq!(rx.try_recv_many(&mut batch, ITEMS), Ok(ITEMS));
+  for (probe, waker, reserve) in &mut waiting {
+    assert!(probe.take(), "every granted reserve is woken");
+    assert!(matches!(poll_with(reserve, waker), Poll::Ready(Ok(_))));
+  }
+}
+
+/// A sink that can make no room at all: it panics when asked, as a `Vec` at its limit does.
+struct NoRoom;
+
+impl<L: Lane> crate::receiver::Sink<u32, L> for NoRoom {
+  fn room(&mut self, _: bool) -> bool {
+    panic!("no room");
+  }
+
+  fn put(&mut self, _: crate::Received<u32, L>) {
+    unreachable!("no room was made");
+  }
+}
+
+/// A receive of an empty or ended lane asks its sink for no room: it answers empty, or ended.
+#[test]
+fn an_empty_lane_asks_its_sink_for_no_room() {
+  use crate::{receiver::Took, testing::Three};
+
+  let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+  assert!(matches!(
+    tx.shared().take(&Quota::up_to(4), &mut NoRoom),
+    Took::Nothing
+  ));
+  tx.close();
+  assert!(matches!(
+    tx.shared().take(&Quota::up_to(4), &mut NoRoom),
+    Took::Ended
+  ));
+
+  let (tx, _rx) = channel::<u32, Three>(Options::from_fn(|_| LaneOptions::new(cap(1)))).unwrap();
+  assert!(matches!(
+    tx.shared().take(&Quota::up_to(4), &mut NoRoom),
+    Took::Nothing
+  ));
 }
 
 #[test]
