@@ -8,7 +8,7 @@ const fn limit(n: u32) -> NonZeroU32 {
   }
 }
 
-fn counts(a: u32, b: u32, c: u32) -> LaneView<Three, ()> {
+fn counts(a: u64, b: u64, c: u64) -> LaneView<Three, ()> {
   LaneView::new(())
     .with_lane(Three::A, 1, Some(()), a)
     .with_lane(Three::B, 1, Some(()), b)
@@ -62,6 +62,23 @@ fn pass_limit_takes_the_largest_excess() {
 fn pass_limit_breaks_a_tie_toward_the_higher_lane() {
   let policy = PassLimit::<Three>::new(limit(8));
   assert_eq!(policy.owed(&counts(0, 10, 10)), Some(Three::B));
+}
+
+#[test]
+fn pass_limit_compares_the_full_excess_past_a_limit_of_u32_max() {
+  let policy = PassLimit::<Three>::new(limit(1)).with_lane(Three::C, Some(limit(u32::MAX)));
+  let at_its_limit = u64::from(u32::MAX);
+  assert_eq!(
+    policy.owed(&counts(1, 0, at_its_limit)),
+    Some(Three::A),
+    "a tie at no excess goes to the higher lane"
+  );
+  assert_eq!(
+    policy.owed(&counts(1, 0, at_its_limit + 1)),
+    Some(Three::C),
+    "one pass past `u32::MAX` is an excess of one"
+  );
+  assert_eq!(policy.owed(&counts(2, 0, at_its_limit + 1)), Some(Three::A));
 }
 
 #[test]
@@ -155,11 +172,36 @@ fn elapsed_is_live() {
 fn elapsed_saturates_a_huge_wait() {
   let policy = Elapsed::<Three>::new(Duration::MAX);
   let wait = policy.max_wait(Three::A).unwrap();
-  assert_eq!(wait, Duration::from_nanos(u64::MAX - 1));
+  assert_eq!(wait, Duration::from_nanos(u64::MAX));
   assert_eq!(
     policy.owed(&waits(u64::MAX / 1_000_000, Some(0), None)),
     None
   );
+}
+
+/// The largest wait is kept as it was set, apart from having none: a wait of exactly `u64::MAX`
+/// nanoseconds is not exceeded by a wait of `u64::MAX` nanoseconds, and reads back unchanged.
+#[test]
+fn elapsed_keeps_the_largest_wait_apart_from_none() {
+  let largest = Duration::from_nanos(u64::MAX);
+  let policy = Elapsed::<Three>::new(largest);
+  assert_eq!(policy.max_wait(Three::B), Some(largest));
+  let view = LaneView::new(Moment::from_nanos(u64::MAX))
+    .with_lane(Three::B, 1, Some(Moment::from_nanos(u64::MAX)), 0)
+    .with_lane(Three::C, 1, Some(Moment::from_nanos(0)), 0);
+  assert_eq!(
+    policy.owed(&view),
+    None,
+    "C waited exactly its wait, which is not more"
+  );
+  policy.set_max_wait(Three::C, None);
+  assert_eq!(policy.max_wait(Three::C), None);
+  policy.set_max_wait(Three::C, Some(Duration::from_nanos(u64::MAX - 1)));
+  assert_eq!(
+    policy.max_wait(Three::C),
+    Some(Duration::from_nanos(u64::MAX - 1))
+  );
+  assert_eq!(policy.owed(&view), Some(Three::C), "one nanosecond over");
 }
 
 #[test]
@@ -187,7 +229,7 @@ fn both() -> Both {
   )
 }
 
-fn stamped(passed_b: u32, passed_c: u32, b: u64, c: u64) -> LaneView<Three, Stamps<(), Moment>> {
+fn stamped(passed_b: u64, passed_c: u64, b: u64, c: u64) -> LaneView<Three, Stamps<(), Moment>> {
   let at = |millis: u64| Stamps {
     first: (),
     second: ms(millis),

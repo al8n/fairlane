@@ -1,7 +1,7 @@
 use core::{
   fmt,
   num::NonZeroU32,
-  sync::atomic::{AtomicU32, AtomicU64, Ordering},
+  sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
   time::Duration,
 };
 
@@ -72,7 +72,7 @@ pub struct LaneView<L: Lane, S> {
 struct Reading<S> {
   queued: usize,
   oldest: Option<S>,
-  passed_over: u32,
+  passed_over: u64,
 }
 
 impl<L: Lane, S: Copy> LaneView<L, S> {
@@ -89,7 +89,7 @@ impl<L: Lane, S: Copy> LaneView<L, S> {
   /// `passed_over` times since its last item was taken. A lane given twice keeps the second.
   #[must_use]
   #[inline]
-  pub fn with_lane(mut self, lane: L, queued: usize, oldest: Option<S>, passed_over: u32) -> Self {
+  pub fn with_lane(mut self, lane: L, queued: usize, oldest: Option<S>, passed_over: u64) -> Self {
     *self.readings.get_mut(lane) = Some(Reading {
       queued,
       oldest,
@@ -107,7 +107,7 @@ impl<L: Lane, S: Copy> LaneView<L, S> {
     index: usize,
     queued: usize,
     oldest: Option<S>,
-    passed_over: u32,
+    passed_over: u64,
   ) -> Self {
     self.readings.as_mut_slice()[index] = Some(Reading {
       queued,
@@ -134,7 +134,9 @@ impl<L: Lane, S: Copy> LaneView<L, S> {
     self.reading(lane).map_or(0, |reading| reading.queued)
   }
 
-  /// The stamp of `lane`'s oldest item, where the view has one.
+  /// The stamp of `lane`'s oldest item, where the view has one. The channel's views have one for
+  /// every lane in them; for a zero-sized stamp it is the one value there is, whether the policy is
+  /// asked directly or through [`FirstOf`] or `Either`.
   #[inline]
   pub fn oldest(&self, lane: L) -> Option<S> {
     self.reading(lane).and_then(|reading| reading.oldest)
@@ -142,8 +144,13 @@ impl<L: Lane, S: Copy> LaneView<L, S> {
 
   /// How many items of other lanes were taken since `lane`'s last one; 0 for a lane not in the
   /// view.
+  ///
+  /// A `u64`: each take moves a count by at most one, so a count reaches `u64::MAX` only after
+  /// 2⁶⁴ − 1 takes while its lane waits, over five centuries at one take a nanosecond, and every
+  /// threshold a [`PassLimit`] can hold, a `u32`, is passed with room to spare. The channel's count
+  /// stops at `u64::MAX` rather than wrap.
   #[inline]
-  pub fn passed_over(&self, lane: L) -> u32 {
+  pub fn passed_over(&self, lane: L) -> u64 {
     self.reading(lane).map_or(0, |reading| reading.passed_over)
   }
 
@@ -242,7 +249,8 @@ impl<L: Lane> Policy<L> for Strict {
 /// Its stamp is `()`.
 ///
 /// Where several lanes are owed, the one owed longest goes first: the largest count past its
-/// limit. A tie goes to the higher lane.
+/// limit, compared in full, so a lane at a limit of `u32::MAX` passed over once more is owed
+/// longer than a lane just at its own limit. A tie goes to the higher lane.
 ///
 /// The limits are live: [`set_limit`](Self::set_limit) takes effect at the next choice.
 pub struct PassLimit<L: Lane> {
@@ -308,12 +316,12 @@ impl<L: Lane> Policy<L> for PassLimit<L> {
   fn stamp(&self) {}
 
   fn owed(&self, view: &LaneView<L, ()>) -> Option<L> {
-    let mut owed: Option<(L, u32)> = None;
+    let mut owed: Option<(L, u64)> = None;
     for lane in view.lanes() {
       let Some(limit) = self.limit(lane) else {
         continue;
       };
-      let Some(excess) = view.passed_over(lane).checked_sub(limit.get()) else {
+      let Some(excess) = view.passed_over(lane).checked_sub(u64::from(limit.get())) else {
         continue;
       };
       if owed.is_none_or(|(_, longest)| excess > longest) {
@@ -335,18 +343,50 @@ impl<L: Lane> Policy<L> for PassLimit<L> {
 /// more overdue.
 ///
 /// The waits are live: [`set_max_wait`](Self::set_max_wait) takes effect at the next choice.
+///
+/// A wait is kept in whole nanoseconds, and reads back exactly as set up to `u64::MAX` of them,
+/// about 584 years. A longer one is kept, and read back, as `u64::MAX` nanoseconds: no wait a
+/// [`Moment`] can measure exceeds either, so the lane is owed exactly when it would be.
 pub struct Elapsed<L: Lane, C = Monotonic> {
-  /// One wait per lane, in nanoseconds; `u64::MAX` is no wait.
-  max_waits: PerLane<AtomicU64, L>,
+  max_waits: PerLane<MaxWait, L>,
   clock: C,
 }
 
-const NO_WAIT: u64 = u64::MAX;
+/// One lane's longest wait. Having none is kept apart from the wait itself, so that every wait,
+/// the largest included, reads back as it was set.
+struct MaxWait {
+  nanos: AtomicU64,
+  /// The lane has no wait, and may starve.
+  none: AtomicBool,
+}
 
-/// A wait as stored: saturating just below [`NO_WAIT`], about 584 years.
-#[inline]
-fn wait_nanos(max_wait: Option<Duration>) -> u64 {
-  max_wait.map_or(NO_WAIT, |wait| saturating_nanos(wait).min(NO_WAIT - 1))
+impl MaxWait {
+  fn new(max_wait: Option<Duration>) -> Self {
+    let wait = Self {
+      nanos: AtomicU64::new(0),
+      none: AtomicBool::new(true),
+    };
+    wait.set(max_wait);
+    wait
+  }
+
+  /// A setting of `None` leaves the nanoseconds as they were: a reader racing it reads either
+  /// setting, never a wait no call set.
+  fn set(&self, max_wait: Option<Duration>) {
+    match max_wait {
+      Some(wait) => {
+        self.nanos.store(saturating_nanos(wait), Ordering::Relaxed);
+        // `Release`: a reader that sees the wait (`Acquire`) reads these nanoseconds, or later ones.
+        self.none.store(false, Ordering::Release);
+      }
+      None => self.none.store(true, Ordering::Relaxed),
+    }
+  }
+
+  /// The wait in nanoseconds, where the lane has one.
+  fn nanos(&self) -> Option<u64> {
+    (!self.none.load(Ordering::Acquire)).then(|| self.nanos.load(Ordering::Relaxed))
+  }
 }
 
 impl<L: Lane> Elapsed<L> {
@@ -360,9 +400,8 @@ impl<L: Lane> Elapsed<L> {
 impl<L: Lane, C> Elapsed<L, C> {
   /// `max_wait` for every lane, on `clock`.
   pub fn with_clock(max_wait: Duration, clock: C) -> Self {
-    let nanos = wait_nanos(Some(max_wait));
     Self {
-      max_waits: PerLane::from_array(Array::from_fn(|_| AtomicU64::new(nanos))),
+      max_waits: PerLane::from_array(Array::from_fn(|_| MaxWait::new(Some(max_wait)))),
       clock,
     }
   }
@@ -375,20 +414,16 @@ impl<L: Lane, C> Elapsed<L, C> {
     self
   }
 
-  /// `lane`'s longest wait, where it has one.
+  /// `lane`'s longest wait, where it has one: as it was set, up to `u64::MAX` nanoseconds.
   #[inline]
   pub fn max_wait(&self, lane: L) -> Option<Duration> {
-    let nanos = self.max_waits.get(lane).load(Ordering::Relaxed);
-    (nanos != NO_WAIT).then(|| Duration::from_nanos(nanos))
+    self.max_waits.get(lane).nanos().map(Duration::from_nanos)
   }
 
   /// Replaces `lane`'s longest wait, live: the next choice reads it.
   #[inline]
   pub fn set_max_wait(&self, lane: L, max_wait: Option<Duration>) {
-    self
-      .max_waits
-      .get(lane)
-      .store(wait_nanos(max_wait), Ordering::Relaxed);
+    self.max_waits.get(lane).set(max_wait);
   }
 }
 
@@ -403,8 +438,7 @@ impl<L: Lane> Default for Elapsed<L> {
 impl<L: Lane, C: fmt::Debug> fmt::Debug for Elapsed<L, C> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let waits = PerLane::<Option<Duration>, L>::from_array(Array::from_fn(|index| {
-      let nanos = self.max_waits.at(index).load(Ordering::Relaxed);
-      (nanos != NO_WAIT).then(|| Duration::from_nanos(nanos))
+      self.max_waits.at(index).nanos().map(Duration::from_nanos)
     }));
     f.debug_struct("Elapsed")
       .field("max_waits", &waits)
@@ -425,10 +459,9 @@ impl<L: Lane, C: Clock> Policy<L> for Elapsed<L, C> {
     let now = view.now();
     let mut owed: Option<(L, u64)> = None;
     for lane in view.lanes() {
-      let max_wait = self.max_waits.get(lane).load(Ordering::Relaxed);
-      if max_wait == NO_WAIT {
+      let Some(max_wait) = self.max_waits.get(lane).nanos() else {
         continue;
-      }
+      };
       let Some(oldest) = view.oldest(lane) else {
         continue;
       };
