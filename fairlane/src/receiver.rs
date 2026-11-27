@@ -20,7 +20,7 @@ use crate::{
   snapshot::Snapshot,
   sync::{Arc, Mutex, Ordering, lock},
   waiters::Key,
-  wake::{Wakes, wake},
+  wake::{Wakes, wake_all},
 };
 
 /// The receiving half of a channel. Clones share the channel: each item goes to one receive.
@@ -114,10 +114,55 @@ pub(crate) enum Took {
   Ended,
 }
 
+/// Where a receive puts the items it takes.
+///
+/// An item leaves its lane only into room the sink has made for it, so that putting it there runs
+/// no user code and cannot fail: between the pop and the sink, nothing can drop it.
+pub(crate) trait Sink<T, L: Lane> {
+  /// Makes room for one more item, before it is taken. False where there is none: the batch stops
+  /// there, and keeps what it holds. `first` is true while the batch holds nothing.
+  fn room(&mut self, first: bool) -> bool;
+
+  /// Puts an item into the room [`room`](Self::room) made.
+  fn put(&mut self, received: Received<T, L>);
+}
+
+/// A batch's `Vec`, grown one item at a time: reserving a whole quota up front would refuse a
+/// large quota the batch never fills.
+impl<T, L: Lane> Sink<T, L> for Vec<Received<T, L>> {
+  /// Room for a batch's first item is made as `Vec::push` makes it, and fails as it does, by a
+  /// panic or an abort: before any item is taken, so nothing is lost. Where a later item finds no
+  /// room, the batch stops and keeps what it holds.
+  fn room(&mut self, first: bool) -> bool {
+    if first {
+      self.reserve(1);
+      true
+    } else {
+      self.try_reserve(1).is_ok()
+    }
+  }
+
+  fn put(&mut self, received: Received<T, L>) {
+    debug_assert!(self.len() < self.capacity(), "room was made first");
+    self.push(received);
+  }
+}
+
+/// A single receive's result.
+impl<T, L: Lane> Sink<T, L> for Option<Received<T, L>> {
+  fn room(&mut self, _: bool) -> bool {
+    self.is_none()
+  }
+
+  fn put(&mut self, received: Received<T, L>) {
+    *self = Some(received);
+  }
+}
+
 impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// One receive under `quota`, without waiting: every item it takes goes to `sink` at once, before
   /// the next choice, so an unwind out of a policy never drops an item that was taken.
-  pub(crate) fn take(&self, quota: &Quota<L>, sink: &mut impl FnMut(Received<T, L>)) -> Took {
+  pub(crate) fn take(&self, quota: &Quota<L>, sink: &mut impl Sink<T, L>) -> Took {
     match self.choice() {
       None => self.take_one_lane(quota, sink),
       Some(choice) => self.take_lanes(choice, quota, sink),
@@ -125,25 +170,30 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   }
 
   /// A channel of one lane: pops, and no lock.
-  fn take_one_lane(&self, quota: &Quota<L>, sink: &mut impl FnMut(Received<T, L>)) -> Took {
+  fn take_one_lane(&self, quota: &Quota<L>, sink: &mut impl Sink<T, L>) -> Took {
     let state = self.lane_at(0);
     let lane_limit = quota.limit_at(0);
     let mut held = 0;
+    let mut granted = Vec::new();
     while fits(held, quota.limit(), lane_limit) {
+      if !sink.room(held == 0) {
+        break;
+      }
       let Some(popped) = state.ring.pop() else {
         break;
       };
-      // The room goes back first, and the item to the sink; only then does the waker of a
-      // reserve the room was granted to run, so a waker that panics costs no item.
-      let granted = state.release();
-      sink(Received {
+      // The room goes back first, and the item to the sink. The wakers of the reserves the
+      // batch's rooms are granted to run once the whole batch is taken, so a waker that panics, or
+      // blocks, costs no item and holds back no room.
+      granted.extend(state.release());
+      sink.put(Received {
         item: popped.item,
         lane: self.name(0),
         ordinal: popped.ordinal,
       });
       held += 1;
-      wake(granted);
     }
+    wake_all(granted);
     match NonZeroUsize::new(held) {
       Some(held) => Took::Items(held),
       None if state.ring.is_ended() => Took::Ended,
@@ -180,7 +230,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     &self,
     choice: &Mutex<Choice<T, L, Y::Stamp>>,
     quota: &Quota<L>,
-    sink: &mut impl FnMut(Received<T, L>),
+    sink: &mut impl Sink<T, L>,
   ) -> Took {
     let count = lane_count::<L>();
     // Declared first, so that it is dropped last: unlocked and unmarked.
@@ -210,9 +260,6 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
           // pops, so the ring keeps the item it showed.
           *ahead = state.ring.pop();
           holds = ahead.is_some();
-          if holds {
-            state.ahead.store(1, Ordering::Relaxed);
-          }
         }
         waiting.as_mut_slice()[index] = holds;
       }
@@ -258,15 +305,12 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       };
 
       let lane_limit = quota.limit_at(chosen);
-      if !fits(held, limit, lane_limit) {
+      if !fits(held, limit, lane_limit) || !sink.room(held == 0) {
         break;
       }
       let state = self.lane_at(chosen);
       let popped = match choice.ahead[chosen].take() {
-        Some(popped) => {
-          state.ahead.store(0, Ordering::Relaxed);
-          popped
-        }
+        Some(popped) => popped,
         None => match state.ring.pop() {
           Some(popped) => popped,
           None => break,
@@ -287,7 +331,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         }
         passed_over[chosen] = 0;
       }
-      sink(Received {
+      sink.put(Received {
         item: popped.item,
         lane: self.name(chosen),
         ordinal: popped.ordinal,
@@ -308,16 +352,42 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// waiting receiver of that lane is woken. Every admitted lane is looked at, not only the one
   /// this receive woke on.
   ///
-  /// Each lane's notification is made before its waker runs, and each waker runs under its own
-  /// catch, so a waker that panics leaves no other lane's receiver asleep.
+  /// - **What a lane holds is read where no item is in transit.** On a channel of two lanes or
+  ///   more, every pop is made under the choice lock, and an item popped ahead stays in the
+  ///   lookahead until a choice takes it. Read under that lock, a lane's ring and its lookahead
+  ///   together show every item it holds: one moving from the ring into the lookahead cannot look
+  ///   like neither. The lock is let go before any waker runs. A channel of one lane has no
+  ///   lookahead, and its ring alone shows what it holds.
+  /// - **The lock is taken only where a receiver waits** on a lane the quota admits.
+  /// - **Every lane's notification is made before any waker runs,** each then under its own
+  ///   catch, so a waker that panics, or blocks, leaves no other lane's receiver asleep.
   pub(crate) fn chain(&self, quota: &Quota<L>) {
-    let mut wakes = Wakes::new();
-    for index in 0..lane_count::<L>() {
-      let state = self.lane_at(index);
-      let holds = state.ahead.load(Ordering::Relaxed) != 0 || !state.ring.is_empty();
-      if quota.admits_at(index) && holds {
-        wakes.wake(state.arrivals.wake_one());
+    let count = lane_count::<L>();
+    let waited =
+      |index: usize| quota.admits_at(index) && self.lane_at(index).arrivals.waiting() != 0;
+    if !(0..count).any(waited) {
+      return;
+    }
+    let holds: PerLane<bool, L> = match self.choice() {
+      Some(choice) => {
+        let choice = lock(choice);
+        PerLane::from_array(Array::from_fn(|index| {
+          waited(index) && (choice.ahead[index].is_some() || !self.lane_at(index).ring.is_empty())
+        }))
       }
+      None => PerLane::from_array(Array::from_fn(|index| {
+        waited(index) && !self.lane_at(index).ring.is_empty()
+      })),
+    };
+    let mut wakers: PerLane<Option<Waker>, L> = PerLane::from_array(Array::from_fn(|_| None));
+    for (index, waker) in wakers.as_mut_slice().iter_mut().enumerate() {
+      if holds.as_slice()[index] {
+        *waker = self.lane_at(index).arrivals.wake_one();
+      }
+    }
+    let mut wakes = Wakes::new();
+    for waker in wakers.as_mut_slice() {
+      wakes.wake(waker.take());
     }
     wakes.finish();
   }
@@ -342,8 +412,10 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Repair<'_, T, L, Y> {
 
 /// The room of the items one receive took, given back when it is dropped: after the choice lock.
 ///
-/// Every unit is given back. A reserve a unit is granted to is woken under its own catch, so a
-/// waker that panics skips no other unit; its panic is raised again once all are back.
+/// Every unit is given back before any waker runs: a reserve's waker may block, or send into a
+/// lane whose unit this batch still owes, and it runs only once the batch owes none. The wakers of
+/// the reserves the units are granted to are then woken, each under its own catch. They are kept
+/// in a `Vec`, which allocates only where a reserve waits.
 struct RoomBack<'a, T, L: Lane, Y: Policy<L>> {
   shared: &'a Shared<T, L, Y>,
   units: PerLane<usize, L>,
@@ -351,13 +423,13 @@ struct RoomBack<'a, T, L: Lane, Y: Policy<L>> {
 
 impl<T, L: Lane, Y: Policy<L>> Drop for RoomBack<'_, T, L, Y> {
   fn drop(&mut self) {
-    let mut wakes = Wakes::new();
+    let mut granted = Vec::new();
     for (index, units) in self.units.as_slice().iter().enumerate() {
       for _ in 0..*units {
-        wakes.wake(self.shared.lane_at(index).release());
+        granted.extend(self.shared.lane_at(index).release());
       }
     }
-    wakes.finish();
+    wake_all(granted);
   }
 }
 
@@ -426,10 +498,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
     if !quota.admits_any() {
       return Err(RecvManyError::EmptyQuota);
     }
-    match self
-      .shared
-      .take(&quota, &mut |received| into.push(received))
-    {
+    match self.shared.take(&quota, into) {
       Took::Items(held) => {
         self.shared.chain(&quota);
         Ok(held.get())
@@ -497,10 +566,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   pub fn try_recv(&self) -> Result<Option<Received<T, L>>, Ended> {
     let quota = Quota::up_to(1);
     let mut slot = None;
-    match self
-      .shared
-      .take(&quota, &mut |received| slot = Some(received))
-    {
+    match self.shared.take(&quota, &mut slot) {
       Took::Items(_) => {
         self.shared.chain(&quota);
         Ok(slot)
@@ -624,15 +690,24 @@ impl<L: Lane> Arrival<L> {
   }
 
   /// Leaves every line: spending the notifications it holds (`spend`), or passing them on.
+  ///
+  /// Every line is left before any waker it lets go runs: a waker that blocks then holds up no
+  /// lane of this receive's, and a notification can no longer come to a place it is leaving.
   fn leave<T, Y: Policy<L>>(&mut self, shared: &Shared<T, L, Y>, spend: bool, wakes: &mut Wakes) {
     if !self.asleep {
       return;
     }
     self.asleep = false;
+    let mut wakers: PerLane<(Option<Waker>, Option<Waker>), L> =
+      PerLane::from_array(Array::from_fn(|_| (None, None)));
     for (index, key) in self.keys.as_mut_slice().iter_mut().enumerate() {
       if let Some(key) = key.take() {
-        shared.lane_at(index).arrivals.leave(key, spend, wakes);
+        wakers.as_mut_slice()[index] = shared.lane_at(index).arrivals.leave(key, spend);
       }
+    }
+    for (stored, passed) in wakers.as_mut_slice() {
+      wakes.discard(stored.take());
+      wakes.wake(passed.take());
     }
   }
 
@@ -642,7 +717,7 @@ impl<L: Lane> Arrival<L> {
     shared: &Shared<T, L, Y>,
     quota: &Quota<L>,
     cx: &mut Context<'_>,
-    sink: &mut impl FnMut(Received<T, L>),
+    sink: &mut impl Sink<T, L>,
   ) -> Poll<Result<NonZeroUsize, RecvManyError>> {
     if !quota.admits_any() {
       return Poll::Ready(Err(RecvManyError::EmptyQuota));
@@ -709,12 +784,9 @@ impl<T, L: Lane, Y: Policy<L>> Future for RecvMany<'_, T, L, Y> {
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    let into = &mut *this.into;
     this
       .wait
-      .poll(this.shared, &this.quota, cx, &mut |received| {
-        into.push(received)
-      })
+      .poll(this.shared, &this.quota, cx, &mut *this.into)
   }
 }
 
@@ -750,11 +822,7 @@ impl<T, L: Lane, Y: Policy<L>> Future for Recv<'_, T, L, Y> {
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
     let mut slot = None;
-    match this
-      .wait
-      .poll(this.shared, &this.quota, cx, &mut |received| {
-        slot = Some(received)
-      }) {
+    match this.wait.poll(this.shared, &this.quota, cx, &mut slot) {
       Poll::Pending => Poll::Pending,
       Poll::Ready(Ok(_)) => match slot {
         Some(received) => Poll::Ready(Ok(received)),
