@@ -1,7 +1,6 @@
 //! What the two halves share, and the constructors.
 
 use core::{
-  any::Any,
   mem,
   num::NonZeroUsize,
   panic::AssertUnwindSafe,
@@ -11,7 +10,7 @@ use core::{
 use hybrid_array::Array;
 
 use crate::{
-  arrivals::Arrivals,
+  arrivals::{Arrivals, Notice},
   choice::{Choice, table},
   lane::{Lane, PerLane, Single, index_of, lane_at, lane_count},
   options::{LaneOptions, Malformed, Options},
@@ -24,7 +23,7 @@ use crate::{
   snapshot::{Reading, Snapshot},
   sync::{Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering, lock},
   waiters::{self, Key, State, Waiters},
-  wake::{Wakes, dispose, wake},
+  wake::{Wakes, wake},
 };
 
 /// A channel of several lanes, with the default policy: a count and a time, whichever comes first
@@ -305,7 +304,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       Ok(_) => {
         // The unit is the item's room now, and the receiver's waker runs after this.
         mem::forget(refund);
-        wake(state.arrivals.wake_one());
+        wake(self.notify(index));
         Ok(())
       }
       Err(Refused::Closed(item)) => {
@@ -336,15 +335,34 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     wakes.finish();
   }
 
+  /// Gives lane `index`'s notice to the oldest receive in its line that holds none, and answers
+  /// that receive's waker, for the caller to wake. Where every receive in the line holds a notice
+  /// already, the oldest takes this lane's instead, and the notice it held is given again in its
+  /// own lane, and so on, at most once per lane (the arrivals module). One lane's lock is held at a
+  /// time, and no waker runs here.
+  pub(crate) fn notify(&self, index: usize) -> Option<Waker> {
+    let mut visited = PerLane::<bool, L>::filled(false);
+    let mut lane = index;
+    loop {
+      visited.as_mut_slice()[lane] = true;
+      match self.lane_at(lane).arrivals.notify(lane) {
+        Notice::Fresh(waker) => return waker,
+        Notice::Moved(from) if !visited.as_slice()[from] => lane = from,
+        Notice::Moved(_) | Notice::Nobody => return None,
+      }
+    }
+  }
+
   /// Closes every lane, in index order: its room first, so that no reserve is granted, then its
   /// ring's mark, so that no permit commits. Every call marks every lane before it returns, so
   /// nothing commits anywhere once any `close` has returned. True for the one call that came
   /// first.
   ///
-  /// Everything a close wakes, its reserves, its receivers and its `closed()` futures, is woken
-  /// once every state change of the close is done: a waker is user code, and one that panics
-  /// leaves no lane open. The wakes are delivered from the waiters' own places, a chunk at a time,
-  /// so fairlane allocates nothing after the first state change.
+  /// Everything a close wakes, its reserves, its receivers and its `closed()` futures, is left owed
+  /// in its waiter's place by the state changes, and delivered after them, a chunk at a time: a
+  /// waker is user code, and one that panics leaves no lane open. A concurrent close, or a lane
+  /// closed by a send that spends its last position, may deliver an owed wake first, while a
+  /// later lane is still open; none is lost.
   pub(crate) fn close(&self) -> bool {
     let first = self.shut();
     let mut wakes = Wakes::new();
@@ -404,10 +422,14 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
           // read sees it, or the close finds this future in line.
           None if self.is_closed() => break Poll::Ready(()),
           None => {
-            if let Some(new) = fresh.take() {
+            if fresh.is_some() {
+              // Room first, the clone still in `fresh`: should the room panic, the clone is
+              // dropped after the lock, not under it.
               closers.make_room();
-              *key = Some(closers.insert(new));
-              break Poll::Pending;
+              if let Some(new) = fresh.take() {
+                *key = Some(closers.insert(new, ()));
+                break Poll::Pending;
+              }
             }
           }
           Some(place) => match closers.state(place) {
@@ -503,8 +525,11 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   ///
   /// The wakes this close resolves run before the destructors of the items it drops. A wake that a
   /// concurrent close took from its waiter's place first is that close's to deliver, and may run
-  /// later; the item contract makes neither order one a destructor can wait on. A waker's panic is
-  /// held until every item and every caught panic is disposed of, and raised then.
+  /// later; the item contract makes neither order one a destructor can wait on.
+  ///
+  /// Only the first panic, a waker's or a destructor's, is kept, and it is resumed once every item
+  /// is dropped; every later one is disposed of at once. So the drains keep one payload, grow
+  /// nothing, and no panic of their own can stop them.
   pub(crate) fn drop_receiver(&self) {
     if self.receivers.fetch_sub(1, Ordering::AcqRel) != 1 {
       return;
@@ -515,7 +540,6 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     // Each item is dropped after the choice lock is let go, under its own catch. The close has
     // emptied every line, so a room given back here grants no reserve. The lookahead is drained
     // one lane at a time, the lock taken for each, so that nothing is collected.
-    let mut payloads = Vec::new();
     if let Some(choice) = &self.choice {
       // No re-entry check: a receive inside this choice borrows a live receiver, so none is last.
       for (index, state) in self.lanes.iter().enumerate() {
@@ -529,7 +553,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         };
         if let Some(popped) = popped {
           wakes.wake(state.release());
-          contain(popped.item, &mut payloads);
+          contain(popped.item, &mut wakes);
         }
       }
     }
@@ -539,23 +563,20 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
           state.taken.store(popped.ordinal + 1, Ordering::Relaxed);
         }
         wakes.wake(state.release());
-        contain(popped.item, &mut payloads);
+        contain(popped.item, &mut wakes);
       }
     }
-    // The panics are disposed of once both drains are done: a payload whose own drop panics
-    // then stops no drain.
-    for payload in payloads {
-      dispose(payload);
-    }
+    // The first panic, resumed now that every item is dropped.
     wakes.finish();
   }
 }
 
-/// Drops `item` under its own catch, keeping the panic of a destructor that panics in `payloads`,
-/// to be disposed of once both drains are done.
-fn contain<T>(item: T, payloads: &mut Vec<Box<dyn Any + Send>>) {
+/// Drops `item` under its own catch. The panic of a destructor that panics is kept in `wakes`
+/// where it is the first, to be resumed once both drains are done, and disposed of at once
+/// otherwise.
+fn contain<T>(item: T, wakes: &mut Wakes) {
   if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(move || drop(item))) {
-    payloads.push(payload);
+    wakes.hold(payload);
   }
 }
 
