@@ -126,8 +126,6 @@ pub(crate) struct LaneState<T, S> {
   /// that is not express, of a channel of two lanes or more, under a policy whose stamp is not
   /// zero-sized.
   pub(crate) lookahead: bool,
-  /// 1 while the choice lock holds this lane's oldest item, popped to read its stamp; 0 else.
-  pub(crate) ahead: AtomicUsize,
   /// On a lane with a lookahead, every item taken out: the snapshot's `received`, stored by the
   /// holder of the choice lock and by the last receiver's drain. On a lane without one, that is
   /// the ring's head.
@@ -204,7 +202,6 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         arrivals: Arrivals::new(),
         capacity: capacity(index),
         lookahead: stamped(index) && size_of::<Y::Stamp>() != 0,
-        ahead: AtomicUsize::new(0),
         taken: AtomicU64::new(0),
       });
     }
@@ -407,8 +404,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     let readings = Array::from_fn(|index| {
       let state = &self.lanes[index];
       // One reading each. An item the choice lock holds ahead is popped and not taken, so a lane
-      // with a lookahead counts its takes apart: its head moves at the pop, and `head - ahead`
-      // would rise and fall again across one move into the lookahead.
+      // with a lookahead counts its takes apart: its head moves when an item moves into the
+      // lookahead, before any receive takes it.
       let received = if state.lookahead {
         state.taken.load(Ordering::Relaxed)
       } else {
@@ -453,14 +450,22 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   }
 
   /// The last receiver gone closes the channel and lets go of every queued item, each dropped
-  /// under its own catch, so that one destructor that panics does not leak the rest. What the
-  /// close wakes is woken once the items are let go.
+  /// under its own catch, so that one destructor that panics does not leak the rest.
+  ///
+  /// What the close wakes is woken first, before any item's destructor runs: a destructor may wait
+  /// for a thread that waits on this channel, such as a producer it joins, and that thread returns
+  /// only once it is woken. A waker's panic is held until every item and every caught panic is
+  /// disposed of, and raised then.
   pub(crate) fn drop_receiver(&self) {
     if self.receivers.fetch_sub(1, Ordering::AcqRel) != 1 {
       return;
     }
     let mut wakers = Vec::new();
     self.shut(&mut wakers);
+    let mut wakes = Wakes::new();
+    for waker in wakers {
+      wakes.wake(Some(waker));
+    }
     let mut ahead = Vec::new();
     if let Some(choice) = &self.choice {
       // A receive in progress holds a `Receiver`, so no policy can drop the last one from inside
@@ -469,9 +474,9 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       let mut choice = lock(choice);
       for (index, slot) in choice.ahead.iter_mut().enumerate() {
         if let Some(popped) = slot.take() {
-          let state = &self.lanes[index];
-          state.ahead.store(0, Ordering::Relaxed);
-          state.taken.store(popped.ordinal + 1, Ordering::Relaxed);
+          self.lanes[index]
+            .taken
+            .store(popped.ordinal + 1, Ordering::Relaxed);
           ahead.push((index, popped.item));
         }
       }
@@ -480,7 +485,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     // emptied every line, so a room given back here grants no reserve.
     let mut payloads = Vec::new();
     for (index, item) in ahead {
-      wakers.extend(self.lanes[index].release());
+      wakes.wake(self.lanes[index].release());
       contain(item, &mut payloads);
     }
     for state in self.lanes.iter() {
@@ -488,7 +493,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         if state.lookahead {
           state.taken.store(popped.ordinal + 1, Ordering::Relaxed);
         }
-        wakers.extend(state.release());
+        wakes.wake(state.release());
         contain(popped.item, &mut payloads);
       }
     }
@@ -497,7 +502,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     for payload in payloads {
       dispose(payload);
     }
-    wake_all(wakers);
+    wakes.finish();
   }
 }
 
