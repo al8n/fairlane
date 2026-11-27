@@ -17,7 +17,6 @@ use crate::{
   options::{LaneOptions, Malformed, Options},
   policy::{DefaultPolicy, Policy},
   receiver::Receiver,
-  reentry,
   remaining::{Remaining, free},
   reserves::Reserves,
   ring::{Refused, Ring},
@@ -206,7 +205,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         taken: AtomicU64::new(0),
       });
     }
-    Ok(Self {
+    let shared = Self {
       lanes: states.into_boxed_slice(),
       names: (0..count).map(lane_at::<L>).collect(),
       express,
@@ -217,7 +216,22 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       closing: AtomicBool::new(false),
       closed: AtomicBool::new(false),
       closers: Mutex::new(Waiters::new()),
-    })
+    };
+    shared.warm();
+    Ok(shared)
+  }
+
+  /// Takes every lock once, before the channel is shared: std's `Mutex` may allocate its native
+  /// mutex at its first lock (pthread, on macOS), and then no later lock does.
+  fn warm(&self) {
+    for state in self.lanes.iter() {
+      state.reserves.warm();
+      state.arrivals.warm();
+    }
+    drop(lock(&self.closers));
+    if let Some(choice) = &self.choice {
+      drop(lock(choice));
+    }
   }
 
   /// The index of `lane`: one call into [`Lane::index`], checked against `L::N`. A door resolves
@@ -267,8 +281,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// also where the policy's `stamp` unwinds before the commit.
   pub(crate) fn commit(&self, index: usize, item: T) -> Result<(), T> {
     let state = self.lane_at(index);
-    // Declared after `item`, so that an unwind out of `stamp` gives the room back before the item
-    // is dropped: a destructor that waits for a sender this room is granted to can then end.
+    // Declared after `item`, so that an unwind out of `stamp` gives the room back, and grants it,
+    // before the item is dropped, as a refund after a commit does.
     let refund = Refund(state);
     // Taken here, before the item moves into the push, for the same reason. The push calls its
     // closure only where this found the ring taking stamps, so its fallback never runs.
@@ -480,10 +494,10 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// The last receiver gone closes the channel and lets go of every queued item, each dropped
   /// under its own catch, so that one destructor that panics does not leak the rest.
   ///
-  /// What the close wakes is woken first, before any item's destructor runs: a destructor may wait
-  /// for a thread that waits on this channel, such as a producer it joins, and that thread returns
-  /// only once it is woken. A waker's panic is held until every item and every caught panic is
-  /// disposed of, and raised then.
+  /// The wakes this close resolves run before the destructors of the items it drops. A wake that a
+  /// concurrent close took from its waiter's place first is that close's to deliver, and may run
+  /// later; the item contract makes neither order one a destructor can wait on. A waker's panic is
+  /// held until every item and every caught panic is disposed of, and raised then.
   pub(crate) fn drop_receiver(&self) {
     if self.receivers.fetch_sub(1, Ordering::AcqRel) != 1 {
       return;
@@ -496,9 +510,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     // one lane at a time, the lock taken for each, so that nothing is collected.
     let mut payloads = Vec::new();
     if let Some(choice) = &self.choice {
-      // A receive in progress holds a `Receiver`, so no policy can drop the last one from inside
-      // a choice of this channel; the refusal stands guard all the same.
-      reentry::refuse(self.address(), "dropped the last receiver");
+      // No re-entry check: a receive inside this choice borrows a live receiver, so none is last.
       for (index, state) in self.lanes.iter().enumerate() {
         let popped = {
           let mut choice = lock(choice);
