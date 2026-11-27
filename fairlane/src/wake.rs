@@ -101,13 +101,14 @@ pub(crate) fn wake(waker: Option<Waker>) {
 /// up to this many items allocates nothing for the reserves it grants room to.
 const STAGED_INLINE: usize = 8;
 
-/// The wakers of the reserves a batch grants room to, kept until the batch has taken every item
-/// and given back every unit, and woken then.
+/// The wakers of the reserves a batch grants room to, kept until the receive has taken every item,
+/// given back every unit, left its lines and chained, and woken then: by [`wake`](Self::wake), or,
+/// where it is dropped first, as on an unwind, by its drop.
 ///
 /// A place for each is made before the item that may produce it leaves its lane, so that keeping
-/// the waker once the item is out never needs memory and cannot fail. The first places are inline;
-/// the rest are in a `Vec`, grown one place at a time, beforehand, and only where a batch takes
-/// more items than the inline places.
+/// the waker once the item is out needs no memory. The first places are inline; the rest are in a
+/// `Vec`, grown one place at a time, beforehand, as std grows it, and only where a batch takes more
+/// items than the inline places.
 pub(crate) struct Staged {
   inline: [Option<Waker>; STAGED_INLINE],
   more: Vec<Waker>,
@@ -128,17 +129,15 @@ impl Staged {
     }
   }
 
-  /// Makes a place for the waker one more item may produce, before the item is taken. False where
-  /// none can be made: the batch stops there, and keeps what it holds.
-  pub(crate) fn room(&mut self) -> bool {
+  /// Makes a place for the waker one more item may produce, before the item is taken.
+  pub(crate) fn room(&mut self) {
     if self.made >= STAGED_INLINE {
       let needed = self.made + 1 - STAGED_INLINE;
-      if self.more.capacity() < needed && self.more.try_reserve(needed - self.more.len()).is_err() {
-        return false;
+      if self.more.capacity() < needed {
+        self.more.reserve(needed - self.more.len());
       }
     }
     self.made += 1;
-    true
   }
 
   /// Keeps the waker an item taken produced, where it produced one, in the place made for it.
@@ -158,7 +157,7 @@ impl Staged {
   }
 
   /// Wakes every waker kept, each under its own catch, and raises the first panic again once all
-  /// have run, unless the thread is already unwinding.
+  /// have run, unless the thread is already unwinding. Its places are free again after.
   pub(crate) fn wake(&mut self) {
     let mut wakes = Wakes::new();
     for slot in &mut self.inline {
@@ -167,7 +166,16 @@ impl Staged {
     for waker in self.more.drain(..) {
       wakes.wake(Some(waker));
     }
+    self.made = 0;
+    self.used = 0;
     wakes.finish();
+  }
+}
+
+impl Drop for Staged {
+  /// A waker kept is a grant's: it is woken, never dropped unwoken.
+  fn drop(&mut self) {
+    self.wake();
   }
 }
 
