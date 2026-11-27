@@ -8,6 +8,7 @@ use super::*;
 use crate::{
   Closed, Ended, Quota, RecvManyError, SendError, TryReserveError, TrySendError,
   testing::{Probe, poll_with},
+  wake::Staged,
 };
 
 fn cap(n: usize) -> NonZeroUsize {
@@ -295,7 +296,7 @@ fn a_batch_stops_where_its_sink_has_no_room() {
     room: 1,
   };
   assert!(matches!(
-    tx.shared().take(&Quota::up_to(8), &mut sink),
+    tx.shared().take(&Quota::up_to(8), &mut sink, &mut Staged::new()),
     Took::Items(held) if held.get() == 1
   ));
   assert_eq!(sink.items.len(), 1);
@@ -319,7 +320,7 @@ fn a_batch_stops_where_its_sink_has_no_room() {
     room: 2,
   };
   assert!(matches!(
-    tx.shared().take(&Quota::up_to(8), &mut sink),
+    tx.shared().take(&Quota::up_to(8), &mut sink, &mut Staged::new()),
     Took::Items(held) if held.get() == 2
   ));
   let snapshot = tx.snapshot();
@@ -484,18 +485,21 @@ fn an_empty_lane_asks_its_sink_for_no_room() {
 
   let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
   assert!(matches!(
-    tx.shared().take(&Quota::up_to(4), &mut NoRoom),
+    tx.shared()
+      .take(&Quota::up_to(4), &mut NoRoom, &mut Staged::new()),
     Took::Nothing
   ));
   tx.close();
   assert!(matches!(
-    tx.shared().take(&Quota::up_to(4), &mut NoRoom),
+    tx.shared()
+      .take(&Quota::up_to(4), &mut NoRoom, &mut Staged::new()),
     Took::Ended
   ));
 
   let (tx, _rx) = channel::<u32, Three>(Options::from_fn(|_| LaneOptions::new(cap(1)))).unwrap();
   assert!(matches!(
-    tx.shared().take(&Quota::up_to(4), &mut NoRoom),
+    tx.shared()
+      .take(&Quota::up_to(4), &mut NoRoom, &mut Staged::new()),
     Took::Nothing
   ));
 }
@@ -575,3 +579,63 @@ mod differential_lanes;
 mod lanes;
 mod linearizability;
 mod stress;
+
+/// Each commit notifies the next receiver in line, even while an earlier notice is outstanding: a
+/// notified receive whose task is busy elsewhere holds back no other receiver.
+#[test]
+fn each_commit_notifies_the_next_receiver_while_one_is_outstanding() {
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let (first_probe, first_waker) = Probe::new();
+  let (second_probe, second_waker) = Probe::new();
+  let mut first = rx.recv();
+  let mut second = rx.recv();
+  assert!(poll_with(&mut first, &first_waker).is_pending());
+  assert!(poll_with(&mut second, &second_waker).is_pending());
+  tx.try_send(Single, 1).unwrap();
+  assert!(
+    first_probe.take(),
+    "the first commit notifies the oldest receiver"
+  );
+  assert!(!second_probe.take());
+  // The first receive's task is busy elsewhere, and does not poll it yet.
+  tx.try_send(Single, 2).unwrap();
+  assert!(
+    second_probe.take(),
+    "the second commit notifies the next receiver"
+  );
+  assert!(matches!(
+    poll_with(&mut second, &second_waker),
+    Poll::Ready(Ok(_))
+  ));
+  assert!(matches!(
+    poll_with(&mut first, &first_waker),
+    Poll::Ready(Ok(_))
+  ));
+}
+
+/// A notified receive that is cancelled passes its notice on to the next receiver in line, even
+/// while another notice is outstanding.
+#[test]
+fn a_cancelled_notified_receive_passes_its_notice_on_while_another_is_outstanding() {
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let probes: Vec<_> = (0..3).map(|_| Probe::new()).collect();
+  let mut receives: Vec<_> = (0..3).map(|_| rx.recv()).collect();
+  for (receive, (_, waker)) in receives.iter_mut().zip(&probes) {
+    assert!(poll_with(receive, waker).is_pending());
+  }
+  tx.try_send(Single, 1).unwrap();
+  tx.try_send(Single, 2).unwrap();
+  assert!(
+    probes[0].0.take() && probes[1].0.take(),
+    "one notice per commit"
+  );
+  assert!(!probes[2].0.take());
+  drop(receives.remove(0));
+  assert!(
+    probes[2].0.take(),
+    "the cancelled notice passes to the third receiver"
+  );
+  for (receive, (_, waker)) in receives.iter_mut().zip(&probes[1..]) {
+    assert!(matches!(poll_with(receive, waker), Poll::Ready(Ok(_))));
+  }
+}
