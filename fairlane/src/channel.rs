@@ -13,7 +13,7 @@ use hybrid_array::Array;
 use crate::{
   arrivals::Arrivals,
   choice::Choice,
-  lane::{Lane, PerLane, Single, index_of, lane_count},
+  lane::{Lane, PerLane, Single, index_of, lane_at, lane_count},
   options::{LaneOptions, Malformed, Options},
   policy::{DefaultPolicy, Policy},
   receiver::Receiver,
@@ -24,7 +24,7 @@ use crate::{
   sender::Sender,
   snapshot::{Reading, Snapshot},
   sync::{Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering, lock},
-  waiters::{Key, State, Waiters},
+  waiters::{self, Key, State, Waiters},
   wake::{Wakes, dispose, wake, wake_all},
 };
 
@@ -158,8 +158,9 @@ pub(crate) struct Shared<T, L: Lane, Y: Policy<L>> {
   /// of lane states on the stack.
   lanes: Box<[LaneState<T, Y::Stamp>]>,
   /// Each index's lane, read once at the construction: the receiving side never calls back into
-  /// `Lane` to name an item's lane.
-  names: PerLane<L, L>,
+  /// `Lane` to name an item's lane. On the heap, built one lane at a time, as the lane states are:
+  /// a large lane type makes no large table on the stack.
+  names: Box<[L]>,
   /// Each lane's express flag, as the options resolved it.
   express: PerLane<bool, L>,
   /// The receiving side's lock, for two lanes or more: the passed-over counts and the lookahead.
@@ -207,7 +208,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     }
     Ok(Self {
       lanes: states.into_boxed_slice(),
-      names: PerLane::from_fn(|lane| lane),
+      names: (0..count).map(lane_at::<L>).collect(),
       express,
       choice: lanes.then(|| Mutex::new(Choice::new())),
       policy,
@@ -241,7 +242,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// The lane at `index`, as read at the construction.
   #[inline]
   pub(crate) fn name(&self, index: usize) -> L {
-    *self.names.at(index)
+    self.names[index]
   }
 
   /// Whether lane `index` is express.
@@ -266,8 +267,16 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// also where the policy's `stamp` unwinds before the commit.
   pub(crate) fn commit(&self, index: usize, item: T) -> Result<(), T> {
     let state = self.lane_at(index);
+    // Declared after `item`, so that an unwind out of `stamp` gives the room back before the item
+    // is dropped: a destructor that waits for a sender this room is granted to can then end.
     let refund = Refund(state);
-    match state.ring.push(item, || self.policy.stamp()) {
+    // Taken here, before the item moves into the push, for the same reason. The push calls its
+    // closure only where this found the ring taking stamps, so its fallback never runs.
+    let stamp = state.ring.takes_stamp().then(|| self.policy.stamp());
+    match state
+      .ring
+      .push(item, move || stamp.unwrap_or_else(|| self.policy.stamp()))
+    {
       Ok(_) => {
         // The unit is the item's room now, and the receiver's waker runs after this.
         mem::forget(refund);
@@ -357,6 +366,11 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
           None if self.is_closed() => break Poll::Ready(()),
           None => {
             if let Some(new) = fresh.take() {
+              if let Err(error) = closers.make_room() {
+                drop(closers);
+                drop(new);
+                waiters::full(error);
+              }
               *key = Some(closers.insert(new));
               break Poll::Pending;
             }
