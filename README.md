@@ -123,11 +123,16 @@ A channel runs three kinds of your code while it works: the `Waker`s of the task
 its `Policy`, and the destructors of its items. It has no executor of its own, so all of it runs on
 the thread of the call that set it off.
 
-- **A `Waker` must not panic, must not block, and must not call a fairlane channel operation,**
-  from `wake`, `wake_by_ref`, `clone` or `drop`: no send, receive or close, and no drop of a
-  fairlane handle or future. A wake should be prompt and only schedule its task, as executors
-  expect. A channel runs every waker outside its locks, once the state changes the wake stands for
-  are made.
+- **A `Waker` must not panic, must not block on the channel or wait for another party's progress
+  through it, and must not call a fairlane channel operation,** from `wake`, `wake_by_ref`, `clone`
+  or `drop`: no send, receive or close, and no drop of a fairlane handle or future. A wake should
+  be prompt and only schedule its task, as executors expect. A channel runs every waker outside its
+  locks, once the state changes the wake stands for are made.
+  - Fairlane's own waker, for its blocking calls, is std's `Thread::unpark`. On some targets
+    (Windows 7's keyed events, the pthread parker) an unpark waits for the parked thread to reach
+    its wait.
+  - That thread needs no channel lock to get there: every queue guard is let go before it parks.
+    So the unpark can delay the wakes after it, but never stop them.
 - **A `Policy` must not block, and must not call any channel operation, on any channel.** Its
   `stamp` and `owed`, and the clock they read, run while a channel holds its choice lock, or while
   a send holds room it has not committed. A call into a channel there may deadlock, as any callback
@@ -150,13 +155,22 @@ the unwind: the item of a single receive (`recv`, `try_recv`, `recv_blocking`), 
 which it was given by value. A batched receive keeps every item it took in its `Vec`. The panic is
 not swallowed: that would hide a bug in the executor or the policy.
 
-**An allocation failure, capacity overflow included, fails before the call changes any state:** as a
-panic in a call on a live channel, or as `Malformed::Capacity` at construction. A receive that was
-waiting gives up its place in line first, as a dropped one does, so that what it was notified of
-passes on. A batch that finds no room for a later item stops instead, and keeps what it holds. The
-allocations std makes for itself, with no fallible form, fail as std fails them, before any state
-exists or changes: the channel's `Arc`, its tables and its locks' first use at construction, a
-blocking call's waker before its first poll, and a panic's own payload.
+**An allocation failure in fairlane's own allocations, capacity overflow included, fails before the
+call changes the channel or moves an item:** as a panic in a call on a live channel, or as
+`Malformed::Capacity` at construction.
+
+- A receive that was waiting gives up its place in line first, as a dropped one does, so that what
+  it was notified of passes on.
+- A batch that finds no room for a later item stops instead, and keeps what it holds.
+- A failed call leaves a destination's length and items as they were, though its spare capacity may
+  have grown.
+- Two of fairlane's allocations have no fallible form on stable Rust: the channel's `Arc` and a
+  blocking call's waker. Each is made before the channel, or the call, has changed anything, and
+  fails as std fails it.
+- Allocations that std makes inside its own primitives are outside this guarantee: thread-local
+  storage, a lock's or a thread parker's resources, and a panic's payload. They fail as std fails
+  them.
+- Fairlane uses each of its locks once at construction, before the channel is shared.
 
 ## Features
 

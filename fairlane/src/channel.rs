@@ -12,7 +12,7 @@ use hybrid_array::Array;
 
 use crate::{
   arrivals::Arrivals,
-  choice::Choice,
+  choice::{Choice, table},
   lane::{Lane, PerLane, Single, index_of, lane_at, lane_count},
   options::{LaneOptions, Malformed, Options},
   policy::{DefaultPolicy, Policy},
@@ -194,7 +194,12 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     {
       return Err(Malformed::Capacity(index));
     }
-    let mut states = Vec::with_capacity(count);
+    // Each table is reserved fallibly, and filled within what was reserved, so that boxing it
+    // reuses the allocation. A table that spans every lane is refused as lane 0's.
+    let mut states = Vec::new();
+    states
+      .try_reserve_exact(count)
+      .map_err(|_| Malformed::Capacity(0))?;
     for index in 0..count {
       states.push(LaneState {
         ring: Ring::new(capacity(index), stamped(index)).ok_or(Malformed::Capacity(index))?,
@@ -206,11 +211,17 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         taken: AtomicU64::new(0),
       });
     }
+    let names = table(count, lane_at::<L>).ok_or(Malformed::Capacity(0))?;
+    let choice = if lanes {
+      Some(Mutex::new(Choice::new().ok_or(Malformed::Capacity(0))?))
+    } else {
+      None
+    };
     let shared = Self {
       lanes: states.into_boxed_slice(),
-      names: (0..count).map(lane_at::<L>).collect(),
+      names,
       express,
-      choice: lanes.then(|| Mutex::new(Choice::new())),
+      choice,
       policy,
       senders: AtomicUsize::new(1),
       receivers: AtomicUsize::new(1),
@@ -222,8 +233,9 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     Ok(shared)
   }
 
-  /// Takes every lock once, before the channel is shared: std's `Mutex` may allocate its native
-  /// mutex at its first lock (pthread, on macOS), and then no later lock does.
+  /// Takes every lock once, before the channel is shared, so that no later call is a lock's first
+  /// use. What std allocates inside a lock, then or later, is std's own, outside the crate's
+  /// allocation guarantee (the README, "Wakers, policies and items").
   fn warm(&self) {
     for state in self.lanes.iter() {
       state.reserves.warm();
@@ -334,7 +346,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// Everything a close wakes, its reserves, its receivers and its `closed()` futures, is woken
   /// once every state change of the close is done: a waker is user code, and one that panics
   /// leaves no lane open. The wakes are delivered from the waiters' own places, a chunk at a time,
-  /// so nothing is allocated after the first state change.
+  /// so fairlane allocates nothing after the first state change.
   pub(crate) fn close(&self) -> bool {
     let first = self.shut();
     let mut wakes = Wakes::new();
@@ -343,9 +355,9 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     first
   }
 
-  /// Every state change of a close, and no waker run, and nothing allocated: each lane's room and
-  /// its ring's mark, each lane's waiting receivers notified, the closed flag, and the `closed()`
-  /// futures notified. Every wake is left owed in its waiter's place.
+  /// Every state change of a close, with no waker run and no allocation of fairlane's: each lane's
+  /// room and its ring's mark, each lane's waiting receivers notified, the closed flag, and the
+  /// `closed()` futures notified. Every wake is left owed in its waiter's place.
   fn shut(&self) -> bool {
     let first = !self.closing.swap(true, Ordering::SeqCst);
     for state in self.lanes.iter() {
