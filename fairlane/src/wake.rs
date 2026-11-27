@@ -4,7 +4,8 @@
 //! and makes the state changes a waker stands for before it runs the waker. [`Wakes`] then runs
 //! each waker's wake or drop under a catch of its own, so that a panic in one leaves no other waker
 //! unrun. The first panic is raised again once every waker has run, or disposed of where the
-//! thread is already unwinding: a second panic there would abort the process.
+//! thread is already unwinding: a second panic there would abort the process. Every later panic is
+//! dropped at once, as it is caught.
 
 use core::{any::Any, panic::AssertUnwindSafe, task::Waker};
 use std::{
@@ -12,7 +13,8 @@ use std::{
   thread,
 };
 
-/// Wakers being run: woken or dropped, each under its own catch.
+/// Wakers being run: woken or dropped, each under its own catch. It keeps the first panic, to be
+/// raised by [`finish`](Self::finish), and drops every later one at once.
 ///
 /// Dropped without [`finish`](Self::finish), on an unwind for instance, it disposes of the panic
 /// it holds.
@@ -20,28 +22,12 @@ use std::{
 pub(crate) struct Wakes {
   /// The first panic held.
   panic: Option<Box<dyn Any + Send>>,
-  /// Whether a later panic is leaked rather than disposed of: a teardown's, whose drain no
-  /// payload's own drop may stop.
-  leak: bool,
 }
 
 impl Wakes {
   #[inline]
   pub(crate) const fn new() -> Self {
-    Self {
-      panic: None,
-      leak: false,
-    }
-  }
-
-  /// Wakes whose later panics are leaked, never dropped: for a teardown's drain, so that no
-  /// payload's drop runs before every item is dropped, and nothing grows.
-  #[inline]
-  pub(crate) const fn leaking() -> Self {
-    Self {
-      panic: None,
-      leak: true,
-    }
+    Self { panic: None }
   }
 
   /// Wakes `waker`, where there is one.
@@ -66,13 +52,11 @@ impl Wakes {
     }
   }
 
-  /// Keeps `panic` where it is the first, to be raised by [`finish`](Self::finish). A later one is
-  /// disposed of at once, or, for [`leaking`](Self::leaking) wakes, leaked. One payload is kept, so
-  /// nothing grows.
-  pub(crate) fn hold(&mut self, panic: Box<dyn Any + Send>) {
+  /// Keeps `panic` where it is the first, to be raised by [`finish`](Self::finish); disposes of
+  /// it at once otherwise.
+  fn hold(&mut self, panic: Box<dyn Any + Send>) {
     match self.panic {
       None => self.panic = Some(panic),
-      Some(_) if self.leak => core::mem::forget(panic),
       Some(_) => dispose(panic),
     }
   }
@@ -121,8 +105,9 @@ pub(crate) fn wake(waker: Option<Waker>) {
   }
 }
 
-/// How many wakers [`Staged`] keeps without allocating: a single receive needs one, and a batch of
-/// up to this many items allocates nothing for the reserves it grants room to.
+/// How many wakers [`Staged`] keeps without allocating: a single receive needs one, and a batch that
+/// takes fewer items allocates nothing for the reserves it grants room to. One that takes this many
+/// may try one pop more, and make that place, allocating, before it finds the lane empty.
 const STAGED_INLINE: usize = 8;
 
 /// The wakers of the reserves a batch grants room to, kept until the receive has taken every item,
@@ -131,8 +116,9 @@ const STAGED_INLINE: usize = 8;
 ///
 /// A place for each is made before the item that may produce it leaves its lane, so that keeping
 /// the waker once the item is out needs no memory. The first places are inline; the rest are in a
-/// `Vec`, grown one place at a time, beforehand, as std grows it, and only where a batch takes more
-/// items than the inline places.
+/// `Vec`, grown one place at a time, beforehand, as std grows it, where a batch makes more places
+/// than the inline ones: a batch that has taken as many items may grow it for one more pop that
+/// then finds nothing. A place a missed pop made is given back ([`unroom`](Self::unroom)).
 pub(crate) struct Staged {
   inline: [Option<Waker>; STAGED_INLINE],
   more: Vec<Waker>,
