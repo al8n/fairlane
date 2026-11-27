@@ -253,7 +253,9 @@ fn disconnect_survives_a_payload_whose_drop_panics() {
     Three::B,
     "and C's oldest item is in the lookahead"
   );
-  std::mem::forget(taken);
+  let dropped = std::panic::catch_unwind(core::panic::AssertUnwindSafe(move || drop(taken)));
+  crate::wake::dispose(dropped.unwrap_err());
+  drops.store(0, SeqCst);
   drop(rx);
   assert_eq!(drops.load(SeqCst), 2, "both items left were dropped");
   assert_eq!(tx.snapshot().received(Three::C), 2);
@@ -362,6 +364,47 @@ fn a_disconnect_wakes_its_waiters_before_dropping_items() {
     slot.lock().unwrap().is_none(),
     "the item joined the producer"
   );
+}
+
+/// A panic payload that hands the permit it owns on as the payload of a panic of its own.
+struct HandsOver(Option<crate::OwnedPermit<u32, Single, DefaultPolicy<Single>>>);
+
+impl Drop for HandsOver {
+  fn drop(&mut self) {
+    if let Some(permit) = self.0.take() {
+      std::panic::panic_any(permit);
+    }
+  }
+}
+
+/// An item whose drop panics with a `HandsOver` payload.
+struct Passes(Option<crate::OwnedPermit<u32, Single, DefaultPolicy<Single>>>);
+
+impl Drop for Passes {
+  fn drop(&mut self) {
+    std::panic::panic_any(HandsOver(self.0.take()));
+  }
+}
+
+/// A drained item's panic payload whose drop panics with a payload of its own is disposed of in
+/// turn: the second payload, another channel's permit, is dropped, and its room is given back.
+#[test]
+fn a_disposal_drops_the_payload_its_payload_hands_on() {
+  let (other, other_rx) = bounded::<u32>(cap(1)).unwrap();
+  let mut reserve = other.reserve_owned(Single);
+  let Poll::Ready(Ok(permit)) = poll_with(&mut reserve, core::task::Waker::noop()) else {
+    panic!("the other channel has room");
+  };
+  let (tx, rx) = bounded::<Passes>(cap(1)).unwrap();
+  tx.try_send(Single, Passes(Some(permit))).unwrap();
+  assert_eq!(other.snapshot().remaining(Single), 0);
+  drop(rx);
+  assert_eq!(
+    other.snapshot().remaining(Single),
+    1,
+    "the permit's room is back"
+  );
+  drop(other_rx);
 }
 
 #[test]
