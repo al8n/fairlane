@@ -1,0 +1,11 @@
+error: `lane = "…"` names the lane enum this derive writes: it takes one identifier, such as `lane = "Urgency"`
+ --> tests/ui/routed_lane_not_a_string.rs:2:19
+  |
+2 | #[fairlane(lane = 7)]
+  |                   ^
+
+error: `lane(type = "…")` names the lane enum this derive writes: it takes one identifier, such as `lane(type = "Urgency")`
+ --> tests/ui/routed_lane_not_a_string.rs:8:24
+  |
+8 | #[fairlane(lane(type = 8))]
+  |                        ^

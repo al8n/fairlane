@@ -4,7 +4,8 @@
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
-  Attribute, Data, DeriveInput, Ident, Meta, Path, Token, ext::IdentExt, punctuated::Punctuated,
+  Attribute, Data, DeriveInput, GenericParam, Generics, Ident, Meta, Path, Token, ext::IdentExt,
+  punctuated::Punctuated,
 };
 
 use crate::{
@@ -22,6 +23,7 @@ pub(crate) fn lane(input: &DeriveInput) -> syn::Result<TokenStream> {
   };
 
   let mut errors = Errors::default();
+  read::not_reserved(&input.ident, &mut errors);
   let words = read::container(&input.attrs, Derive::Lane, &mut errors);
 
   // A where clause alone names no parameter: it goes onto the impl as written.
@@ -68,6 +70,7 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
   };
 
   let mut errors = Errors::default();
+  read::not_reserved(&input.ident, &mut errors);
   let words = read::container(&input.attrs, Derive::Routed, &mut errors);
   read::generics(&input.generics, &mut errors);
   if data.variants.is_empty() {
@@ -77,20 +80,21 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
     ));
   }
   let lanes = read::variants(&data.variants, Derive::Routed, &mut errors);
-  let message = input.ident.unraw();
+  let ident = &input.ident;
+  let message = ident.unraw();
   if let Some(clash) = words.lane.as_ref().filter(|lane| lane.unraw() == message) {
     errors.push(syn::Error::new(
       clash.span(),
       format!("`lane` names the lane enum, which cannot take the message's own name `{message}`"),
     ));
   }
+  read::shadowing(&input.generics, ident, &mut errors);
   errors.finish()?;
 
-  let ident = &input.ident;
-  let krate = root(words.krate);
   // `format_ident!` keeps the message's span, and leaves a raw prefix out: `r#Type` gives
   // `TypeLane`.
   let lane_enum = words.lane.unwrap_or_else(|| format_ident!("{}Lane", ident));
+  let krate = root(words.krate);
   let vis = &input.vis;
   // The lane set is exactly as open as the message, and as visible in the docs.
   let open = input
@@ -131,7 +135,8 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
   // The lane enum has no generic parameter, so it takes no where clause either: the message's
   // can name the message's own parameters.
   let lane_impl = emit::lane_impl(&krate, &lane_enum, None, &lanes, &too_many);
-  let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+  let (impl_generics, _, where_clause) = input.generics.split_for_impl();
+  let ty_generics = self_arguments(&input.generics);
 
   Ok(quote! {
     #[doc = #doc]
@@ -151,26 +156,60 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
 
     #lane_impl
 
-    // The message's lifetimes are its own tokens: one that its type names once is named once in
-    // this header too, which the caller's `single_use_lifetimes` would report.
-    #[automatically_derived]
-    #[allow(single_use_lifetimes)]
-    impl #impl_generics #krate::__private::Routed for #ident #ty_generics #where_clause {
-      type Lane = #lane_enum;
+    // What the impl reaches from the caller's crate, the trait and the lane enum, is bound here,
+    // outside the message's generics, which could otherwise hide it; each under a name of the
+    // reserved namespace, which the input cannot take.
+    const _: () = {
+      use #krate::__private::Routed as __fairlane_Routed;
 
-      #[inline]
-      fn lane(&self) -> #lane_enum {
-        match self {
-          #( Self::#variants { .. } => #lane_enum::#variants, )*
+      #[allow(non_camel_case_types)]
+      type __fairlane_Lane = #lane_enum;
+
+      // The message's lifetimes are its own tokens: one that its type names once is named once in
+      // this header too, which the caller's `single_use_lifetimes` would report.
+      #[automatically_derived]
+      #[allow(single_use_lifetimes)]
+      impl #impl_generics __fairlane_Routed for #ident #ty_generics #where_clause {
+        type Lane = __fairlane_Lane;
+
+        #[inline]
+        fn lane(&self) -> __fairlane_Lane {
+          match self {
+            #( Self::#variants { .. } => __fairlane_Lane::#variants, )*
+          }
         }
       }
-    }
+    };
   })
 }
 
 /// The root of every path a derive emits: `crate = "…"`, else `::fairlane`.
 fn root(krate: Option<Path>) -> Path {
   krate.unwrap_or_else(|| syn::parse_quote!(::fairlane))
+}
+
+/// The message's own parameters, as the arguments of its type in the impl's header. A const
+/// parameter goes in braces: bare, a type of its name in scope, the lane enum among them, would be
+/// read in its place.
+fn self_arguments(generics: &Generics) -> TokenStream {
+  if generics.params.is_empty() {
+    return TokenStream::new();
+  }
+  let arguments = generics.params.iter().map(|param| match param {
+    GenericParam::Lifetime(param) => {
+      let lifetime = &param.lifetime;
+      quote!(#lifetime)
+    }
+    GenericParam::Type(param) => {
+      let ident = &param.ident;
+      quote!(#ident)
+    }
+    GenericParam::Const(param) => {
+      let ident = &param.ident;
+      quote!({ #ident })
+    }
+  });
+  quote!(< #( #arguments ),* >)
 }
 
 /// Whether `attr` is `#[doc(hidden)]`, alone or among other doc words.

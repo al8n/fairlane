@@ -56,6 +56,14 @@ fn expands_a_plain_enum() {
     out.contains("\"`Urgency::Batch` must have discriminant 2\""),
     "{out}"
   );
+  // The one binding, in the reserved namespace: a caller's constant cannot take it.
+  assert!(
+    out.contains(
+      "fn from_index (__fairlane_index : :: core :: primitive :: usize) -> :: core :: option :: \
+       Option < Self > { match __fairlane_index {"
+    ),
+    "{out}"
+  );
 }
 
 #[test]
@@ -312,8 +320,10 @@ fn the_lane_impl_is_the_lane_derives() {
   assert!(routed.contains(&lane), "{lane}\n\n{routed}");
 }
 
-/// The message's `impl Routed` names the lane enum, has one arm for each variant, which goes to
-/// the lane of its name, and no other arm, and carries the message's generics and where clause.
+/// The message's `impl Routed` reaches the trait and the lane enum through names bound outside the
+/// message's generics, in the reserved namespace, which no parameter of the message can take. It
+/// has one arm for each variant, which goes to the lane of its name, and no other arm, and carries
+/// the message's generics and where clause.
 #[test]
 fn routes_each_variant_to_the_lane_of_its_name() {
   let out = routed_expansion(parse_quote! {
@@ -325,22 +335,42 @@ fn routes_each_variant_to_the_lane_of_its_name() {
   });
   assert!(
     out.contains(
-      "impl < 'a , T : Clone , const N : usize > :: fairlane :: __private :: Routed for Job < 'a \
-       , T , N > where T : Send {"
+      "const _ : () = { use :: fairlane :: __private :: Routed as __fairlane_Routed ; # [allow \
+       (non_camel_case_types)] type __fairlane_Lane = JobLane ;"
     ),
     "{out}"
   );
-  assert!(out.contains("type Lane = JobLane ;"), "{out}");
   assert!(
     out.contains(
-      "match self { Self :: Borrowed { .. } => JobLane :: Borrowed , Self :: Data { .. } => \
-       JobLane :: Data , Self :: Tick { .. } => JobLane :: Tick , }"
+      "impl < 'a , T : Clone , const N : usize > __fairlane_Routed for Job < 'a , T , { N } > \
+       where T : Send {"
+    ),
+    "{out}"
+  );
+  assert!(out.contains("type Lane = __fairlane_Lane ;"), "{out}");
+  assert!(
+    out.contains(
+      "match self { Self :: Borrowed { .. } => __fairlane_Lane :: Borrowed , Self :: Data { .. } \
+       => __fairlane_Lane :: Data , Self :: Tick { .. } => __fairlane_Lane :: Tick , }"
     ),
     "{out}"
   );
   assert!(
     out.contains("enum JobLane {"),
     "the lane enum has no generic parameter: {out}"
+  );
+}
+
+/// A const parameter of the message goes into the impl's header as a const, in braces: bare, the
+/// lane enum of its name would be read in its place.
+#[test]
+fn passes_a_const_parameter_as_a_const() {
+  let out = routed_expansion(parse_quote! {
+    enum Job<const JobLane: usize> { Work([u8; JobLane]) }
+  });
+  assert!(
+    out.contains("__fairlane_Routed for Job < { JobLane } > {"),
+    "{out}"
   );
 }
 
@@ -457,7 +487,7 @@ fn refuses_a_lane_word_that_names_no_lane_enum() {
     ),
     (
       parse_quote! { #[fairlane(lane(name = "Prio"))] enum Job { One } },
-      "unknown word `name` in `lane(…)`: it takes `type = \"…\"`",
+      "unknown word `name` in `lane(…)`: it takes `type = \"…\"`\n`lane(…)` takes `type = \"…\"`",
     ),
     (
       parse_quote! { #[fairlane(lane = "Job")] enum Job { One } },
@@ -466,6 +496,65 @@ fn refuses_a_lane_word_that_names_no_lane_enum() {
   ];
   for (input, expected) in cases {
     assert_eq!(routed_refusal(input), expected);
+  }
+}
+
+/// A word given something other than a string is refused by its own text, which names the word:
+/// both forms of `lane`, `crate` and `name`, in both derives.
+#[test]
+fn refuses_a_value_that_is_no_string_by_its_word() {
+  const SHORT: &str = "`lane = \"…\"` names the lane enum this derive writes: it takes one \
+                       identifier, such as `lane = \"Urgency\"`";
+  const LONG: &str = "`lane(type = \"…\")` names the lane enum this derive writes: it takes one \
+                      identifier, such as `lane(type = \"Urgency\")`";
+  const CRATE: &str = "`crate` takes a path to fairlane, such as \"my_crate::fairlane\"";
+  const NAME: &str = "`name = \"…\"` is the lane's name: it takes a string, such as \
+                      `name = \"bulk\"`";
+  let routed: [(DeriveInput, &str); 6] = [
+    (
+      parse_quote! { #[fairlane(lane = 7)] enum Job { One } },
+      SHORT,
+    ),
+    (
+      parse_quote! { #[fairlane(lane(type = 7))] enum Job { One } },
+      LONG,
+    ),
+    (
+      parse_quote! { #[fairlane(lane(type))] enum Job { One } },
+      LONG,
+    ),
+    (
+      parse_quote! { #[fairlane(crate = 7)] enum Job { One } },
+      CRATE,
+    ),
+    (
+      parse_quote! { enum Job { #[fairlane(name = 7)] One(u8) } },
+      NAME,
+    ),
+    (
+      parse_quote! { enum Job { #[fairlane(name)] One(u8) } },
+      NAME,
+    ),
+  ];
+  for (input, expected) in routed {
+    assert_eq!(routed_refusal(input), expected);
+  }
+  let lane: [(DeriveInput, &str); 3] = [
+    (
+      parse_quote! { #[fairlane(crate)] enum Urgency { One } },
+      CRATE,
+    ),
+    (
+      parse_quote! { enum Urgency { #[fairlane(name = 7)] One } },
+      NAME,
+    ),
+    (
+      parse_quote! { enum Urgency { #[fairlane(name = b"x")] One } },
+      NAME,
+    ),
+  ];
+  for (input, expected) in lane {
+    assert_eq!(refusal(input), expected);
   }
 }
 
@@ -533,7 +622,7 @@ fn refuses_variant_words_as_the_lane_derive_does() {
   }
 }
 
-/// A word on a field or on a generic parameter would be inert, so it is refused.
+/// A word on a field or on a generic parameter would be inert, so it is refused by its name.
 #[test]
 fn refuses_a_word_on_a_field_or_a_generic_parameter() {
   let message = routed_refusal(parse_quote! {
@@ -541,8 +630,9 @@ fn refuses_a_word_on_a_field_or_a_generic_parameter() {
   });
   assert_eq!(
     message,
-    "a field takes no word: `express` and `name = \"…\"` go on the variant\n\
-     a field takes no word: `express` and `name = \"…\"` go on the variant"
+    "`express` on a field: a field takes no word, and `express` and `name = \"…\"` go on the \
+     variant\n`name` on a field: a field takes no word, and `express` and `name = \"…\"` go on \
+     the variant"
   );
   let message = routed_refusal(parse_quote! {
     enum Job<#[fairlane(x)] 'a, #[fairlane(express)] T, #[fairlane(y)] const N: usize> {
@@ -551,8 +641,9 @@ fn refuses_a_word_on_a_field_or_a_generic_parameter() {
   });
   assert_eq!(
     message,
-    "a generic parameter takes no word\na generic parameter takes no word\na generic parameter \
-     takes no word"
+    "`x` on a generic parameter: a generic parameter takes no word\n`express` on a generic \
+     parameter: a generic parameter takes no word\n`y` on a generic parameter: a generic \
+     parameter takes no word"
   );
 }
 
@@ -580,4 +671,444 @@ fn reports_every_routed_refusal_at_once() {
     enum Job<#[fairlane(x)] T> { #[fairlane(unknown)] One(#[fairlane(y)] T) }
   });
   assert_eq!(message.lines().count(), 4, "{message}");
+}
+
+/// Every word an attribute refuses is reported, not only the first: on the enum, on a variant and
+/// inside `lane(…)`, for both derives. A word read between two refused ones is read.
+#[test]
+fn reports_every_refused_word_of_an_attribute() {
+  let on_the_enum = "on the enum: the enum takes `lane = \"…\"` and `crate = \"…\"`";
+  assert_eq!(
+    routed_refusal(parse_quote! { #[fairlane(urgent, lane = "Prio", early)] enum Job { One } }),
+    format!("unknown word `urgent` {on_the_enum}\nunknown word `early` {on_the_enum}")
+  );
+  let on_a_variant = "on a variant: a variant takes `express` and `name = \"…\"`";
+  assert_eq!(
+    routed_refusal(parse_quote! {
+      enum Job { #[fairlane(soon, express = true, late)] One(u8) }
+    }),
+    format!(
+      "unknown word `soon` {on_a_variant}\n`express` takes no value\nunknown word `late` \
+       {on_a_variant}"
+    )
+  );
+  let in_lane = "in `lane(…)`: it takes `type = \"…\"`";
+  assert_eq!(
+    routed_refusal(parse_quote! { #[fairlane(lane(x, type = "Prio", y))] enum Job { One } }),
+    format!("unknown word `x` {in_lane}\nunknown word `y` {in_lane}")
+  );
+  assert_eq!(
+    refusal(parse_quote! { enum Urgency { #[fairlane(soon, late)] One } }),
+    format!("unknown word `soon` {on_a_variant}\nunknown word `late` {on_a_variant}")
+  );
+}
+
+// The texts of the refusals, as the table below expects them.
+
+const CRATE: &str = "`crate` takes a path to fairlane, such as \"my_crate::fairlane\"";
+const NAME: &str = "`name = \"…\"` is the lane's name: it takes a string, such as \
+                    `name = \"bulk\"`";
+const SHORT: &str = "`lane = \"…\"` names the lane enum this derive writes: it takes one \
+                     identifier, such as `lane = \"Urgency\"`";
+const LONG: &str = "`lane(type = \"…\")` names the lane enum this derive writes: it takes one \
+                    identifier, such as `lane(type = \"Urgency\")`";
+const LANE_LIST: &str = "`lane(…)` takes `type = \"…\"`";
+const NO_VALUE: &str = "`express` takes no value";
+const EMPTY_NAME: &str = "a lane's name cannot be empty";
+const NOT_A_LIST: &str = "`#[fairlane]` takes its words in parentheses: `#[fairlane(…)]`";
+const NO_WORD: &str = "a word goes here";
+const MISSING_WORD: &str = "a word is missing before this comma";
+const BARE_FIELD: &str = "a field takes no word: `express` and `name = \"…\"` go on the variant";
+const BARE_PARAMETER: &str = "a generic parameter takes no word";
+
+fn twice(word: &str) -> String {
+  format!("`{word}` is given twice")
+}
+
+fn on_the_enum(word: &str) -> String {
+  format!("unknown word `{word}` on the enum: the enum takes `lane = \"…\"` and `crate = \"…\"`")
+}
+
+fn on_the_lanes(word: &str) -> String {
+  format!("unknown word `{word}` on the enum: the enum takes `crate = \"…\"`")
+}
+
+fn on_a_variant(word: &str) -> String {
+  format!("unknown word `{word}` on a variant: a variant takes `express` and `name = \"…\"`")
+}
+
+fn in_lane(word: &str) -> String {
+  format!("unknown word `{word}` in `lane(…)`: it takes `type = \"…\"`")
+}
+
+fn on_a_field(word: &str) -> String {
+  format!(
+    "`{word}` on a field: a field takes no word, and `express` and `name = \"…\"` go on the \
+     variant"
+  )
+}
+
+fn on_a_parameter(word: &str) -> String {
+  format!("`{word}` on a generic parameter: a generic parameter takes no word")
+}
+
+const RESERVED: &str =
+  "identifiers beginning with `__fairlane` are reserved for fairlane's derives";
+
+fn hides_the_message(name: &str) -> String {
+  format!(
+    "a generic parameter cannot take the message's own name `{name}`: the derive's impl names \
+     the message by it"
+  )
+}
+
+/// A derive's refusals of `input`, sorted: exactly the set of them, whatever their order. A derive
+/// that refuses nothing gives none.
+fn refusal_set(derive: Derive, input: &DeriveInput) -> Vec<String> {
+  let expanded = match derive {
+    Derive::Lane => lane(input),
+    Derive::Routed => routed(input),
+  };
+  let mut set: Vec<String> = match expanded {
+    Ok(_) => Vec::new(),
+    Err(error) => error.into_iter().map(|error| error.to_string()).collect(),
+  };
+  set.sort();
+  set
+}
+
+/// One row of the table: a derive, its input, and exactly the refusals expected.
+type Row = (Derive, DeriveInput, Vec<String>);
+
+/// The routed derive's row.
+fn routed_row(input: DeriveInput, expected: &[&str]) -> Row {
+  let expected = expected.iter().map(|text| (*text).to_owned()).collect();
+  (Derive::Routed, input, expected)
+}
+
+/// The lane derive's row.
+fn lane_row(input: DeriveInput, expected: &[&str]) -> Row {
+  let expected = expected.iter().map(|text| (*text).to_owned()).collect();
+  (Derive::Lane, input, expected)
+}
+
+/// The reader reads each word alone, and reports exactly every refusal: for every word, each form
+/// of a wrong value; a word given twice, its first value valid or not, and its second still read;
+/// every word inside `lane(…)`; every word of a misplaced attribute, by its name; a list that is
+/// not one; a name of the reserved namespace, wherever the input carries one; and a type parameter
+/// named like the message, while one named like the lane enum or a relative path's first segment
+/// is accepted. Codex's counterexamples of rounds A1 and A2 are rows.
+#[test]
+fn every_refusal_is_reported_word_by_word() {
+  let rows: Vec<Row> = vec![
+    // Codex A1.
+    routed_row(
+      parse_quote! { #[fairlane(first, second)] enum Job { One } },
+      &[&on_the_enum("first"), &on_the_enum("second")],
+    ),
+    routed_row(
+      parse_quote! { enum Job { #[fairlane(first, second)] One } },
+      &[&on_a_variant("first"), &on_a_variant("second")],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane = 7)] enum Job { One } },
+      &[SHORT],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(type = 7))] enum Job { One } },
+      &[LONG],
+    ),
+    // Codex A2: a value with tokens after its string, then a word.
+    routed_row(
+      parse_quote! { #[fairlane(lane = "Tier".len(), later)] enum Job { One } },
+      &[SHORT, &on_the_enum("later")],
+    ),
+    // Codex A2: a word given twice, its first value refused.
+    routed_row(
+      parse_quote! { #[fairlane(lane = 7, lane = "Tier")] enum Job { One } },
+      &[SHORT, &twice("lane")],
+    ),
+    // Codex A2: a word given twice, its second value read all the same.
+    routed_row(
+      parse_quote! { #[fairlane(lane = "Tier", lane(first, second))] enum Job { One } },
+      &[
+        &twice("lane"),
+        &in_lane("first"),
+        &in_lane("second"),
+        LANE_LIST,
+      ],
+    ),
+    // Codex A2: `type` checked as it is read, then the next word.
+    routed_row(
+      parse_quote! { #[fairlane(lane(type = "a::b", typo))] enum Job { One } },
+      &[LONG, &in_lane("typo")],
+    ),
+    // Codex A2: misplaced words, each by its name.
+    routed_row(
+      parse_quote! { enum Job { One(#[fairlane(first, second)] u8) } },
+      &[&on_a_field("first"), &on_a_field("second")],
+    ),
+    routed_row(
+      parse_quote! { enum Job<#[fairlane(first, second)] T> { One(T) } },
+      &[&on_a_parameter("first"), &on_a_parameter("second")],
+    ),
+    // `crate`, each wrong form of its value.
+    routed_row(
+      parse_quote! { #[fairlane(crate)] enum Job { One } },
+      &[CRATE],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(crate =)] enum Job { One } },
+      &[CRATE],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(crate = 7)] enum Job { One } },
+      &[CRATE],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(crate = "a".len())] enum Job { One } },
+      &[CRATE],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(crate("a"))] enum Job { One } },
+      &[CRATE],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(crate = "not a path")] enum Job { One } },
+      &[CRATE],
+    ),
+    // `lane = …`, each wrong form of its value.
+    routed_row(
+      parse_quote! { #[fairlane(lane)] enum Job { One } },
+      &[SHORT],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane "A")] enum Job { One } },
+      &[SHORT],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane = "A" "B")] enum Job { One } },
+      &[SHORT],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane = "a::b")] enum Job { One } },
+      &[SHORT],
+    ),
+    // `lane(…)`, each wrong form of its `type`.
+    routed_row(
+      parse_quote! { #[fairlane(lane())] enum Job { One } },
+      &[LANE_LIST],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(type))] enum Job { One } },
+      &[LONG],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(type = "A".len()))] enum Job { One } },
+      &[LONG],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(type("A")))] enum Job { One } },
+      &[LONG],
+    ),
+    // `express` and `name`, each wrong form of a value.
+    routed_row(
+      parse_quote! { enum Job { #[fairlane(express = true)] One } },
+      &[NO_VALUE],
+    ),
+    routed_row(
+      parse_quote! { enum Job { #[fairlane(express("x"))] One } },
+      &[NO_VALUE],
+    ),
+    routed_row(parse_quote! { enum Job { #[fairlane(name)] One } }, &[NAME]),
+    routed_row(
+      parse_quote! { enum Job { #[fairlane(name = 7)] One } },
+      &[NAME],
+    ),
+    routed_row(
+      parse_quote! { enum Job { #[fairlane(name = "x".len())] One } },
+      &[NAME],
+    ),
+    routed_row(
+      parse_quote! { enum Job { #[fairlane(name("x"))] One } },
+      &[NAME],
+    ),
+    routed_row(
+      parse_quote! { enum Job { #[fairlane(name = "")] One } },
+      &[EMPTY_NAME],
+    ),
+    // Every word given twice: the first value valid, then refused; the second valid, then refused.
+    routed_row(
+      parse_quote! { #[fairlane(crate = "a", crate = "b")] enum Job { One } },
+      &[&twice("crate")],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(crate = 7, crate = "b")] enum Job { One } },
+      &[CRATE, &twice("crate")],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(crate = "a", crate = 7)] enum Job { One } },
+      &[&twice("crate"), CRATE],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane = "A", lane = "B")] enum Job { One } },
+      &[&twice("lane")],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane = "A", lane = 7)] enum Job { One } },
+      &[&twice("lane"), SHORT],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane = "A")] #[fairlane(lane(type = "B"))] enum Job { One } },
+      &[&twice("lane")],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(type = "A", type = "B"))] enum Job { One } },
+      &[&twice("type")],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(type = 7, type = "B"))] enum Job { One } },
+      &[LONG, &twice("type")],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(type = "A", type = 7))] enum Job { One } },
+      &[&twice("type"), LONG],
+    ),
+    routed_row(
+      parse_quote! { enum Job { #[fairlane(express, express)] One } },
+      &[&twice("express")],
+    ),
+    routed_row(
+      parse_quote! { enum Job { #[fairlane(express = 1, express)] One } },
+      &[NO_VALUE, &twice("express")],
+    ),
+    routed_row(
+      parse_quote! { enum Job { #[fairlane(name = "a", name = "b")] One } },
+      &[&twice("name")],
+    ),
+    routed_row(
+      parse_quote! { enum Job { #[fairlane(name = 7, name = "b")] One } },
+      &[NAME, &twice("name")],
+    ),
+    routed_row(
+      parse_quote! { enum Job { #[fairlane(name = "a", name = 7)] One } },
+      &[&twice("name"), NAME],
+    ),
+    // A misplaced attribute that holds no word.
+    routed_row(
+      parse_quote! { enum Job { One(#[fairlane] u8) } },
+      &[BARE_FIELD],
+    ),
+    routed_row(
+      parse_quote! { enum Job { One(#[fairlane()] u8) } },
+      &[BARE_FIELD],
+    ),
+    routed_row(
+      parse_quote! { enum Job<#[fairlane] T> { One(T) } },
+      &[BARE_PARAMETER],
+    ),
+    // The list itself.
+    routed_row(parse_quote! { #[fairlane] enum Job { One } }, &[NOT_A_LIST]),
+    routed_row(
+      parse_quote! { #[fairlane(lane = "A",, crate = "b")] enum Job { One } },
+      &[MISSING_WORD],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane("x", lane = "A")] enum Job { One } },
+      &[NO_WORD],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane = "A",)] enum Job { One } },
+      &[],
+    ),
+    // Codex A2: a parameter, or the lane word, in the reserved namespace of the derive's names.
+    routed_row(
+      parse_quote! { enum Job<__fairlane_Lane> { Work(__fairlane_Lane) } },
+      &[RESERVED],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane = "__fairlane_Lane")] enum Job { One } },
+      &[RESERVED],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(type = "__fairlane_Lane"))] enum Job { One } },
+      &[RESERVED],
+    ),
+    // The reserved namespace, wherever else the input carries a name.
+    routed_row(parse_quote! { enum __fairlane_Job { One } }, &[RESERVED]),
+    routed_row(parse_quote! { enum Job { __fairlane_One } }, &[RESERVED]),
+    routed_row(
+      parse_quote! { enum Job<'__fairlane_a> { One(&'__fairlane_a str) } },
+      &[RESERVED],
+    ),
+    routed_row(
+      parse_quote! { enum Job<const __fairlane_N: usize> { One([u8; __fairlane_N]) } },
+      &[RESERVED],
+    ),
+    // Codex A2: a parameter named like the message, which the impl's header names inside the
+    // message's generics.
+    routed_row(
+      parse_quote! { enum Job<Job> { Work(Job) } },
+      &[&hides_the_message("Job")],
+    ),
+    // Codex A2: a parameter named like the lane enum, or like a relative path's first segment, is
+    // accepted: the impl reaches the lane enum and the trait through names bound outside the
+    // message's generics.
+    routed_row(parse_quote! { enum Job<JobLane> { Work(JobLane) } }, &[]),
+    routed_row(
+      parse_quote! { #[fairlane(lane = "Tier")] enum Job<Tier> { Work(Tier) } },
+      &[],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(crate = "api")] enum Job<api> { Work(api) } },
+      &[],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(crate = "api::fairlane")] enum Job<api> { Work(api) } },
+      &[],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(crate = "::api")] enum Job<api> { Work(api) } },
+      &[],
+    ),
+    routed_row(
+      parse_quote! { enum Job<Lane, Routed> { Work(Lane, Routed) } },
+      &[],
+    ),
+    // The lane derive reads with the same reader.
+    lane_row(
+      parse_quote! { #[fairlane(first, second)] enum Urgency { One } },
+      &[&on_the_lanes("first"), &on_the_lanes("second")],
+    ),
+    lane_row(
+      parse_quote! { enum Urgency { #[fairlane(first, express = 1, second)] One } },
+      &[&on_a_variant("first"), NO_VALUE, &on_a_variant("second")],
+    ),
+    lane_row(
+      parse_quote! { #[fairlane(lane = "X")] enum Urgency { One } },
+      &[&on_the_lanes("lane")],
+    ),
+    lane_row(
+      parse_quote! { #[fairlane(crate = 7, crate = "a")] enum Urgency { One } },
+      &[CRATE, &twice("crate")],
+    ),
+    lane_row(
+      parse_quote! { enum __fairlane_Urgency { One } },
+      &[RESERVED],
+    ),
+    lane_row(
+      parse_quote! { enum Urgency { __fairlane_One } },
+      &[RESERVED],
+    ),
+  ];
+  for (derive, input, expected) in rows {
+    let mut expected = expected;
+    expected.sort();
+    assert_eq!(
+      refusal_set(derive, &input),
+      expected,
+      "{}",
+      quote::ToTokens::to_token_stream(&input)
+    );
+  }
 }

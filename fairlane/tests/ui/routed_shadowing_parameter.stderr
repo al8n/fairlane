@@ -1,0 +1,5 @@
+error: a generic parameter cannot take the message's own name `Job`: the derive's impl names the message by it
+ --> tests/ui/routed_shadowing_parameter.rs:2:10
+  |
+2 | enum Job<Job> {
+  |          ^^^

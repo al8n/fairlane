@@ -10,6 +10,9 @@ use crate::read::LaneVariant;
 /// assertions that check it at compile time: each variant's discriminant is its index, and there
 /// are no more lanes than the crate's limit. `too_many` is the text of the last, which each derive
 /// words its own way.
+///
+/// Every name it binds begins with `__fairlane_`, a namespace the input may not use: a caller's
+/// constant beside the enum cannot turn a binding into a pattern.
 pub(crate) fn lane_impl(
   krate: &Path,
   ident: &Ident,
@@ -39,8 +42,8 @@ pub(crate) fn lane_impl(
       }
 
       #[inline]
-      fn from_index(index: ::core::primitive::usize) -> ::core::option::Option<Self> {
-        match index {
+      fn from_index(__fairlane_index: ::core::primitive::usize) -> ::core::option::Option<Self> {
+        match __fairlane_index {
           #( #indices => ::core::option::Option::Some(Self::#variants), )*
           _ => ::core::option::Option::None,
         }

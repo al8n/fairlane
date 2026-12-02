@@ -186,6 +186,103 @@ fn a_derived_message_runs_a_channel() {
   }
 }
 
+/// A message whose type parameter takes the name of the lane enum the derive writes beside it.
+mod shadowed {
+  #[derive(fairlane::Routed)]
+  pub(crate) enum Job<JobLane> {
+    Work(JobLane),
+  }
+}
+
+/// A type parameter of the message may take the lane enum's own name: the derive's impl reaches
+/// the lane enum through a name bound outside the message's generics.
+#[test]
+fn a_type_parameter_may_take_the_lane_enums_name() {
+  let job = shadowed::Job::Work(7_u8);
+  assert_eq!(job.lane(), shadowed::JobLane::Work);
+  assert!(matches!(job, shadowed::Job::Work(7)));
+}
+
+// The crate under a name that a type parameter can take, for `crate = "Api"`.
+use fairlane as Api;
+
+/// A message whose type parameter takes the name its `crate = "…"` path begins with.
+#[derive(Routed)]
+#[fairlane(crate = "Api")]
+enum Remote<Api> {
+  Work(Api),
+}
+
+/// A type parameter of the message may take the name a relative `crate = "…"` path begins with:
+/// the derive's impl reaches the trait through a name bound outside the message's generics.
+#[test]
+fn a_type_parameter_may_take_the_crate_paths_first_name() {
+  let remote: Remote<u8> = Remote::Work(5);
+  assert_eq!(remote.lane(), RemoteLane::Work);
+  assert!(matches!(remote, Remote::Work(5)));
+}
+
+/// A message whose const parameter takes the name of a type in scope: the lane enum's own.
+#[allow(non_upper_case_globals)]
+mod constant {
+  #[derive(fairlane::Routed)]
+  pub(crate) enum Job<const JobLane: usize> {
+    Work([u8; JobLane]),
+  }
+}
+
+/// A const parameter named like a type in scope stays the const: the impl passes it in braces.
+#[test]
+fn a_const_parameter_named_like_a_type_stays_the_const() {
+  let job: constant::Job<2> = constant::Job::Work([1, 2]);
+  assert_eq!(job.lane(), constant::JobLane::Work);
+  assert!(matches!(job, constant::Job::Work([1, 2])));
+}
+
+/// A caller's constants beside derived enums, named like a binding a derive could make: every name
+/// a derive binds begins with `__fairlane_`, so neither constant turns a binding into a pattern.
+#[allow(non_upper_case_globals)]
+mod constants {
+  pub(crate) const index: usize = 7;
+  pub(crate) const __x: usize = 9;
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, fairlane::Lane)]
+  pub(crate) enum Band {
+    Low,
+    High,
+  }
+
+  #[derive(fairlane::Routed)]
+  pub(crate) enum Task {
+    Light,
+    Heavy(u8),
+  }
+}
+
+#[test]
+fn a_callers_constants_take_no_name_of_the_derives() {
+  assert_eq!((constants::index, constants::__x), (7, 9));
+  assert_eq!(constants::Band::from_index(1), Some(constants::Band::High));
+  assert_eq!(constants::Task::Light.lane(), constants::TaskLane::Light);
+  let heavy = constants::Task::Heavy(3);
+  assert_eq!(heavy.lane(), constants::TaskLane::Heavy);
+  assert!(matches!(heavy, constants::Task::Heavy(3)));
+}
+
+/// A message whose parameters take names the derive's impl uses in other roles: its associated
+/// type's, and its trait's. Neither is reserved, and neither hides a name the impl reaches.
+#[derive(Routed)]
+enum Carrier<Lane, Routed> {
+  Work(Lane, Routed),
+}
+
+#[test]
+fn a_parameter_may_take_a_name_the_impl_uses_otherwise() {
+  let carrier: Carrier<u8, u16> = Carrier::Work(1, 2);
+  assert_eq!(carrier.lane(), CarrierLane::Work);
+  assert!(matches!(carrier, Carrier::Work(1, 2)));
+}
+
 /// A message whose variants carry discriminants.
 #[derive(Routed)]
 enum Coded {

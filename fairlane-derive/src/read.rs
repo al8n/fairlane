@@ -1,11 +1,58 @@
 //! What both derives read: the enum's words, each variant's, and the refusals of every other word.
 //! One reader serves both, so a word means the same and is refused the same in each.
+//!
+//! A list is split at its top-level commas before any word is read: a group is one token, so a
+//! comma inside one stays in its piece, and the split cannot fail. Each piece is then read alone,
+//! as one word, and every refusal of every word is kept. So no word's refusal can stop the reading
+//! of another, and the reader never returns early.
 
-use proc_macro2::Span;
+use core::{fmt::Display, mem};
+
+use proc_macro2::{Group, Span, TokenStream, TokenTree};
 use syn::{
-  Attribute, Fields, GenericParam, Generics, Ident, LitStr, Path, Token, Variant, ext::IdentExt,
-  meta::ParseNestedMeta, parenthesized, punctuated::Punctuated, spanned::Spanned, token,
+  Attribute, Fields, GenericParam, Generics, Ident, LitStr, MacroDelimiter, Meta, Path,
+  PathSegment, Token, Variant,
+  ext::IdentExt,
+  parse::{ParseStream, Parser},
+  punctuated::Punctuated,
+  spanned::Spanned,
+  token,
 };
+
+/// The refusal of a `crate` that is not a path in a string.
+const CRATE: &str = "`crate` takes a path to fairlane, such as \"my_crate::fairlane\"";
+
+/// The refusal of a `name` that is not a string.
+const NAME: &str = "`name = \"…\"` is the lane's name: it takes a string, such as \
+                    `name = \"bulk\"`";
+
+/// The refusal of a `lane = …` that is not one identifier in a string.
+const SHORT: &str = "`lane = \"…\"` names the lane enum this derive writes: it takes one \
+                     identifier, such as `lane = \"Urgency\"`";
+
+/// The refusal of a `lane(type = …)` that is not one identifier in a string.
+const LONG: &str = "`lane(type = \"…\")` names the lane enum this derive writes: it takes one \
+                    identifier, such as `lane(type = \"Urgency\")`";
+
+/// The refusal of a `lane(…)` with no `type`.
+const LANE_LIST: &str = "`lane(…)` takes `type = \"…\"`";
+
+/// The refusal of an identifier in the derives' reserved namespace.
+const RESERVED: &str =
+  "identifiers beginning with `__fairlane` are reserved for fairlane's derives";
+
+/// Whether `ident` is in the derives' reserved namespace. Every name a derive binds or writes
+/// begins with `__fairlane_`, so no name of its input may begin with `__fairlane`.
+fn reserved(ident: &Ident) -> bool {
+  ident.unraw().to_string().starts_with("__fairlane")
+}
+
+/// Refuses `ident` where it is in the derives' reserved namespace.
+pub(crate) fn not_reserved(ident: &Ident, errors: &mut Errors) {
+  if reserved(ident) {
+    errors.push(syn::Error::new(ident.span(), RESERVED));
+  }
+}
 
 /// The derive that reads: it decides the enum's words, and what a variant may carry.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,6 +73,171 @@ impl Derive {
   }
 }
 
+/// One word of a list, as written: its path, and what follows the path.
+struct Word {
+  path: Path,
+  rest: Rest,
+  /// The whole word, for a refusal of all of it.
+  tokens: TokenStream,
+}
+
+/// What follows a word's path.
+enum Rest {
+  /// Nothing: `express`.
+  Bare,
+  /// `= …`: the `=`, and every token after it.
+  Value(Token![=], TokenStream),
+  /// `(…)`, and nothing after it.
+  List(Group),
+  /// Anything else.
+  Other(TokenStream),
+}
+
+impl Word {
+  /// Whether the word's path is this one name.
+  fn is(&self, name: &str) -> bool {
+    self.path.is_ident(name)
+  }
+
+  /// The word as a refusal quotes it.
+  fn text(&self) -> String {
+    path_text(&self.path)
+  }
+
+  /// A refusal of the word, at its path.
+  fn refuse(&self, message: impl Display) -> syn::Error {
+    syn::Error::new_spanned(&self.path, message)
+  }
+}
+
+/// The words of every `#[fairlane(…)]` among `attrs`, in order. An attribute that is not a list in
+/// parentheses, and a piece of a list that is no word, are refused into `errors`.
+fn words(attrs: &[Attribute], errors: &mut Errors) -> Vec<Word> {
+  let mut words = Vec::new();
+  for attr in fairlane_attrs(attrs) {
+    match &attr.meta {
+      Meta::List(list) if matches!(list.delimiter, MacroDelimiter::Paren(_)) => {
+        words.extend(list_words(list.tokens.clone(), errors));
+      }
+      _ => errors.push(syn::Error::new_spanned(
+        attr,
+        "`#[fairlane]` takes its words in parentheses: `#[fairlane(…)]`",
+      )),
+    }
+  }
+  words
+}
+
+/// The words of one list, split at its top-level commas first. A piece that is no word, and a
+/// comma with no word before it, are refused into `errors`; a comma at the end is allowed.
+fn list_words(tokens: TokenStream, errors: &mut Errors) -> Vec<Word> {
+  // Each piece, with the comma that ends it.
+  let mut pieces: Vec<(TokenStream, Option<Span>)> = Vec::new();
+  let mut piece = TokenStream::new();
+  for tree in tokens {
+    match tree {
+      TokenTree::Punct(punct) if punct.as_char() == ',' => {
+        pieces.push((mem::take(&mut piece), Some(punct.span())));
+      }
+      tree => piece.extend([tree]),
+    }
+  }
+  pieces.push((piece, None));
+
+  let mut words = Vec::new();
+  for (piece, comma) in pieces {
+    if piece.is_empty() {
+      if let Some(comma) = comma {
+        errors.push(syn::Error::new(
+          comma,
+          "a word is missing before this comma",
+        ));
+      }
+      continue;
+    }
+    match word(piece) {
+      Ok(word) => words.push(word),
+      Err(error) => errors.push(error),
+    }
+  }
+  words
+}
+
+/// One piece of a list as a word: a path, then nothing, `= …`, `(…)`, or anything else. A piece
+/// that does not begin with a path is refused.
+fn word(piece: TokenStream) -> syn::Result<Word> {
+  let parser = |input: ParseStream<'_>| -> syn::Result<(Path, Rest)> {
+    let path = input.call(word_path)?;
+    let rest = if input.is_empty() {
+      Rest::Bare
+    } else if input.peek(Token![=]) {
+      Rest::Value(input.parse()?, input.parse()?)
+    } else if input.peek(token::Paren) {
+      let group: Group = input.parse()?;
+      let after: TokenStream = input.parse()?;
+      if after.is_empty() {
+        Rest::List(group)
+      } else {
+        let mut other = TokenStream::from(TokenTree::Group(group));
+        other.extend(after);
+        Rest::Other(other)
+      }
+    } else {
+      Rest::Other(input.parse()?)
+    };
+    Ok((path, rest))
+  };
+  match parser.parse2(piece.clone()) {
+    Ok((path, rest)) => Ok(Word {
+      path,
+      rest,
+      tokens: piece,
+    }),
+    Err(error) => Err(syn::Error::new(error.span(), "a word goes here")),
+  }
+}
+
+/// A word's path: identifiers, keywords among them, joined by `::`.
+fn word_path(input: ParseStream<'_>) -> syn::Result<Path> {
+  let leading_colon: Option<Token![::]> = input.parse()?;
+  let mut segments = Punctuated::new();
+  segments.push_value(PathSegment::from(input.call(Ident::parse_any)?));
+  while input.peek(Token![::]) {
+    segments.push_punct(input.parse()?);
+    segments.push_value(PathSegment::from(input.call(Ident::parse_any)?));
+  }
+  Ok(Path {
+    leading_colon,
+    segments,
+  })
+}
+
+/// The one string a word's value is: `= "…"`, and nothing after the string. Else `refusal`, at
+/// what stands there instead: the refusal names the word, as no reading of a literal would.
+fn string(word: &Word, refusal: &str) -> syn::Result<LitStr> {
+  match &word.rest {
+    Rest::Value(eq, value) if value.is_empty() => Err(syn::Error::new_spanned(eq, refusal)),
+    Rest::Value(_, value) => {
+      syn::parse2::<LitStr>(value.clone()).map_err(|_| syn::Error::new_spanned(value, refusal))
+    }
+    Rest::Bare => Err(word.refuse(refusal)),
+    Rest::List(group) => Err(syn::Error::new(group.span(), refusal)),
+    Rest::Other(other) => Err(syn::Error::new_spanned(other, refusal)),
+  }
+}
+
+/// `name` as one identifier, a raw one among them, outside the reserved namespace; else `refusal`,
+/// or the reserved namespace's own refusal, at the string.
+fn one_identifier(name: &LitStr, refusal: &str) -> syn::Result<Ident> {
+  let ident = name
+    .parse::<Ident>()
+    .map_err(|_| syn::Error::new(name.span(), refusal))?;
+  if reserved(&ident) {
+    return Err(syn::Error::new(name.span(), RESERVED));
+  }
+  Ok(ident)
+}
+
 /// The enum's own words.
 pub(crate) struct Container {
   /// `crate = "…"`: the root of every path the derive emits.
@@ -34,96 +246,87 @@ pub(crate) struct Container {
   pub(crate) lane: Option<Ident>,
 }
 
-/// The enum's words: `crate = "…"`, and for `#[derive(Routed)]` the lane enum's name.
+/// The enum's words: `crate = "…"`, and for `#[derive(Routed)]` the lane enum's name. Each word's
+/// first occurrence gives its value; a later one is refused as given twice, and its value is still
+/// read, and refused where it is no value of the word's.
 pub(crate) fn container(attrs: &[Attribute], derive: Derive, errors: &mut Errors) -> Container {
   let mut krate: Option<Path> = None;
   let mut lane: Option<Ident> = None;
-  for attr in fairlane_attrs(attrs) {
-    let parsed = attr.parse_nested_meta(|meta| {
-      if meta.path.is_ident("crate") {
-        if krate.is_some() {
-          return Err(meta.error("`crate` is given twice"));
-        }
-        let value: LitStr = meta.value()?.parse()?;
-        krate = Some(value.parse::<Path>().map_err(|_| {
-          syn::Error::new(
-            value.span(),
-            "`crate` takes a path to fairlane, such as \"my_crate::fairlane\"",
-          )
-        })?);
-        Ok(())
-      } else if derive == Derive::Routed && meta.path.is_ident("lane") {
-        if lane.is_some() {
-          return Err(meta.error("`lane` is given twice"));
-        }
-        lane = Some(lane_word(&meta)?);
-        Ok(())
-      } else {
-        Err(meta.error(format!(
-          "unknown word `{}` on the enum: the enum takes {}",
-          path_text(&meta.path),
-          derive.enum_words()
-        )))
+  let (mut crates, mut lanes) = (0_usize, 0_usize);
+  for word in words(attrs, errors) {
+    if word.is("crate") {
+      crates += 1;
+      if crates > 1 {
+        errors.push(word.refuse("`crate` is given twice"));
       }
-    });
-    if let Err(error) = parsed {
-      errors.push(error);
+      let path = string(&word, CRATE).and_then(|value| {
+        value
+          .parse::<Path>()
+          .map_err(|_| syn::Error::new(value.span(), CRATE))
+      });
+      match path {
+        Ok(path) if crates == 1 => krate = Some(path),
+        Ok(_) => {}
+        Err(error) => errors.push(error),
+      }
+    } else if derive == Derive::Routed && word.is("lane") {
+      lanes += 1;
+      if lanes > 1 {
+        errors.push(word.refuse("`lane` is given twice"));
+      }
+      let name = lane_word(&word, errors);
+      if lanes == 1 {
+        lane = name;
+      }
+    } else {
+      errors.push(word.refuse(format!(
+        "unknown word `{}` on the enum: the enum takes {}",
+        word.text(),
+        derive.enum_words()
+      )));
     }
   }
   Container { krate, lane }
 }
 
-/// The lane enum's name, in either form of the word: one identifier, which is the name of a type
-/// the derive writes beside the message, so neither a path nor generic arguments mean anything.
-/// Each refusal quotes the form the declaration used.
-fn lane_word(meta: &ParseNestedMeta<'_>) -> syn::Result<Ident> {
-  const SHORT: &str = "`lane = \"…\"` names the lane enum this derive writes: it takes one \
-                       identifier, such as `lane = \"Urgency\"`";
-  const LONG: &str = "`lane(type = \"…\")` names the lane enum this derive writes: it takes one \
-                      identifier, such as `lane(type = \"Urgency\")`";
-  if meta.input.peek(token::Paren) {
-    // syn reads an empty list as a missing word, and names no word: it is told apart first.
-    let empty = {
-      let ahead = meta.input.fork();
-      let words;
-      parenthesized!(words in ahead);
-      words.is_empty()
+/// The lane enum's name, from a `lane` word in either form: one identifier, which is the name of a
+/// type the derive writes beside the message, so neither a path nor generic arguments mean
+/// anything. Each refusal quotes the form the declaration used, and goes into `errors`. Every word
+/// inside the long form is read, and its `type` checked as it is read.
+fn lane_word(word: &Word, errors: &mut Errors) -> Option<Ident> {
+  let Rest::List(group) = &word.rest else {
+    return match string(word, SHORT).and_then(|value| one_identifier(&value, SHORT)) {
+      Ok(name) => Some(name),
+      Err(error) => {
+        errors.push(error);
+        None
+      }
     };
-    let mut name: Option<LitStr> = None;
-    if empty {
-      let words;
-      parenthesized!(words in meta.input);
+  };
+  let mut name: Option<Ident> = None;
+  let mut types = 0_usize;
+  for inner in list_words(group.stream(), errors) {
+    if inner.is("type") {
+      types += 1;
+      if types > 1 {
+        errors.push(inner.refuse("`type` is given twice"));
+      }
+      match string(&inner, LONG).and_then(|value| one_identifier(&value, LONG)) {
+        Ok(read) if types == 1 => name = Some(read),
+        Ok(_) => {}
+        Err(error) => errors.push(error),
+      }
     } else {
-      meta.parse_nested_meta(|inner| {
-        if inner.path.is_ident("type") {
-          if name.is_some() {
-            return Err(inner.error("`type` is given twice"));
-          }
-          name = Some(inner.value()?.parse()?);
-          Ok(())
-        } else {
-          Err(inner.error(format!(
-            "unknown word `{}` in `lane(…)`: it takes `type = \"…\"`",
-            path_text(&inner.path)
-          )))
-        }
-      })?;
+      errors.push(inner.refuse(format!(
+        "unknown word `{}` in `lane(…)`: it takes `type = \"…\"`",
+        inner.text()
+      )));
     }
-    let name = name.ok_or_else(|| meta.error("`lane(…)` takes `type = \"…\"`"))?;
-    one_identifier(&name, LONG)
-  } else if meta.input.peek(Token![=]) {
-    let name: LitStr = meta.value()?.parse()?;
-    one_identifier(&name, SHORT)
-  } else {
-    Err(meta.error(SHORT))
   }
-}
-
-/// `name` as one identifier, a raw one among them, or `refusal` at the literal.
-fn one_identifier(name: &LitStr, refusal: &str) -> syn::Result<Ident> {
+  if types == 0 {
+    errors.push(syn::Error::new_spanned(&word.tokens, LANE_LIST));
+  }
   name
-    .parse::<Ident>()
-    .map_err(|_| syn::Error::new(name.span(), refusal))
 }
 
 /// One variant, read: its lane.
@@ -176,6 +379,7 @@ fn variant<'a>(
   errors: &mut Errors,
 ) -> Option<LaneVariant<'a>> {
   let mut fine = true;
+  not_reserved(&variant.ident, errors);
   match derive {
     Derive::Lane => {
       if !matches!(variant.fields, Fields::Unit) {
@@ -197,53 +401,58 @@ fn variant<'a>(
     // field would be inert, so it is refused; the variant's lane stands.
     Derive::Routed => {
       for field in &variant.fields {
-        for attr in fairlane_attrs(&field.attrs) {
-          errors.push(syn::Error::new_spanned(
-            attr,
-            "a field takes no word: `express` and `name = \"…\"` go on the variant",
-          ));
-        }
+        misplaced(&field.attrs, Place::Field, errors);
       }
     }
   }
 
+  // A variant with a refused word has no lane: a lane read from its other words would only add
+  // refusals that follow from the first.
+  let mut refused = Errors::default();
   let mut express: Option<Span> = None;
   let mut name: Option<LitStr> = None;
-  for attr in fairlane_attrs(&variant.attrs) {
-    let parsed = attr.parse_nested_meta(|meta| {
-      if meta.path.is_ident("express") {
-        if express.is_some() {
-          return Err(meta.error("`express` is given twice"));
-        }
-        if !(meta.input.is_empty() || meta.input.peek(Token![,])) {
-          return Err(meta.error("`express` takes no value"));
-        }
-        express = Some(meta.path.span());
-        Ok(())
-      } else if meta.path.is_ident("name") {
-        if name.is_some() {
-          return Err(meta.error("`name` is given twice"));
-        }
-        let value: LitStr = meta.value()?.parse()?;
+  let (mut expresses, mut names) = (0_usize, 0_usize);
+  for word in words(&variant.attrs, &mut refused) {
+    if word.is("express") {
+      expresses += 1;
+      if expresses > 1 {
+        refused.push(word.refuse("`express` is given twice"));
+      }
+      if !matches!(word.rest, Rest::Bare) {
+        refused.push(word.refuse("`express` takes no value"));
+      } else if expresses == 1 {
+        express = Some(word.path.span());
+      }
+    } else if word.is("name") {
+      names += 1;
+      if names > 1 {
+        refused.push(word.refuse("`name` is given twice"));
+      }
+      let value = string(&word, NAME).and_then(|value| {
         if value.value().is_empty() {
-          return Err(syn::Error::new(
+          Err(syn::Error::new(
             value.span(),
             "a lane's name cannot be empty",
-          ));
+          ))
+        } else {
+          Ok(value)
         }
-        name = Some(value);
-        Ok(())
-      } else {
-        Err(meta.error(format!(
-          "unknown word `{}` on a variant: a variant takes `express` and `name = \"…\"`",
-          path_text(&meta.path)
-        )))
+      });
+      match value {
+        Ok(value) if names == 1 => name = Some(value),
+        Ok(_) => {}
+        Err(error) => refused.push(error),
       }
-    });
-    if let Err(error) = parsed {
-      errors.push(error);
-      fine = false;
+    } else {
+      refused.push(word.refuse(format!(
+        "unknown word `{}` on a variant: a variant takes `express` and `name = \"…\"`",
+        word.text()
+      )));
     }
+  }
+  if let Err(error) = refused.finish() {
+    errors.push(error);
+    fine = false;
   }
 
   fine.then(|| {
@@ -263,19 +472,83 @@ fn variant<'a>(
   })
 }
 
-/// A message's generic parameters take no word: one written there would be inert, so it is
-/// refused.
+/// A place that takes no word.
+#[derive(Clone, Copy)]
+enum Place {
+  Field,
+  Parameter,
+}
+
+impl Place {
+  /// The refusal of a word written there.
+  fn refusal(self, word: &str) -> String {
+    match self {
+      Self::Field => format!(
+        "`{word}` on a field: a field takes no word, and `express` and `name = \"…\"` go on the \
+         variant"
+      ),
+      Self::Parameter => {
+        format!("`{word}` on a generic parameter: a generic parameter takes no word")
+      }
+    }
+  }
+
+  /// The refusal of an attribute written there that holds no word.
+  fn bare(self) -> &'static str {
+    match self {
+      Self::Field => "a field takes no word: `express` and `name = \"…\"` go on the variant",
+      Self::Parameter => "a generic parameter takes no word",
+    }
+  }
+}
+
+/// Refuses every `#[fairlane(…)]` among `attrs`, where `place` takes no word: each word by its
+/// name, and an attribute that holds none as a whole.
+fn misplaced(attrs: &[Attribute], place: Place, errors: &mut Errors) {
+  for attr in fairlane_attrs(attrs) {
+    let words = match &attr.meta {
+      Meta::List(list) if matches!(list.delimiter, MacroDelimiter::Paren(_)) => {
+        list_words(list.tokens.clone(), errors)
+      }
+      _ => Vec::new(),
+    };
+    if words.is_empty() {
+      errors.push(syn::Error::new_spanned(attr, place.bare()));
+    }
+    for word in words {
+      errors.push(word.refuse(place.refusal(&word.text())));
+    }
+  }
+}
+
+/// A message's generic parameters take no word: one written there would be inert, so each is
+/// refused by its name. Nor may a parameter take a name of the reserved namespace.
 pub(crate) fn generics(generics: &Generics, errors: &mut Errors) {
   for param in &generics.params {
-    let attrs = match param {
-      GenericParam::Lifetime(param) => &param.attrs,
-      GenericParam::Type(param) => &param.attrs,
-      GenericParam::Const(param) => &param.attrs,
+    let (attrs, ident) = match param {
+      GenericParam::Lifetime(param) => (&param.attrs, &param.lifetime.ident),
+      GenericParam::Type(param) => (&param.attrs, &param.ident),
+      GenericParam::Const(param) => (&param.attrs, &param.ident),
     };
-    for attr in fairlane_attrs(attrs) {
-      errors.push(syn::Error::new_spanned(
-        attr,
-        "a generic parameter takes no word",
+    misplaced(attrs, Place::Parameter, errors);
+    not_reserved(ident, errors);
+  }
+}
+
+/// Refuses a type parameter named like the message: the impl's header names the message inside the
+/// message's generics, where such a parameter would hide it. Everything else the impl reaches from
+/// the caller's crate, the trait and the lane enum, is bound outside those generics, where no
+/// parameter is in scope.
+pub(crate) fn shadowing(generics: &Generics, message: &Ident, errors: &mut Errors) {
+  let message = message.unraw();
+  for param in generics.type_params() {
+    if param.ident.unraw() == message {
+      errors.push(syn::Error::new(
+        param.ident.span(),
+        format!(
+          "a generic parameter cannot take the message's own name `{message}`: the derive's \
+           impl names the message by it"
+        ),
       ));
     }
   }
