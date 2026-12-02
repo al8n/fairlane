@@ -9,7 +9,7 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 documentation = "https://docs.rs/fairlane-derive"
-description = "`#[derive(Lane)]` for fairlane. Use it through fairlane's `derive` feature."
+description = "`#[derive(Lane)]` and `#[derive(Routed)]` for fairlane. Use them through fairlane's `derive` feature."
 
 [lib]
 proc-macro = true

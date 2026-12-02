@@ -1,0 +1,5 @@
+error: `lane` is given twice
+ --> tests/ui/routed_lane_twice.rs:2:27
+  |
+2 | #[fairlane(lane = "Prio", lane(type = "Tier"))]
+  |                           ^^^^

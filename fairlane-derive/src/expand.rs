@@ -1,11 +1,18 @@
-use proc_macro2::{Literal, Span, TokenStream};
-use quote::quote;
+//! The two derives. Each reads its input with the shared reader and emits the `impl Lane` with the
+//! shared emitter, so a word, a refusal and the lane limit are one piece of code for both.
+
+use proc_macro2::TokenStream;
+use quote::{format_ident, quote};
 use syn::{
-  Attribute, Data, DeriveInput, Fields, Ident, LitStr, Path, Variant, ext::IdentExt,
-  spanned::Spanned,
+  Attribute, Data, DeriveInput, Ident, Meta, Path, Token, ext::IdentExt, punctuated::Punctuated,
 };
 
-/// The `impl fairlane::Lane` for `input`, or every refusal found, combined.
+use crate::{
+  emit,
+  read::{self, Derive, Errors},
+};
+
+/// `#[derive(Lane)]`: the `impl fairlane::Lane` for `input`, or every refusal found, combined.
 pub(crate) fn lane(input: &DeriveInput) -> syn::Result<TokenStream> {
   let Data::Enum(data) = &input.data else {
     return Err(syn::Error::new_spanned(
@@ -15,7 +22,7 @@ pub(crate) fn lane(input: &DeriveInput) -> syn::Result<TokenStream> {
   };
 
   let mut errors = Errors::default();
-  let krate = container(&input.attrs, &mut errors);
+  let words = read::container(&input.attrs, Derive::Lane, &mut errors);
 
   // A where clause alone names no parameter: it goes onto the impl as written.
   if !input.generics.params.is_empty() {
@@ -30,256 +37,151 @@ pub(crate) fn lane(input: &DeriveInput) -> syn::Result<TokenStream> {
       "`Lane` needs at least one variant: a vocabulary with no lane makes no channel",
     ));
   }
-
-  let mut lanes: Vec<LaneVariant<'_>> = Vec::with_capacity(data.variants.len());
-  for variant in &data.variants {
-    if let Some(lane) = lane_variant(variant, &mut errors) {
-      if let Some(express) = lane.express {
-        if lanes.iter().any(|earlier| earlier.express.is_none()) {
-          errors.push(syn::Error::new(
-            express,
-            "an express lane must come before every lane that is not express",
-          ));
-        }
-      }
-      if let Some(earlier) = lanes.iter().find(|earlier| earlier.name == lane.name) {
-        errors.push(syn::Error::new(
-          lane.name_span,
-          format!(
-            "the lane name \"{}\" is given to `{}` already",
-            lane.name, earlier.ident
-          ),
-        ));
-      }
-      lanes.push(lane);
-    }
-  }
+  let lanes = read::variants(&data.variants, Derive::Lane, &mut errors);
   errors.finish()?;
 
   let ident = &input.ident;
-  let where_clause = &input.generics.where_clause;
-  let krate = krate.unwrap_or_else(|| syn::parse_quote!(::fairlane));
-  let count = Literal::usize_unsuffixed(lanes.len());
-  let indices: Vec<Literal> = (0..lanes.len()).map(Literal::usize_unsuffixed).collect();
-  let variants: Vec<&Ident> = lanes.iter().map(|lane| lane.ident).collect();
-  let names: Vec<&str> = lanes.iter().map(|lane| lane.name.as_str()).collect();
-  let express: Vec<bool> = lanes.iter().map(|lane| lane.express.is_some()).collect();
-  let messages: Vec<String> = lanes
-    .iter()
-    .enumerate()
-    .map(|(index, lane)| format!("`{ident}::{}` must have discriminant {index}", lane.ident))
-    .collect();
   // A const panic cannot format the limit, so the message names the count and the cause; the
   // limit itself has one source, the crate's `__private::MAX_LANES`.
   let too_many = format!(
     "`{ident}` has {} lanes, more than a fairlane channel holds (see `Lane::N`)",
     lanes.len()
   );
+  Ok(emit::lane_impl(
+    &root(words.krate),
+    ident,
+    input.generics.where_clause.as_ref(),
+    &lanes,
+    &too_many,
+  ))
+}
+
+/// `#[derive(Routed)]`: beside the message `input`, the enum of its lanes, one for each variant in
+/// their order, with its `impl fairlane::Lane`; and the message's `impl fairlane::Routed`. Or every
+/// refusal found, combined.
+pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
+  let Data::Enum(data) = &input.data else {
+    return Err(syn::Error::new_spanned(
+      &input.ident,
+      "`Routed` can only be derived for an enum",
+    ));
+  };
+
+  let mut errors = Errors::default();
+  let words = read::container(&input.attrs, Derive::Routed, &mut errors);
+  read::generics(&input.generics, &mut errors);
+  if data.variants.is_empty() {
+    errors.push(syn::Error::new_spanned(
+      &input.ident,
+      "`Routed` needs at least one variant: a message with no variant goes to no lane",
+    ));
+  }
+  let lanes = read::variants(&data.variants, Derive::Routed, &mut errors);
+  let message = input.ident.unraw();
+  if let Some(clash) = words.lane.as_ref().filter(|lane| lane.unraw() == message) {
+    errors.push(syn::Error::new(
+      clash.span(),
+      format!("`lane` names the lane enum, which cannot take the message's own name `{message}`"),
+    ));
+  }
+  errors.finish()?;
+
+  let ident = &input.ident;
+  let krate = root(words.krate);
+  // `format_ident!` keeps the message's span, and leaves a raw prefix out: `r#Type` gives
+  // `TypeLane`.
+  let lane_enum = words.lane.unwrap_or_else(|| format_ident!("{}Lane", ident));
+  let vis = &input.vis;
+  // The lane set is exactly as open as the message, and as visible in the docs.
+  let open = input
+    .attrs
+    .iter()
+    .any(|attr| attr.path().is_ident("non_exhaustive"))
+    .then(|| quote!(#[non_exhaustive]));
+  let hidden = input
+    .attrs
+    .iter()
+    .any(doc_hidden)
+    .then(|| quote!(#[doc(hidden)]));
+  let doc = format!(
+    "The lanes of [`{message}`]: one for each of its variants, in their order. Written by \
+     `#[derive(Routed)]` on [`{message}`]."
+  );
+  let variants: Vec<&Ident> = lanes.iter().map(|lane| lane.ident).collect();
+  let docs: Vec<String> = lanes
+    .iter()
+    .map(|lane| {
+      let express = if lane.express.is_some() {
+        " Express."
+      } else {
+        ""
+      };
+      format!(
+        "The lane of [`{message}::{}`].{express}",
+        lane.ident.unraw()
+      )
+    })
+    .collect();
+  let count = lanes.len();
+  let named = lane_enum.unraw();
+  let too_many = format!(
+    "`{message}` has {count} variants, so `{named}` would have {count} lanes, more than a \
+     fairlane channel holds (see `Lane::N`)"
+  );
+  // The lane enum has no generic parameter, so it takes no where clause either: the message's
+  // can name the message's own parameters.
+  let lane_impl = emit::lane_impl(&krate, &lane_enum, None, &lanes, &too_many);
+  let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
 
   Ok(quote! {
+    #[doc = #doc]
+    #open
+    #hidden
+    #[derive(
+      ::core::clone::Clone,
+      ::core::marker::Copy,
+      ::core::cmp::PartialEq,
+      ::core::cmp::Eq,
+      ::core::hash::Hash,
+      ::core::fmt::Debug
+    )]
+    #vis enum #lane_enum {
+      #( #[doc = #docs] #variants, )*
+    }
+
+    #lane_impl
+
+    // The message's lifetimes are its own tokens: one that its type names once is named once in
+    // this header too, which the caller's `single_use_lifetimes` would report.
     #[automatically_derived]
-    impl #krate::__private::Lane for #ident #where_clause {
-      type N = #krate::__private::typenum::U<#count>;
+    #[allow(single_use_lifetimes)]
+    impl #impl_generics #krate::__private::Routed for #ident #ty_generics #where_clause {
+      type Lane = #lane_enum;
 
       #[inline]
-      fn index(self) -> ::core::primitive::usize {
-        self as ::core::primitive::usize
-      }
-
-      #[inline]
-      fn from_index(index: ::core::primitive::usize) -> ::core::option::Option<Self> {
-        match index {
-          #( #indices => ::core::option::Option::Some(Self::#variants), )*
-          _ => ::core::option::Option::None,
-        }
-      }
-
-      #[inline]
-      fn as_str(self) -> &'static ::core::primitive::str {
+      fn lane(&self) -> #lane_enum {
         match self {
-          #( Self::#variants => #names, )*
+          #( Self::#variants { .. } => #lane_enum::#variants, )*
         }
       }
-
-      #[inline]
-      fn is_express(self) -> ::core::primitive::bool {
-        match self {
-          #( Self::#variants => #express, )*
-        }
-      }
-    }
-
-    #[allow(clippy::assertions_on_constants)]
-    const _: () = {
-      #( ::core::assert!(#ident::#variants as ::core::primitive::usize == #indices, #messages); )*
-      ::core::assert!(#count <= #krate::__private::MAX_LANES, #too_many);
-    };
-  })
-}
-
-/// One variant, read.
-struct LaneVariant<'a> {
-  ident: &'a Ident,
-  name: String,
-  name_span: Span,
-  /// The span of the `express` word, where it is given.
-  express: Option<Span>,
-}
-
-fn lane_variant<'a>(variant: &'a Variant, errors: &mut Errors) -> Option<LaneVariant<'a>> {
-  let mut fine = true;
-  if !matches!(variant.fields, Fields::Unit) {
-    errors.push(syn::Error::new_spanned(
-      &variant.fields,
-      "a lane is a unit variant: it cannot carry fields",
-    ));
-    fine = false;
-  }
-  if let Some((_, discriminant)) = &variant.discriminant {
-    errors.push(syn::Error::new_spanned(
-      discriminant,
-      "a lane takes its index from its place in the declaration: remove the discriminant",
-    ));
-    fine = false;
-  }
-
-  let mut express: Option<Span> = None;
-  let mut name: Option<LitStr> = None;
-  for attr in fairlane_attrs(&variant.attrs) {
-    let parsed = attr.parse_nested_meta(|meta| {
-      if meta.path.is_ident("express") {
-        if express.is_some() {
-          return Err(meta.error("`express` is given twice"));
-        }
-        express = Some(meta.path.span());
-        Ok(())
-      } else if meta.path.is_ident("name") {
-        if name.is_some() {
-          return Err(meta.error("`name` is given twice"));
-        }
-        let value: LitStr = meta.value()?.parse()?;
-        if value.value().is_empty() {
-          return Err(syn::Error::new(
-            value.span(),
-            "a lane's name cannot be empty",
-          ));
-        }
-        name = Some(value);
-        Ok(())
-      } else {
-        Err(meta.error(format!(
-          "unknown word `{}` on a variant: a variant takes `express` and `name = \"…\"`",
-          path_text(&meta.path)
-        )))
-      }
-    });
-    if let Err(error) = parsed {
-      errors.push(error);
-      fine = false;
-    }
-  }
-
-  fine.then(|| {
-    let (name, name_span) = match name {
-      Some(name) => (name.value(), name.span()),
-      None => (
-        snake_case(&variant.ident.unraw().to_string()),
-        variant.ident.span(),
-      ),
-    };
-    LaneVariant {
-      ident: &variant.ident,
-      name,
-      name_span,
-      express,
     }
   })
 }
 
-/// The enum's own words: `crate = "…"`.
-fn container(attrs: &[Attribute], errors: &mut Errors) -> Option<Path> {
-  let mut krate: Option<Path> = None;
-  for attr in fairlane_attrs(attrs) {
-    let parsed = attr.parse_nested_meta(|meta| {
-      if meta.path.is_ident("crate") {
-        if krate.is_some() {
-          return Err(meta.error("`crate` is given twice"));
-        }
-        let value: LitStr = meta.value()?.parse()?;
-        krate = Some(value.parse::<Path>().map_err(|_| {
-          syn::Error::new(
-            value.span(),
-            "`crate` takes a path to fairlane, such as \"my_crate::fairlane\"",
-          )
-        })?);
-        Ok(())
-      } else {
-        Err(meta.error(format!(
-          "unknown word `{}` on the enum: the enum takes `crate = \"…\"`",
-          path_text(&meta.path)
-        )))
-      }
-    });
-    if let Err(error) = parsed {
-      errors.push(error);
-    }
-  }
-  krate
+/// The root of every path a derive emits: `crate = "…"`, else `::fairlane`.
+fn root(krate: Option<Path>) -> Path {
+  krate.unwrap_or_else(|| syn::parse_quote!(::fairlane))
 }
 
-fn fairlane_attrs(attrs: &[Attribute]) -> impl Iterator<Item = &Attribute> {
-  attrs.iter().filter(|attr| attr.path().is_ident("fairlane"))
-}
-
-fn path_text(path: &Path) -> String {
-  path
-    .segments
-    .iter()
-    .map(|segment| segment.ident.unraw().to_string())
-    .collect::<Vec<_>>()
-    .join("::")
-}
-
-/// `HttpServer` and `HTTPServer` read `http_server`; `V2Lane` reads `v2_lane`.
-pub(crate) fn snake_case(name: &str) -> String {
-  let chars: Vec<char> = name.chars().collect();
-  let mut out = String::with_capacity(name.len() + 4);
-  for (at, &c) in chars.iter().enumerate() {
-    if c.is_uppercase() {
-      let boundary = at > 0 && {
-        let before = chars[at - 1];
-        let after_is_lower = chars.get(at + 1).is_some_and(|next| next.is_lowercase());
-        before != '_'
-          && (before.is_lowercase()
-            || before.is_ascii_digit()
-            || (before.is_uppercase() && after_is_lower))
-      };
-      if boundary {
-        out.push('_');
-      }
-      out.extend(c.to_lowercase());
-    } else {
-      out.push(c);
-    }
-  }
-  out
-}
-
-/// Every refusal of one derive, reported together.
-#[derive(Default)]
-struct Errors(Option<syn::Error>);
-
-impl Errors {
-  fn push(&mut self, error: syn::Error) {
-    match &mut self.0 {
-      Some(first) => first.combine(error),
-      None => self.0 = Some(error),
-    }
-  }
-
-  fn finish(self) -> syn::Result<()> {
-    self.0.map_or(Ok(()), Err)
-  }
+/// Whether `attr` is `#[doc(hidden)]`, alone or among other doc words.
+fn doc_hidden(attr: &Attribute) -> bool {
+  let Meta::List(list) = &attr.meta else {
+    return false;
+  };
+  list.path.is_ident("doc")
+    && list
+      .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+      .is_ok_and(|words| words.iter().any(|word| word.path().is_ident("hidden")))
 }
 
 #[cfg(test)]

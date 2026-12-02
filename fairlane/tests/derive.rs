@@ -1,4 +1,7 @@
-use fairlane::{Lane, PerLane};
+use core::{fmt::Debug, hash::Hash, num::NonZeroUsize};
+
+use fairlane::{Lane, LaneOptions, Options, PerLane, Quota, Routed};
+use jobs::{Job, JobLane};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Lane)]
 enum Urgency {
@@ -56,4 +59,142 @@ fn derived_lanes_size_their_tables() {
   });
   assert_eq!(table.iter().count(), 3);
   assert_eq!(*table.get(Urgency::BatchJob), 3);
+}
+
+/// A message in a module of its own: the parent names its lane enum, which has the message's
+/// visibility.
+mod jobs {
+  #[derive(Debug, fairlane::Routed)]
+  pub(crate) enum Job {
+    #[fairlane(express)]
+    Control(&'static str),
+    Interactive {
+      query: u32,
+    },
+    #[fairlane(name = "bulk")]
+    Batch(Vec<u8>),
+    Tick,
+  }
+}
+
+/// The traits the lane enum is ruled to derive.
+fn ruled<L: Clone + Copy + PartialEq + Eq + Hash + Debug>(_: L) {}
+
+/// The lane enum is written as ruled: a lane for each variant, of a tuple, a struct or a unit
+/// variant alike, named after it and numbered by its place, with the variants' words.
+#[test]
+fn the_lane_enum_is_written_as_ruled() {
+  ruled(JobLane::Control);
+  let jobs = [
+    Job::Control("pause"),
+    Job::Interactive { query: 7 },
+    Job::Batch(vec![1, 2]),
+    Job::Tick,
+  ];
+  let lanes = [
+    JobLane::Control,
+    JobLane::Interactive,
+    JobLane::Batch,
+    JobLane::Tick,
+  ];
+  for (index, (job, lane)) in jobs.iter().zip(lanes).enumerate() {
+    assert_eq!(job.lane(), lane, "{job:?}");
+    assert_eq!(lane.index(), index);
+    assert_eq!(JobLane::from_index(index), Some(lane));
+  }
+  assert_eq!(JobLane::from_index(4), None);
+  let names: Vec<&str> = lanes.iter().map(|lane| lane.as_str()).collect();
+  assert_eq!(names, ["control", "interactive", "bulk", "tick"]);
+  let express: Vec<bool> = lanes.iter().map(|lane| lane.is_express()).collect();
+  assert_eq!(express, [true, false, false, false]);
+}
+
+#[derive(Routed)]
+#[fairlane(lane = "Prio")]
+enum Short {
+  One,
+  Two,
+}
+
+/// The long form, beside `crate = "…"`: the emitted paths go through the re-export.
+#[derive(Routed)]
+#[fairlane(lane(type = "Tier"), crate = "crate::reexport::fairlane")]
+enum Long {
+  One,
+  Two,
+}
+
+/// Both forms of `lane` name the lane enum.
+#[test]
+fn both_forms_of_lane_name_the_lane_enum() {
+  assert_eq!(
+    [Short::One.lane(), Short::Two.lane()],
+    [Prio::One, Prio::Two]
+  );
+  assert_eq!([Long::One.lane(), Long::Two.lane()], [Tier::One, Tier::Two]);
+}
+
+/// A message with every kind of generic parameter, and a where clause.
+#[derive(Routed)]
+enum Generic<'a, T, const N: usize>
+where
+  T: Clone,
+{
+  Borrowed(&'a str),
+  Data([T; N]),
+  Empty,
+}
+
+/// The message's generics are carried onto its `impl Routed`, and the lane enum has none: every
+/// instance of the message shares it.
+#[test]
+fn generics_are_carried_and_the_lane_enum_has_none() {
+  let bytes: Generic<'_, u8, 2> = Generic::Data([1, 2]);
+  let text: Generic<'_, String, 1> = Generic::Borrowed("x");
+  let empty: Generic<'_, u8, 0> = Generic::Empty;
+  let lanes: [GenericLane; 3] = [bytes.lane(), text.lane(), empty.lane()];
+  assert_eq!(
+    lanes,
+    [GenericLane::Data, GenericLane::Borrowed, GenericLane::Empty]
+  );
+  assert!(matches!(bytes, Generic::Data([1, 2])));
+  assert!(matches!(text, Generic::Borrowed("x")));
+}
+
+/// A derived message and its lane enum run a channel: each message comes out of the lane of its
+/// own variant, and the express lane's first.
+#[test]
+fn a_derived_message_runs_a_channel() {
+  let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(4).unwrap()));
+  let (tx, rx) = fairlane::channel::<Job, JobLane>(options).unwrap();
+  tx.route_blocking(Job::Tick).unwrap();
+  tx.route_blocking(Job::Batch(vec![1, 2])).unwrap();
+  tx.route_blocking(Job::Interactive { query: 7 }).unwrap();
+  tx.route_blocking(Job::Control("pause")).unwrap();
+  let mut batch = Vec::new();
+  rx.recv_many_blocking(&mut batch, Quota::up_to(8)).unwrap();
+  assert_eq!(batch.len(), 4);
+  assert_eq!(batch[0].lane(), JobLane::Control, "the express lane first");
+  for received in batch {
+    let lane = received.lane();
+    match received.into_item() {
+      Job::Control(command) => assert_eq!((lane, command), (JobLane::Control, "pause")),
+      Job::Interactive { query } => assert_eq!((lane, query), (JobLane::Interactive, 7)),
+      Job::Batch(rows) => assert_eq!((lane, rows), (JobLane::Batch, vec![1, 2])),
+      Job::Tick => assert_eq!(lane, JobLane::Tick),
+    }
+  }
+}
+
+/// A message whose variants carry discriminants.
+#[derive(Routed)]
+enum Coded {
+  A = 5,
+  B = 9,
+}
+
+/// A lane's index is its variant's place, not the variant's discriminant.
+#[test]
+fn a_lane_is_numbered_by_its_variants_place() {
+  assert_eq!([Coded::A.lane().index(), Coded::B.lane().index()], [0, 1]);
 }
