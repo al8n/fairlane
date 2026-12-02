@@ -102,3 +102,35 @@ impl<T> fmt::Display for TrySendError<T> {
 }
 
 impl<T> core::error::Error for TrySendError<T> {}
+
+/// Why a permit's [`route`](crate::Permit::route) committed nothing, with the message.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RouteError<T> {
+  /// The message names another lane than the permit's. Nothing was committed, and the permit's
+  /// room went back.
+  WrongLane(T),
+  /// The channel closed after the permit was granted, or the permit's lane has spent its
+  /// positions and closed alone: where [`Permit::send`](crate::Permit::send) answers
+  /// [`SendError`].
+  Closed(T),
+}
+
+impl<T> fmt::Debug for RouteError<T> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::WrongLane(_) => f.write_str("WrongLane(..)"),
+      Self::Closed(_) => f.write_str("Closed(..)"),
+    }
+  }
+}
+
+impl<T> fmt::Display for RouteError<T> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::WrongLane(_) => f.write_str("the message names another lane than the permit's"),
+      Self::Closed(_) => f.write_str("sending on a closed channel"),
+    }
+  }
+}
+
+impl<T> core::error::Error for RouteError<T> {}

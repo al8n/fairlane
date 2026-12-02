@@ -52,7 +52,8 @@ impl<T, L: Lane> Received<T, L> {
     &self.item
   }
 
-  /// The lane it was committed to.
+  /// The lane it was committed to. For a message sent through a routed door, it is the lane the
+  /// message named there.
   #[inline]
   pub fn lane(&self) -> L {
     self.lane
