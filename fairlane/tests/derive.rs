@@ -285,6 +285,30 @@ fn a_keywords_raw_form_names_the_lane_enum() {
   assert!(matches!(job, keyword::Job::Work(4)));
 }
 
+/// A type that names the lifetime `'a` of wherever it is expanded.
+macro_rules! byte_ref {
+  () => {
+    &'a u8
+  };
+}
+
+/// A message whose bound names its lifetime through a macro, where a derive cannot see it.
+#[derive(Routed)]
+enum Through<'a, T: Into<byte_ref!()>> {
+  Item(&'a T),
+}
+
+/// The impl declares every lifetime as written, so a bound that names one through a macro holds
+/// there too.
+#[test]
+fn a_lifetime_named_through_a_macro_stays_declared() {
+  let byte = 7_u8;
+  let reference = &byte;
+  let item = Through::Item(&reference);
+  assert_eq!(item.lane(), ThroughLane::Item);
+  assert!(matches!(item, Through::Item(&&7)));
+}
+
 /// A message whose `crate = "…"` path is a keyword's raw form: the crate under a name that edition
 /// 2024 reserves.
 mod raw_path {
@@ -305,9 +329,50 @@ fn a_crate_path_takes_a_keywords_raw_form() {
   assert!(matches!(task, raw_path::Task::Work(1)));
 }
 
+/// Messages whose names break the naming lints their module denies, each allowed on the message
+/// alone. The names the derive declares from them, the lane enum's, its lanes' and the impl's
+/// parameters', lifetimes among them, take the message's lint levels with them.
+#[deny(non_camel_case_types, non_upper_case_globals, non_snake_case)]
+mod lints {
+  #[allow(non_camel_case_types, non_upper_case_globals)]
+  #[derive(fairlane::Routed)]
+  pub(crate) enum job<t, const n: usize> {
+    work([t; n]),
+  }
+
+  #[allow(non_snake_case)]
+  #[derive(fairlane::Routed)]
+  pub(crate) enum Borrow<'A> {
+    Text(&'A str),
+  }
+
+  /// A lane and a parameter that each allow their own name, the message nothing.
+  #[derive(fairlane::Routed)]
+  pub(crate) enum Mixed<#[allow(non_camel_case_types)] t> {
+    #[allow(non_camel_case_types)]
+    low(t),
+    High,
+  }
+}
+
+/// A lint the caller allows on a message does not fire on the names the derive writes from it.
+#[test]
+fn a_lint_allowed_on_the_message_stays_off_the_derives_names() {
+  let job: lints::job<u8, 2> = lints::job::work([1, 2]);
+  assert_eq!(job.lane(), lints::jobLane::work);
+  assert!(matches!(job, lints::job::work([1, 2])));
+  let text = lints::Borrow::Text("x");
+  assert_eq!(text.lane(), lints::BorrowLane::Text);
+  assert!(matches!(text, lints::Borrow::Text("x")));
+  let low = lints::Mixed::low(1_u8);
+  assert_eq!(low.lane(), lints::MixedLane::low);
+  assert_eq!(lints::Mixed::<u8>::High.lane(), lints::MixedLane::High);
+  assert!(matches!(low, lints::Mixed::low(1)));
+}
+
 /// Derived enums in a module that forbids each lint a derive once allowed in its output: a `forbid`
-/// refuses an `allow` beneath it, so the derives emit none. The routed impl names each lifetime it
-/// declares twice, and writes `'_` for one that its message's type alone would name.
+/// refuses an `allow` beneath it, so the derives emit none. The routed impl names every lifetime as
+/// written, with a `'a: 'a` predicate for each, so it names each one at least twice.
 #[forbid(
   single_use_lifetimes,
   non_camel_case_types,
@@ -324,12 +389,13 @@ mod forbidden {
     Text(&'a str),
   }
 
+  /// `'a` has a bound of its own, a parameter's bound names it, and the where clause names `'b`.
   #[derive(fairlane::Routed)]
-  pub(crate) enum Bounded<'a: 'b, 'b, T: 'a>
+  pub(crate) enum Bounded<'a: 'b, 'b, T: PartialEq<&'a str>>
   where
-    T: 'b,
+    &'b str: Copy,
   {
-    Pair(&'a T, &'b T),
+    Pair(&'a str, &'b str, T),
   }
 
   #[derive(Debug, Clone, Copy, PartialEq, Eq, fairlane::Lane)]
@@ -342,15 +408,14 @@ mod forbidden {
 #[test]
 fn a_module_that_forbids_the_lints_takes_the_derives() {
   let text = String::from("x");
-  let (one, two) = (1_u8, 2_u8);
   let borrowed = forbidden::Borrowed::Text(&text);
-  let pair = forbidden::Bounded::Pair(&one, &two);
+  let pair = forbidden::Bounded::Pair("x", "y", "z");
   assert_eq!(forbidden::Plain::Work.lane(), forbidden::PlainLane::Work);
   assert_eq!(borrowed.lane(), forbidden::BorrowedLane::Text);
   assert_eq!(pair.lane(), forbidden::BoundedLane::Pair);
   assert_eq!(forbidden::Band::One.index(), 0);
   assert!(matches!(borrowed, forbidden::Borrowed::Text("x")));
-  assert!(matches!(pair, forbidden::Bounded::Pair(&1, &2)));
+  assert!(matches!(pair, forbidden::Bounded::Pair("x", "y", "z")));
 }
 
 /// A caller's constants beside derived enums, named like a binding a derive could make: every name

@@ -342,8 +342,8 @@ fn routes_each_variant_to_the_lane_of_its_name() {
   );
   assert!(
     out.contains(
-      "impl < T : Clone , const N : usize > __fairlane_Routed for Job < '_ , T , { N } > where \
-       T : Send {"
+      "impl < 'a , T : Clone , const N : usize > __fairlane_Routed for Job < 'a , T , { N } > \
+       where T : Send , 'a : 'a {"
     ),
     "{out}"
   );
@@ -374,15 +374,15 @@ fn passes_a_const_parameter_as_a_const() {
   );
 }
 
-/// The routed impl's header declares a lifetime only where it names it twice, and writes `'_` in
-/// the message's type for one it would name once there; its own bounds go into the where clause.
-/// `single_use_lifetimes` has nothing to report, and neither derive emits a lint override, which a
-/// caller's `forbid` would refuse.
+/// The routed impl's header names every lifetime as the message declares it, bounds and all, and
+/// elides none; a `'a: 'a` predicate for each names it twice more. `single_use_lifetimes` has
+/// nothing to report, and neither derive emits a lint override, which a caller's `forbid` would
+/// refuse.
 #[test]
-fn names_every_lifetime_it_declares_twice_and_overrides_no_lint() {
+fn names_every_lifetime_as_written_and_overrides_no_lint() {
   let out = routed_expansion(parse_quote! { enum Job<'a> { Text(&'a str) } });
   assert!(
-    out.contains("impl __fairlane_Routed for Job < '_ > {"),
+    out.contains("impl < 'a > __fairlane_Routed for Job < 'a > where 'a : 'a {"),
     "{out}"
   );
   let out = routed_expansion(parse_quote! {
@@ -390,8 +390,8 @@ fn names_every_lifetime_it_declares_twice_and_overrides_no_lint() {
   });
   assert!(
     out.contains(
-      "impl < 'a , 'b , 'c , T : 'c > __fairlane_Routed for Job < 'a , 'b , 'c , T > where T : \
-       Send , 'a : 'b {"
+      "impl < 'a : 'b , 'b , 'c , T : 'c > __fairlane_Routed for Job < 'a , 'b , 'c , T > where \
+       T : Send , 'a : 'a , 'b : 'b , 'c : 'c {"
     ),
     "{out}"
   );
@@ -418,6 +418,74 @@ fn emits_a_raw_crate_segment_raw() {
   );
 }
 
+/// Every item the routed derive writes takes the message's lint levels: the lane enum, its `Lane`
+/// impl and assertions, and the `Routed` impl, so an allowance on the message covers the names
+/// they declare from its own. `expect` is copied as `allow`, which an item where the lint does not
+/// fire leaves unreported. The lane derive's impl and assertions take their enum's.
+#[test]
+fn copies_the_messages_lint_levels() {
+  let out = routed_expansion(parse_quote! {
+    #[allow(non_camel_case_types)]
+    #[r#warn(unused)]
+    #[deny(missing_docs)]
+    #[expect(dead_code, reason = "unused")]
+    #[doc = "A message."]
+    enum job { work }
+  });
+  for level in [
+    "# [allow (non_camel_case_types)]",
+    "# [r#warn (unused)]",
+    "# [deny (missing_docs)]",
+    "# [allow (dead_code , reason = \"unused\")]",
+  ] {
+    assert_eq!(out.matches(level).count(), 4, "{level}: {out}");
+  }
+  assert!(!out.contains("expect"), "{out}");
+  let out = expansion(parse_quote! { #[allow(non_camel_case_types)] enum urgency { one } });
+  assert_eq!(
+    out.matches("# [allow (non_camel_case_types)]").count(),
+    2,
+    "{out}"
+  );
+}
+
+/// Each lane takes its variant's own lint levels, and each of the impl's parameters the message
+/// parameter's, `expect` as `allow`; the message's go on the block that holds the routed impl, so
+/// the import and the alias in it take them too.
+#[test]
+fn copies_each_declarations_lint_levels() {
+  let out = routed_expansion(parse_quote! {
+    #[allow(dead_code)]
+    enum Job<#[allow(non_camel_case_types)] t, #[expect(non_upper_case_globals)] const n: usize> {
+      #[allow(non_camel_case_types)]
+      low([t; n]),
+      High,
+    }
+  });
+  assert!(
+    out.contains("# [doc = \"The lane of [`Job::low`].\"] # [allow (non_camel_case_types)] low ,"),
+    "{out}"
+  );
+  assert!(
+    out.contains("# [doc = \"The lane of [`Job::High`].\"] High ,"),
+    "{out}"
+  );
+  assert!(
+    out.contains(
+      "impl < # [allow (non_camel_case_types)] t , # [allow (non_upper_case_globals)] const n : \
+       usize > __fairlane_Routed for Job < t , { n } >"
+    ),
+    "{out}"
+  );
+  assert!(
+    out.contains(
+      "# [allow (dead_code)] const _ : () = { use :: fairlane :: __private :: Routed as \
+       __fairlane_Routed ; type __fairlane_Lane = JobLane ; # [automatically_derived] impl"
+    ),
+    "{out}"
+  );
+}
+
 /// The routed impl takes no attribute from the message's parameters: each is the message's, and a
 /// derive helper's would stand outside its derive's scope in the impl. Their bounds stay.
 #[test]
@@ -425,7 +493,8 @@ fn leaves_the_parameters_attributes_out_of_the_impl() {
   let out = routed_expansion(parse_quote! {
     enum Job<#[mark] 'a, #[mark] T: Clone, #[mark] const N: usize> { Work(&'a [T; N]) }
   });
-  assert!(!out.contains("mark"), "{out}");
+  // Every expansion names `::core::marker::Copy`, so the attribute is looked for whole.
+  assert!(!out.contains("# [mark]"), "{out}");
   assert!(out.contains("T : Clone"), "{out}");
   assert!(out.contains("const N : usize"), "{out}");
 }
@@ -454,10 +523,10 @@ fn names_every_path_through_private() {
   }
 }
 
-/// The lane enum takes `#[non_exhaustive]` and `#[doc(hidden)]` from the message, and no other
-/// attribute; a variant's attributes stay with the variant.
+/// The lane enum takes `#[non_exhaustive]`, `#[doc(hidden)]` and the lint levels from the message,
+/// and no other attribute; a variant's attributes stay with the variant.
 #[test]
-fn takes_two_attributes_from_the_message() {
+fn takes_only_some_attributes_from_the_message() {
   let out = routed_expansion(parse_quote! {
     #[non_exhaustive]
     #[doc(hidden)]
@@ -474,7 +543,10 @@ fn takes_two_attributes_from_the_message() {
   assert!(lanes.contains("# [doc (hidden)]"), "{lanes}");
   assert_eq!(lanes.matches("non_exhaustive").count(), 1, "{lanes}");
   assert!(!lanes.contains("repr"), "{lanes}");
-  assert!(!lanes.contains("dead_code"), "{lanes}");
+  assert!(
+    lanes.contains("# [allow (dead_code)] # [derive ("),
+    "{lanes}"
+  );
 }
 
 /// rustc reads a raw identifier as its word, and so do the derives: the helper attribute and its
@@ -870,6 +942,13 @@ fn on_a_field(word: &str) -> String {
   format!(
     "`{word}` on a field: a field takes no word, and `express` and `name = \"…\"` go on the \
      variant"
+  )
+}
+
+fn in_the_generics(path: &str) -> String {
+  format!(
+    "`#[{path}]` inside the generics: a derive copies them onto its impl, where an attribute would \
+     stand outside the item it is written on; remove it"
   )
 }
 
@@ -1378,7 +1457,50 @@ fn every_refusal_is_reported_word_by_word() {
     ),
     routed_row(
       parse_quote! { enum Job<T> where T: Into<fn(#[fairlane(first)] u8)> { Work(T) } },
-      &[&inside("first")],
+      &[&in_the_generics("fairlane")],
+    ),
+    // Codex A5: an attribute inside the generics, which a derive copies onto its impl, is refused
+    // by name wherever it stands there: a bound, a default, the where clause. In a field's type it
+    // stays the caller's own.
+    routed_row(
+      parse_quote! { enum Job<T: From<fn(#[tag] u8)>> { A(T) } },
+      &[&in_the_generics("tag")],
+    ),
+    routed_row(
+      parse_quote! { enum Job<T = fn(#[tag] u8)> { A(T) } },
+      &[&in_the_generics("tag")],
+    ),
+    routed_row(
+      parse_quote! { enum Job<T> where T: From<fn(#[tag] u8)> { A(T) } },
+      &[&in_the_generics("tag")],
+    ),
+    routed_row(parse_quote! { enum Job { A(fn(#[tag] u8)) } }, &[]),
+    // Codex A5: a macro's arguments and an attribute's are opaque, in a field's type, an array's
+    // length and the generics alike: no word is read there, and no name refused. A macro's own name
+    // is read.
+    routed_row(
+      parse_quote! { enum Job { A(m!(#[fairlane(typo)] __fairlane_x)) } },
+      &[],
+    ),
+    routed_row(
+      parse_quote! { enum Job { A([u8; m!(#[fairlane(typo)])]) } },
+      &[],
+    ),
+    routed_row(
+      parse_quote! { enum Job<T: Into<m!(#[tag] __fairlane_x)>> { A(T) } },
+      &[],
+    ),
+    routed_row(
+      parse_quote! { enum Job { A(__fairlane_m!()) } },
+      &[RESERVED],
+    ),
+    routed_row(
+      parse_quote! { enum Job { A(fn(#[allow(unknown_lints, __fairlane_probe)] u8)) } },
+      &[],
+    ),
+    routed_row(
+      parse_quote! { enum Job<T: From<fn(#[allow(__fairlane_probe)] u8)>> { A(T) } },
+      &[&in_the_generics("allow")],
     ),
     routed_row(
       parse_quote! { enum Job { Work(fn(#[allow(unused)] u8)) } },
@@ -1511,6 +1633,10 @@ fn every_refusal_is_reported_word_by_word() {
     lane_row(
       parse_quote! { enum Urgency where u8: Into<__fairlane_X> { One } },
       &[RESERVED],
+    ),
+    lane_row(
+      parse_quote! { enum Urgency where u8: From<fn(#[tag] u8)> { One } },
+      &[&in_the_generics("tag")],
     ),
     lane_row(
       parse_quote! { #[fairlane(crate = 7, crate = "a")] enum Urgency { One } },
