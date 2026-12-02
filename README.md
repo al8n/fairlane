@@ -3,8 +3,8 @@
 </div>
 <div align="center">
 
-A bounded multi-lane MPMC channel: a bound per lane, an anti-starvation policy, batched
-receives, and both awaited and blocking doors.
+A bounded multi-lane MPMC channel: messages that name their own lane, a bound per lane, an
+anti-starvation policy, batched receives, and both awaited and blocking doors.
 
 [<img alt="github" src="https://img.shields.io/badge/github-al8n/fairlane-8da0cb?style=for-the-badge&logo=Github" height="22">][Github-url]
 [<img alt="Build" src="https://img.shields.io/github/actions/workflow/status/al8n/fairlane/ci.yml?logo=Github-Actions&style=for-the-badge" height="22">][CI-url]
@@ -22,6 +22,10 @@ receives, and both awaited and blocking doors.
 `fairlane` is a bounded MPMC channel whose capacity is divided into lanes. A lane is a priority
 class with its own queue and its own bound, so a full lane never holds a sender of another lane.
 
+- **A message can name its own lane.** `#[derive(Routed)]` on a payload enum writes its lanes, one
+  for each variant, and `tx.route(Job::Batch(rows))` sends each message to its own. Through the
+  routed doors (`route`, its `try_` and `_blocking` forms, and a permit's `route`), a lane receives
+  only its own variant. The plain doors take the lane they are given.
 - **Lanes are your own enum.** `#[derive(Lane)]` numbers them in declaration order; lane 0 is
   served first.
 - **Every lane has a bound,** and a capacity has no default: it is a required decision.
@@ -45,6 +49,43 @@ fairlane = { version = "0.1", features = ["derive"] }
 ```
 
 ## Quick start
+
+```rust
+use core::num::NonZeroUsize;
+
+use fairlane::{LaneOptions, Options, Quota, Routed};
+
+#[derive(Debug, Routed)]
+enum Job {
+  #[fairlane(express)]
+  Control(&'static str),
+  Interactive(u32),
+  Batch(Vec<u8>),
+}
+
+let options = Options::from_fn(|lane| match lane {
+  JobLane::Control => LaneOptions::new(NonZeroUsize::new(8).unwrap()),
+  JobLane::Interactive => LaneOptions::new(NonZeroUsize::new(64).unwrap()),
+  JobLane::Batch => LaneOptions::new(NonZeroUsize::new(1024).unwrap()),
+});
+let (tx, rx) = fairlane::channel::<Job, JobLane>(options).unwrap();
+
+tx.route_blocking(Job::Batch(vec![1, 2, 3])).unwrap();
+tx.route_blocking(Job::Interactive(7)).unwrap();
+tx.route_blocking(Job::Control("pause")).unwrap();
+
+let mut batch = Vec::new();
+rx.recv_many_blocking(&mut batch, Quota::up_to(8)).unwrap();
+let lanes: Vec<JobLane> = batch.iter().map(|received| received.lane()).collect();
+assert_eq!(lanes, [JobLane::Control, JobLane::Interactive, JobLane::Batch]);
+```
+
+The options name the lane type through `from_fn`'s `match`, so `fairlane::channel::<Job, _>`
+usually suffices; with `Options::from_fn(|_| …)`, name both.
+
+### One item type, any lane
+
+Any item goes to the lane its send names:
 
 ```rust
 use core::num::NonZeroUsize;
@@ -75,6 +116,8 @@ rx.recv_many_blocking(&mut batch, Quota::up_to(8)).unwrap();
 let items: Vec<&str> = batch.into_iter().map(|received| received.into_item()).collect();
 assert_eq!(items, ["pause", "search", "reindex"]);
 ```
+
+A channel of routed messages takes this form too: the lane given is used as it is.
 
 A channel of one lane is `bounded`. The awaited forms, and a permit:
 
@@ -119,9 +162,9 @@ a view of the waiting lanes and names the one owed, or none.
 
 ## Wakers, policies and items
 
-A channel runs three kinds of your code while it works: the `Waker`s of the tasks that wait on it,
-its `Policy`, and the destructors of its items. It has no executor of its own, so all of it runs on
-the thread of the call that set it off.
+A channel runs four kinds of your code while it works: the `Waker`s of the tasks that wait on it,
+its `Policy`, a routed message's `lane`, and the destructors of its items. It has no executor of its
+own, so all of it runs on the thread of the call that set it off.
 
 - **A `Waker` must not panic, must not block on the channel or wait for another party's progress
   through it, and must not call a fairlane channel operation,** from `wake`, `wake_by_ref`, `clone`
@@ -144,6 +187,8 @@ the thread of the call that set it off.
   run under a lock may. Where it is cheap to tell, the call is refused by name instead: a receive,
   or a reserve that must wait, made on the same thread inside the choice of the same channel,
   panics with the cause.
+- **A routed message's `lane` must not block, and must not call into fairlane.** It runs once at a
+  routed door's entry, and inside a permit's `route`, while that permit holds its unit.
 - **An item's `Drop` must not block on anyone who waits on the same channel.** A disconnect drops
   the items it lets go, and a refund can run beside an item's drop; a destructor that waits for a
   sender or a receiver of the channel may deadlock. A close runs the wakes it resolves before the
@@ -170,7 +215,7 @@ not swallowed: that would hide a bug in the executor or the policy.
 
 | Feature | Default | What it adds |
 | --- | --- | --- |
-| `derive` | no | `#[derive(Lane)]`, re-exported beside the trait |
+| `derive` | no | `#[derive(Lane)]` and `#[derive(Routed)]`, each re-exported beside its trait |
 | `serde` | no | `Serialize` and `Deserialize` for `LaneOptions`, `Options` and `PerLane`: a map keyed by each lane's name, every lane required |
 | `either` | no | `Policy` for `either::Either`: one policy of two, chosen at run time |
 | `test-util` | no | `ManualClock`, a clock a test sets |
@@ -186,7 +231,7 @@ MSRV.
 - The waits and wakes are modelled under [loom](https://crates.io/crates/loom), every actor its
   own thread.
 - The ring, the only `unsafe` code, runs under Miri with both Tree Borrows and Stacked Borrows.
-- The derive's refusals are compile-fail tests.
+- The derives' refusals are compile-fail tests.
 
 ## Benchmarks
 

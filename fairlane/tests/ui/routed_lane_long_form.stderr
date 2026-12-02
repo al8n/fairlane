@@ -1,0 +1,5 @@
+error: `lane(type = "…")` names the lane enum this derive writes: it takes one identifier, such as `lane(type = "Urgency")`
+ --> tests/ui/routed_lane_long_form.rs:2:24
+  |
+2 | #[fairlane(lane(type = "Prio<u8>"))]
+  |                        ^^^^^^^^^^

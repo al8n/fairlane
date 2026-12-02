@@ -1,0 +1,5 @@
+error: `Routed` needs at least one variant: a message with no variant goes to no lane
+ --> tests/ui/routed_no_variant.rs:2:6
+  |
+2 | enum Job {}
+  |      ^^^

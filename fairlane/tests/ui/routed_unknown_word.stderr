@@ -1,0 +1,5 @@
+error: unknown word `express` on the enum: the enum takes `lane = "…"` and `crate = "…"`
+ --> tests/ui/routed_unknown_word.rs:2:12
+  |
+2 | #[fairlane(express)]
+  |            ^^^^^^^

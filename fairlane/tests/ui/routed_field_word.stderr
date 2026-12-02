@@ -1,0 +1,5 @@
+error: a field takes no word: `express` and `name = "…"` go on the variant
+ --> tests/ui/routed_field_word.rs:3:7
+  |
+3 |   One(#[fairlane(express)] u8),
+  |       ^^^^^^^^^^^^^^^^^^^^

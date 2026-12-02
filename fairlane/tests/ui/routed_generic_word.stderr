@@ -1,0 +1,5 @@
+error: a generic parameter takes no word
+ --> tests/ui/routed_generic_word.rs:2:10
+  |
+2 | enum Job<#[fairlane(express)] T> {
+  |          ^^^^^^^^^^^^^^^^^^^^

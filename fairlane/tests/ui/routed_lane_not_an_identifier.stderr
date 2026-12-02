@@ -1,0 +1,5 @@
+error: `lane = "…"` names the lane enum this derive writes: it takes one identifier, such as `lane = "Urgency"`
+ --> tests/ui/routed_lane_not_an_identifier.rs:2:19
+  |
+2 | #[fairlane(lane = "jobs::Prio")]
+  |                   ^^^^^^^^^^^^

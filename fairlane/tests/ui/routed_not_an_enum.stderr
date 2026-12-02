@@ -1,0 +1,5 @@
+error: `Routed` can only be derived for an enum
+ --> tests/ui/routed_not_an_enum.rs:2:8
+  |
+2 | struct Job;
+  |        ^^^
