@@ -119,6 +119,8 @@ mod testing;
 pub mod __private {
   pub use typenum;
 
+  pub use crate::lane::Lane;
+
   /// The most lanes a vocabulary has: `Lane::N` is at most 256. The derive asserts it at compile
   /// time, and `Options::check` refuses a hand-written vocabulary past it.
   pub const MAX_LANES: usize = 256;
