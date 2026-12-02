@@ -100,7 +100,7 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
   let open = input
     .attrs
     .iter()
-    .any(|attr| attr.path().is_ident("non_exhaustive"))
+    .any(|attr| read::is_ident(attr.path(), "non_exhaustive"))
     .then(|| quote!(#[non_exhaustive]));
   let hidden = input
     .attrs
@@ -212,15 +212,19 @@ fn self_arguments(generics: &Generics) -> TokenStream {
   quote!(< #( #arguments ),* >)
 }
 
-/// Whether `attr` is `#[doc(hidden)]`, alone or among other doc words.
+/// Whether `attr` is `#[doc(hidden)]`, alone or among other doc words, each written raw or not.
 fn doc_hidden(attr: &Attribute) -> bool {
   let Meta::List(list) = &attr.meta else {
     return false;
   };
-  list.path.is_ident("doc")
+  read::is_ident(&list.path, "doc")
     && list
       .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-      .is_ok_and(|words| words.iter().any(|word| word.path().is_ident("hidden")))
+      .is_ok_and(|words| {
+        words
+          .iter()
+          .any(|word| read::is_ident(word.path(), "hidden"))
+      })
 }
 
 #[cfg(test)]

@@ -239,6 +239,48 @@ fn a_const_parameter_named_like_a_type_stays_the_const() {
   assert!(matches!(job, constant::Job::Work([1, 2])));
 }
 
+/// A message whose helper attribute, its words and the attribute its lane enum takes are written
+/// raw.
+mod raw {
+  #[derive(fairlane::Routed)]
+  #[r#fairlane(r#lane = "Spelled")]
+  #[r#non_exhaustive]
+  pub(crate) enum Message {
+    #[r#fairlane(r#express)]
+    Wake,
+    Work(u8),
+  }
+}
+
+/// rustc reads a raw identifier as its word, and so does the derive.
+#[test]
+fn a_raw_identifier_reads_as_its_word() {
+  let work = raw::Message::Work(3);
+  assert_eq!(raw::Message::Wake.lane(), raw::Spelled::Wake);
+  assert_eq!(work.lane(), raw::Spelled::Work);
+  assert!(raw::Spelled::Wake.is_express());
+  assert!(!raw::Spelled::Work.is_express());
+  assert!(matches!(work, raw::Message::Work(3)));
+}
+
+/// A lane enum named by a keyword's raw form: edition 2024, this crate's, reserves `gen`.
+#[allow(non_camel_case_types)]
+mod keyword {
+  #[derive(fairlane::Routed)]
+  #[fairlane(lane = "r#gen")]
+  pub(crate) enum Job {
+    Work(u8),
+  }
+}
+
+/// A keyword's raw form names the lane enum in every edition.
+#[test]
+fn a_keywords_raw_form_names_the_lane_enum() {
+  let job = keyword::Job::Work(4);
+  assert_eq!(job.lane(), keyword::r#gen::Work);
+  assert!(matches!(job, keyword::Job::Work(4)));
+}
+
 /// A caller's constants beside derived enums, named like a binding a derive could make: every name
 /// a derive binds begins with `__fairlane_`, so neither constant turns a binding into a pattern.
 #[allow(non_upper_case_globals)]

@@ -215,7 +215,7 @@ not swallowed: that would hide a bug in the executor or the policy.
 
 | Feature | Default | What it adds |
 | --- | --- | --- |
-| `derive` | no | `#[derive(Lane)]` and `#[derive(Routed)]`, each re-exported beside its trait. Identifiers beginning with `__fairlane` are reserved for them, and `#[derive(Routed)]` refuses a type parameter named like the message |
+| `derive` | no | `#[derive(Lane)]` and `#[derive(Routed)]`, each re-exported beside its trait. Identifiers beginning with `__fairlane` are reserved for them, and `#[derive(Routed)]` refuses a type parameter named like the message. Each reports, in one pass, a refusal for every word it can read; a refused word may hide the checks that depend on it. Their code reaches `core` by its absolute path: a crate that renames `core` in its extern prelude, or shadows the built-in `derive` attribute, is outside their contract |
 | `serde` | no | `Serialize` and `Deserialize` for `LaneOptions`, `Options` and `PerLane`: a map keyed by each lane's name, every lane required |
 | `either` | no | `Policy` for `either::Either`: one policy of two, chosen at run time |
 | `test-util` | no | `ManualClock`, a clock a test sets |
