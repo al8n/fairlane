@@ -80,12 +80,18 @@ pub use snapshot::Snapshot;
 /// It refuses, each by name, at compile time: an item that is not an enum; generic parameters; an
 /// enum with no variant, or with more than 256; a variant with fields; a variant with a
 /// discriminant; an express lane behind one that is not; two lanes of one name; an unknown word; a
-/// word given twice; `express` given a value; `name` or `crate` given no string; a name beginning
-/// with `__fairlane`. Every word is read on its own, and every refusal is reported.
+/// word given twice; `express` given a value; `name` or `crate` given no string, or a string with a
+/// suffix; a `crate` that is not a module's path; a name beginning with `__fairlane`.
 ///
-/// Identifiers beginning with `__fairlane` are reserved for fairlane's derives: every name a derive
-/// binds or writes begins with `__fairlane_`. The enum and its variants may not take one, and an
-/// item of yours beside a derived enum must not either.
+/// It reports, in one pass, a refusal for every word it can read. A refused word may hide the
+/// checks that depend on it: those across the variants, of a variant with a refused word; the
+/// limit of 256 lanes, beside another refusal; and the words on an item that is not an enum.
+///
+/// Identifiers beginning with `__fairlane` are reserved for fairlane's derives: every private name
+/// a derive binds or writes begins with `__fairlane_`. The enum and its variants may not take one,
+/// and an item of yours beside a derived enum must not either. In public, this derive writes only
+/// the enum's `Lane` impl. The code it writes reaches `core` by its absolute path, `::core`: a
+/// crate that renames `core` in its extern prelude is outside the derives' contract.
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use fairlane_derive::Lane;
@@ -144,22 +150,35 @@ pub use fairlane_derive::Lane;
 ///   the variant will not do.
 ///
 /// It refuses, each by name, at compile time: an item that is not an enum; an enum with no
-/// variant, or with more than 256; a `lane` that is not one identifier in a string, or that is the
-/// message's own name; an express lane behind one that is not; two lanes of one name; an unknown
-/// word; a word given twice; `express` given a value; `name` or `crate` given no string; a word on
-/// a field or on a generic parameter; a name beginning with `__fairlane`; a type parameter named
-/// like the message. Every word is read on its own, and every refusal is reported.
+/// variant, or with more than 256; a `lane` that is not one identifier in a string, that is the
+/// message's own name, or that is a Rust keyword in any edition, since the derive cannot know the
+/// caller's (a keyword's raw form, such as `r#gen`, names the lane enum); an express lane behind
+/// one that is not; two lanes of one name; an unknown word; a word given twice; `express` given a
+/// value; `name` or `crate` given no string; a string with a suffix, for any word; a `crate` that
+/// is not a module's path; a word on a field or on a generic parameter; a name beginning with
+/// `__fairlane`; a type parameter named like the message.
+///
+/// It reports, in one pass, a refusal for every word it can read. A refused word may hide the
+/// checks that depend on it: the value of a `lane` or `type` given twice, against the message's
+/// name; those across the variants, of a variant with a refused word; the limit of 256 lanes,
+/// beside another refusal; and the words on an item that is not an enum.
 ///
 /// Two names are not yours to give:
 ///
-/// - identifiers beginning with `__fairlane` are reserved for fairlane's derives: every name a
-///   derive binds or writes begins with `__fairlane_`. The message, its generic parameters, its
-///   variants and the lane enum may not take one, and an item of yours beside a derived message
-///   must not either;
+/// - identifiers beginning with `__fairlane` are reserved for fairlane's derives: every private
+///   name a derive binds or writes begins with `__fairlane_`. The public names this derive writes
+///   are the lane enum, named by `lane = "…"` or `<Message>Lane`, with its variants, and the trait
+///   impls: `Routed` for the message, and for the lane enum `Lane` and the six it derives. The
+///   message, its generic parameters, its variants and the lane enum may not take a name beginning
+///   with `__fairlane`, and an item of yours beside a derived message must not either;
 /// - a type parameter of the message may not take the message's own name: the impl's header names
 ///   the message inside the message's generics, where the parameter would hide it. Everything else
 ///   the impl reaches, the trait and the lane enum, is bound outside those generics, so a
 ///   parameter may take the lane enum's name, or that of a `crate = "…"` path's first segment.
+///
+/// The code it writes reaches `core` by its absolute path, `::core`, and calls the built-in
+/// `derive` attribute by its name: a crate that renames `core` in its extern prelude, or shadows
+/// `derive`, is outside the derives' contract.
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use fairlane_derive::Routed;

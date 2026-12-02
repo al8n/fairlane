@@ -41,8 +41,22 @@ const LANE_LIST: &str = "`lane(…)` takes `type = \"…\"`";
 const RESERVED: &str =
   "identifiers beginning with `__fairlane` are reserved for fairlane's derives";
 
-/// Whether `ident` is in the derives' reserved namespace. Every name a derive binds or writes
-/// begins with `__fairlane_`, so no name of its input may begin with `__fairlane`.
+/// Every keyword of Rust, strict or reserved, in any edition: those strict in every edition; those
+/// strict from 2018, `async` to `dyn`; those reserved in every edition, `abstract` to `yield`; and
+/// those reserved from 2018 and from 2024, `try` and `gen`. The derive cannot know the caller's
+/// edition, so none of them names the lane enum; the raw form, `r#gen`, names it in every edition.
+const KEYWORDS: &[&str] = &[
+  "as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
+  "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self",
+  "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while",
+  "async", "await", "dyn", "abstract", "become", "box", "do", "final", "macro", "override", "priv",
+  "typeof", "unsized", "virtual", "yield", "try", "gen",
+];
+
+/// Whether `ident` is in the derives' reserved namespace. Every private name a derive binds or
+/// writes begins with `__fairlane_`, so no name of its input may begin with `__fairlane`. Its
+/// public names are the lane enum `#[derive(Routed)]` writes, named by `lane` or `<Message>Lane`,
+/// with its variants, and the trait impls.
 fn reserved(ident: &Ident) -> bool {
   ident.unraw().to_string().starts_with("__fairlane")
 }
@@ -94,9 +108,9 @@ enum Rest {
 }
 
 impl Word {
-  /// Whether the word's path is this one name.
+  /// Whether the word's path is this one name, written raw or not.
   fn is(&self, name: &str) -> bool {
-    self.path.is_ident(name)
+    is_ident(&self.path, name)
   }
 
   /// The word as a refusal quotes it.
@@ -213,12 +227,26 @@ fn word_path(input: ParseStream<'_>) -> syn::Result<Path> {
 }
 
 /// The one string a word's value is: `= "…"`, and nothing after the string. Else `refusal`, at
-/// what stands there instead: the refusal names the word, as no reading of a literal would.
+/// what stands there instead: the refusal names the word, as no reading of a literal would. A
+/// string with a suffix is refused by its own refusal, which names the suffix: no word reads one.
 fn string(word: &Word, refusal: &str) -> syn::Result<LitStr> {
   match &word.rest {
     Rest::Value(eq, value) if value.is_empty() => Err(syn::Error::new_spanned(eq, refusal)),
     Rest::Value(_, value) => {
-      syn::parse2::<LitStr>(value.clone()).map_err(|_| syn::Error::new_spanned(value, refusal))
+      let string = syn::parse2::<LitStr>(value.clone())
+        .map_err(|_| syn::Error::new_spanned(value, refusal))?;
+      if string.suffix().is_empty() {
+        Ok(string)
+      } else {
+        Err(syn::Error::new(
+          string.span(),
+          format!(
+            "`{}` takes a string with no suffix: remove `{}`",
+            word.text(),
+            string.suffix()
+          ),
+        ))
+      }
     }
     Rest::Bare => Err(word.refuse(refusal)),
     Rest::List(group) => Err(syn::Error::new(group.span(), refusal)),
@@ -226,12 +254,28 @@ fn string(word: &Word, refusal: &str) -> syn::Result<LitStr> {
   }
 }
 
-/// `name` as one identifier, a raw one among them, outside the reserved namespace; else `refusal`,
-/// or the reserved namespace's own refusal, at the string.
+/// `name` as one identifier, a raw one among them, outside the reserved namespace and no keyword
+/// of any edition; else `refusal`, or the refusal of the keyword by its name, or the reserved
+/// namespace's own, at the string.
 fn one_identifier(name: &LitStr, refusal: &str) -> syn::Result<Ident> {
+  // Any identifier first, a keyword among them, so that a keyword is refused as one.
   let ident = name
-    .parse::<Ident>()
+    .parse_with(Ident::parse_any)
     .map_err(|_| syn::Error::new(name.span(), refusal))?;
+  // A raw identifier is written `r#…`, so it is never one of these.
+  let text = ident.to_string();
+  if KEYWORDS.contains(&text.as_str()) {
+    return Err(syn::Error::new(
+      name.span(),
+      format!(
+        "`{text}` is a Rust keyword in at least one edition: the lane enum cannot take it as its \
+         name"
+      ),
+    ));
+  }
+  if text == "_" {
+    return Err(syn::Error::new(name.span(), refusal));
+  }
   if reserved(&ident) {
     return Err(syn::Error::new(name.span(), RESERVED));
   }
@@ -259,9 +303,10 @@ pub(crate) fn container(attrs: &[Attribute], derive: Derive, errors: &mut Errors
       if crates > 1 {
         errors.push(word.refuse("`crate` is given twice"));
       }
+      // A module's path, as the emitted `use` takes it: no generic arguments.
       let path = string(&word, CRATE).and_then(|value| {
         value
-          .parse::<Path>()
+          .parse_with(Path::parse_mod_style)
           .map_err(|_| syn::Error::new(value.span(), CRATE))
       });
       match path {
@@ -555,7 +600,15 @@ pub(crate) fn shadowing(generics: &Generics, message: &Ident, errors: &mut Error
 }
 
 fn fairlane_attrs(attrs: &[Attribute]) -> impl Iterator<Item = &Attribute> {
-  attrs.iter().filter(|attr| attr.path().is_ident("fairlane"))
+  attrs
+    .iter()
+    .filter(|attr| is_ident(attr.path(), "fairlane"))
+}
+
+/// Whether `path` is the one identifier `name`, written raw or not: rustc reads `r#fairlane` as
+/// `fairlane`, so a derive does too.
+pub(crate) fn is_ident(path: &Path, name: &str) -> bool {
+  path.get_ident().is_some_and(|ident| ident.unraw() == name)
 }
 
 fn path_text(path: &Path) -> String {
