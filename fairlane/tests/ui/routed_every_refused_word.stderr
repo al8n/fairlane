@@ -1,0 +1,11 @@
+error: unknown word `urgent` on the enum: the enum takes `lane = "…"` and `crate = "…"`
+ --> tests/ui/routed_every_refused_word.rs:2:12
+  |
+2 | #[fairlane(urgent, early)]
+  |            ^^^^^^
+
+error: unknown word `early` on the enum: the enum takes `lane = "…"` and `crate = "…"`
+ --> tests/ui/routed_every_refused_word.rs:2:20
+  |
+2 | #[fairlane(urgent, early)]
+  |                    ^^^^^

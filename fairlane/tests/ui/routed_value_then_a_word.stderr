@@ -1,0 +1,11 @@
+error: `lane = "…"` names the lane enum this derive writes: it takes one identifier, such as `lane = "Urgency"`
+ --> tests/ui/routed_value_then_a_word.rs:2:19
+  |
+2 | #[fairlane(lane = "Tier".len(), later)]
+  |                   ^^^^^^^^^^^^
+
+error: unknown word `later` on the enum: the enum takes `lane = "…"` and `crate = "…"`
+ --> tests/ui/routed_value_then_a_word.rs:2:33
+  |
+2 | #[fairlane(lane = "Tier".len(), later)]
+  |                                 ^^^^^

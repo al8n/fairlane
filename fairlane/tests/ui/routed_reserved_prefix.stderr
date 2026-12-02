@@ -1,0 +1,5 @@
+error: identifiers beginning with `__fairlane` are reserved for fairlane's derives
+ --> tests/ui/routed_reserved_prefix.rs:2:19
+  |
+2 | #[fairlane(lane = "__fairlane_Lane")]
+  |                   ^^^^^^^^^^^^^^^^^
