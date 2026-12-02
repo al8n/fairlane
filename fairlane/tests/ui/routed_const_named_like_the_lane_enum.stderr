@@ -1,0 +1,5 @@
+error: a const parameter cannot take the lane enum's name `JobLane`: beside the message, the lane enum would be read in its place where a type argument names it bare, as in `Slot<JobLane>`. Rename the parameter, or name the lane enum with `lane = "…"`
+ --> tests/ui/routed_const_named_like_the_lane_enum.rs:4:16
+  |
+4 | enum Job<const JobLane: usize> {
+  |                ^^^^^^^

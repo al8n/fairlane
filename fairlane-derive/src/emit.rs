@@ -64,7 +64,6 @@ pub(crate) fn lane_impl(
       }
     }
 
-    #[allow(clippy::assertions_on_constants)]
     const _: () = {
       #( ::core::assert!(#ident::#variants as ::core::primitive::usize == #indices, #messages); )*
       ::core::assert!(#count <= #krate::__private::MAX_LANES, #too_many);

@@ -8,7 +8,8 @@
 
 use core::{fmt::Display, mem};
 
-use proc_macro2::{Group, Span, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, Span, TokenStream, TokenTree};
+use quote::ToTokens;
 use syn::{
   Attribute, Fields, GenericParam, Generics, Ident, LitStr, MacroDelimiter, Meta, Path,
   PathSegment, Token, Variant,
@@ -282,12 +283,80 @@ fn one_identifier(name: &LitStr, refusal: &str) -> syn::Result<Ident> {
   Ok(ident)
 }
 
+/// `crate = "…"`'s path, read as the emitted `use` takes it: identifiers, a raw one among them,
+/// joined by `::`, with no generic arguments. A path keyword stands only where Rust takes it:
+/// `crate` and `self` first, with no `::` before them, `super` first or after one of those two or
+/// another `super`, and `Self` nowhere; each is refused by name where it stands elsewhere. Any
+/// other keyword of any edition is refused by name too: the derive cannot know the caller's
+/// edition, so a segment such as `async` is written raw, `r#async`, and emitted raw. A segment of
+/// the reserved namespace is refused; any other failure is `crate`'s own refusal.
+fn crate_path(value: &LitStr) -> syn::Result<Path> {
+  let path = value
+    .parse_with(|input: ParseStream<'_>| {
+      let leading_colon: Option<Token![::]> = input.parse()?;
+      let mut segments = Punctuated::new();
+      loop {
+        segments.push_value(PathSegment::from(input.call(Ident::parse_any)?));
+        if input.is_empty() {
+          break;
+        }
+        segments.push_punct(input.parse::<Token![::]>()?);
+      }
+      Ok(Path {
+        leading_colon,
+        segments,
+      })
+    })
+    .map_err(|_| syn::Error::new(value.span(), CRATE))?;
+  let mut errors = Errors::default();
+  // Whether every segment so far is `self` or `super`, with no `::` before the first.
+  let mut leading = path.leading_colon.is_none();
+  for (at, segment) in path.segments.iter().enumerate() {
+    let text = segment.ident.to_string();
+    match text.as_str() {
+      "crate" | "self" if at == 0 && path.leading_colon.is_none() => {}
+      "super" if leading => {}
+      "crate" | "self" | "super" | "Self" => {
+        errors.push(syn::Error::new(value.span(), misplaced_keyword(&text)));
+      }
+      "_" => errors.push(syn::Error::new(value.span(), CRATE)),
+      _ if KEYWORDS.contains(&text.as_str()) => errors.push(syn::Error::new(
+        value.span(),
+        format!(
+          "in `crate = \"…\"`, `{text}` is a Rust keyword in at least one edition: write it raw, \
+           `r#{text}`"
+        ),
+      )),
+      _ if reserved(&segment.ident) => errors.push(syn::Error::new(value.span(), RESERVED)),
+      _ => {}
+    }
+    leading = leading && matches!(text.as_str(), "self" | "super");
+  }
+  errors.finish()?;
+  Ok(path)
+}
+
+/// The refusal of a path keyword where `crate = "…"`'s path cannot take it.
+fn misplaced_keyword(keyword: &str) -> String {
+  match keyword {
+    "super" => {
+      "in `crate = \"…\"`, `super` can only begin the path, or follow `self` or `super` there"
+        .to_owned()
+    }
+    "Self" => "in `crate = \"…\"`, `Self` cannot stand: it names no path to fairlane".to_owned(),
+    _ => format!("in `crate = \"…\"`, `{keyword}` can only begin the path, with no `::` before it"),
+  }
+}
+
 /// The enum's own words.
 pub(crate) struct Container {
   /// `crate = "…"`: the root of every path the derive emits.
   pub(crate) krate: Option<Path>,
   /// `lane = "…"`, or `lane(type = "…")`: the name of the lane enum `#[derive(Routed)]` writes.
   pub(crate) lane: Option<Ident>,
+  /// Whether a `lane` word is given at all: one that is given and refused leaves the lane enum's
+  /// name unknown, where none given leaves the default.
+  pub(crate) lane_given: bool,
 }
 
 /// The enum's words: `crate = "…"`, and for `#[derive(Routed)]` the lane enum's name. Each word's
@@ -303,12 +372,7 @@ pub(crate) fn container(attrs: &[Attribute], derive: Derive, errors: &mut Errors
       if crates > 1 {
         errors.push(word.refuse("`crate` is given twice"));
       }
-      // A module's path, as the emitted `use` takes it: no generic arguments.
-      let path = string(&word, CRATE).and_then(|value| {
-        value
-          .parse_with(Path::parse_mod_style)
-          .map_err(|_| syn::Error::new(value.span(), CRATE))
-      });
+      let path = string(&word, CRATE).and_then(|value| crate_path(&value));
       match path {
         Ok(path) if crates == 1 => krate = Some(path),
         Ok(_) => {}
@@ -331,7 +395,11 @@ pub(crate) fn container(attrs: &[Attribute], derive: Derive, errors: &mut Errors
       )));
     }
   }
-  Container { krate, lane }
+  Container {
+    krate,
+    lane,
+    lane_given: lanes > 0,
+  }
 }
 
 /// The lane enum's name, from a `lane` word in either form: one identifier, which is the name of a
@@ -425,30 +493,36 @@ fn variant<'a>(
 ) -> Option<LaneVariant<'a>> {
   let mut fine = true;
   not_reserved(&variant.ident, errors);
-  match derive {
-    Derive::Lane => {
-      if !matches!(variant.fields, Fields::Unit) {
-        errors.push(syn::Error::new_spanned(
-          &variant.fields,
-          "a lane is a unit variant: it cannot carry fields",
-        ));
-        fine = false;
-      }
-      if let Some((_, discriminant)) = &variant.discriminant {
-        errors.push(syn::Error::new_spanned(
-          discriminant,
-          "a lane takes its index from its place in the declaration: remove the discriminant",
-        ));
-        fine = false;
-      }
+  // A lane is a unit variant, indexed by its place. A message's fields and discriminant are its
+  // own, and nothing reads them.
+  if derive == Derive::Lane {
+    if !matches!(variant.fields, Fields::Unit) {
+      errors.push(syn::Error::new_spanned(
+        &variant.fields,
+        "a lane is a unit variant: it cannot carry fields",
+      ));
+      fine = false;
     }
-    // A message's fields and discriminant are its own, and nothing reads them. A word written on a
-    // field would be inert, so it is refused; the variant's lane stands.
-    Derive::Routed => {
-      for field in &variant.fields {
-        misplaced(&field.attrs, Place::Field, errors);
-      }
+    if let Some((_, discriminant)) = &variant.discriminant {
+      errors.push(syn::Error::new_spanned(
+        discriminant,
+        "a lane takes its index from its place in the declaration: remove the discriminant",
+      ));
+      fine = false;
     }
+  }
+  // A word written on a field would be inert, under either derive: each is refused by its name,
+  // beside any refusal of the fields themselves, and so is a field's name in the reserved
+  // namespace. A message's variant keeps its lane.
+  for field in &variant.fields {
+    misplaced(&field.attrs, Place::Field, errors);
+    if let Some(ident) = &field.ident {
+      not_reserved(ident, errors);
+    }
+    inside(field.ty.to_token_stream(), errors);
+  }
+  if let Some((_, discriminant)) = &variant.discriminant {
+    inside(discriminant.to_token_stream(), errors);
   }
 
   // A variant with a refused word has no lane: a lane read from its other words would only add
@@ -522,6 +596,8 @@ fn variant<'a>(
 enum Place {
   Field,
   Parameter,
+  /// Inside a type, a bound or an expression: on a parameter of a function pointer's type.
+  Inside,
 }
 
 impl Place {
@@ -535,6 +611,9 @@ impl Place {
       Self::Parameter => {
         format!("`{word}` on a generic parameter: a generic parameter takes no word")
       }
+      Self::Inside => format!(
+        "`{word}` inside a type, a bound or an expression: a word goes on the enum or on a variant"
+      ),
     }
   }
 
@@ -543,6 +622,10 @@ impl Place {
     match self {
       Self::Field => "a field takes no word: `express` and `name = \"…\"` go on the variant",
       Self::Parameter => "a generic parameter takes no word",
+      Self::Inside => {
+        "a `#[fairlane]` inside a type, a bound or an expression takes no word: words go on the \
+         enum or on a variant"
+      }
     }
   }
 }
@@ -566,8 +649,10 @@ fn misplaced(attrs: &[Attribute], place: Place, errors: &mut Errors) {
   }
 }
 
-/// A message's generic parameters take no word: one written there would be inert, so each is
-/// refused by its name. Nor may a parameter take a name of the reserved namespace.
+/// An enum's generic parameters take no word: one written there would be inert, so each is
+/// refused by its name. Nor may a parameter take a name of the reserved namespace. What each
+/// carries, its bounds, its default and a const's type, and the where clause are read as
+/// [`inside`] reads them.
 pub(crate) fn generics(generics: &Generics, errors: &mut Errors) {
   for param in &generics.params {
     let (attrs, ident) = match param {
@@ -577,6 +662,52 @@ pub(crate) fn generics(generics: &Generics, errors: &mut Errors) {
     };
     misplaced(attrs, Place::Parameter, errors);
     not_reserved(ident, errors);
+    match param {
+      GenericParam::Lifetime(param) => inside(param.bounds.to_token_stream(), errors),
+      GenericParam::Type(param) => {
+        inside(param.bounds.to_token_stream(), errors);
+        inside(param.default.to_token_stream(), errors);
+      }
+      GenericParam::Const(param) => {
+        inside(param.ty.to_token_stream(), errors);
+        inside(param.default.to_token_stream(), errors);
+      }
+    }
+  }
+  if let Some(clause) = &generics.where_clause {
+    inside(clause.predicates.to_token_stream(), errors);
+  }
+}
+
+/// What a derive keeps or carries of the declaration without reading a word from it: bounds,
+/// defaults, the where clause, field types and discriminants. A `#[fairlane(…)]` there, as on a
+/// parameter of a function pointer's type, is refused word by word, where the derive would
+/// otherwise pass over it. An identifier of the reserved namespace is refused by name: the
+/// namespace is the derives' alone, and a name a derive binds beside the impl could capture it.
+/// The tokens of another attribute are its own, and not read.
+fn inside(tokens: TokenStream, errors: &mut Errors) {
+  let mut trees = tokens.into_iter().peekable();
+  while let Some(tree) = trees.next() {
+    match tree {
+      TokenTree::Punct(punct) if punct.as_char() == '#' => {
+        let Some(TokenTree::Group(group)) = trees.peek() else {
+          continue;
+        };
+        if group.delimiter() != Delimiter::Bracket {
+          continue;
+        }
+        let attr: TokenStream = [TokenTree::Punct(punct), TokenTree::Group(group.clone())]
+          .into_iter()
+          .collect();
+        trees.next();
+        if let Ok(attrs) = Attribute::parse_outer.parse2(attr) {
+          misplaced(&attrs, Place::Inside, errors);
+        }
+      }
+      TokenTree::Ident(ident) => not_reserved(&ident, errors),
+      TokenTree::Group(group) => inside(group.stream(), errors),
+      TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+    }
   }
 }
 
@@ -593,6 +724,30 @@ pub(crate) fn shadowing(generics: &Generics, message: &Ident, errors: &mut Error
         format!(
           "a generic parameter cannot take the message's own name `{message}`: the derive's \
            impl names the message by it"
+        ),
+      ));
+    }
+  }
+}
+
+/// Refuses a const parameter named like the lane enum. Written beside the message, the lane enum
+/// would be read in the parameter's place wherever a type argument of the message names it bare,
+/// as in `Slot<JobLane>`, and change what the caller's own declaration means. A type parameter of
+/// that name hides the lane enum instead, inside the message, so it changes nothing and stays.
+pub(crate) fn named_like_the_lane_enum(
+  generics: &Generics,
+  lane_enum: &Ident,
+  errors: &mut Errors,
+) {
+  let lane_enum = lane_enum.unraw();
+  for param in generics.const_params() {
+    if param.ident.unraw() == lane_enum {
+      errors.push(syn::Error::new(
+        param.ident.span(),
+        format!(
+          "a const parameter cannot take the lane enum's name `{lane_enum}`: beside the message, \
+           the lane enum would be read in its place where a type argument names it bare, as in \
+           `Slot<{lane_enum}>`. Rename the parameter, or name the lane enum with `lane = \"…\"`"
         ),
       ));
     }

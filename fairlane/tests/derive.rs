@@ -222,18 +222,22 @@ fn a_type_parameter_may_take_the_crate_paths_first_name() {
   assert!(matches!(remote, Remote::Work(5)));
 }
 
-/// A message whose const parameter takes the name of a type in scope: the lane enum's own.
+/// A message whose const parameter takes the name of a type of the caller's, in scope beside it.
 #[allow(non_upper_case_globals)]
 mod constant {
+  /// The caller's own type, named like the const parameter below.
+  pub(crate) struct Width {}
+
   #[derive(fairlane::Routed)]
-  pub(crate) enum Job<const JobLane: usize> {
-    Work([u8; JobLane]),
+  pub(crate) enum Job<const Width: usize> {
+    Work([u8; Width]),
   }
 }
 
 /// A const parameter named like a type in scope stays the const: the impl passes it in braces.
 #[test]
 fn a_const_parameter_named_like_a_type_stays_the_const() {
+  let _width = constant::Width {};
   let job: constant::Job<2> = constant::Job::Work([1, 2]);
   assert_eq!(job.lane(), constant::JobLane::Work);
   assert!(matches!(job, constant::Job::Work([1, 2])));
@@ -279,6 +283,74 @@ fn a_keywords_raw_form_names_the_lane_enum() {
   let job = keyword::Job::Work(4);
   assert_eq!(job.lane(), keyword::r#gen::Work);
   assert!(matches!(job, keyword::Job::Work(4)));
+}
+
+/// A message whose `crate = "…"` path is a keyword's raw form: the crate under a name that edition
+/// 2024 reserves.
+mod raw_path {
+  use fairlane as r#async;
+
+  #[derive(fairlane::Routed)]
+  #[fairlane(crate = "r#async")]
+  pub(crate) enum Task {
+    Work(u8),
+  }
+}
+
+/// A `crate` path takes a keyword's raw form, and the derive emits it raw.
+#[test]
+fn a_crate_path_takes_a_keywords_raw_form() {
+  let task = raw_path::Task::Work(1);
+  assert_eq!(task.lane(), raw_path::TaskLane::Work);
+  assert!(matches!(task, raw_path::Task::Work(1)));
+}
+
+/// Derived enums in a module that forbids each lint a derive once allowed in its output: a `forbid`
+/// refuses an `allow` beneath it, so the derives emit none. The routed impl names each lifetime it
+/// declares twice, and writes `'_` for one that its message's type alone would name.
+#[forbid(
+  single_use_lifetimes,
+  non_camel_case_types,
+  clippy::assertions_on_constants
+)]
+mod forbidden {
+  #[derive(fairlane::Routed)]
+  pub(crate) enum Plain {
+    Work,
+  }
+
+  #[derive(fairlane::Routed)]
+  pub(crate) enum Borrowed<'a> {
+    Text(&'a str),
+  }
+
+  #[derive(fairlane::Routed)]
+  pub(crate) enum Bounded<'a: 'b, 'b, T: 'a>
+  where
+    T: 'b,
+  {
+    Pair(&'a T, &'b T),
+  }
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, fairlane::Lane)]
+  pub(crate) enum Band {
+    One,
+  }
+}
+
+/// A module that forbids the lints a derive once allowed takes both derives.
+#[test]
+fn a_module_that_forbids_the_lints_takes_the_derives() {
+  let text = String::from("x");
+  let (one, two) = (1_u8, 2_u8);
+  let borrowed = forbidden::Borrowed::Text(&text);
+  let pair = forbidden::Bounded::Pair(&one, &two);
+  assert_eq!(forbidden::Plain::Work.lane(), forbidden::PlainLane::Work);
+  assert_eq!(borrowed.lane(), forbidden::BorrowedLane::Text);
+  assert_eq!(pair.lane(), forbidden::BoundedLane::Pair);
+  assert_eq!(forbidden::Band::One.index(), 0);
+  assert!(matches!(borrowed, forbidden::Borrowed::Text("x")));
+  assert!(matches!(pair, forbidden::Bounded::Pair(&1, &2)));
 }
 
 /// A caller's constants beside derived enums, named like a binding a derive could make: every name
