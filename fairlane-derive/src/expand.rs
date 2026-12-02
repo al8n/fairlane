@@ -78,7 +78,7 @@ pub(crate) fn lane(input: &DeriveInput) -> syn::Result<TokenStream> {
 
   Ok(quote! {
     #[automatically_derived]
-    impl #krate::Lane for #ident #where_clause {
+    impl #krate::__private::Lane for #ident #where_clause {
       type N = #krate::__private::typenum::U<#count>;
 
       #[inline]

@@ -22,7 +22,10 @@ fn expands_a_plain_enum() {
   let out = expansion(parse_quote! {
     enum Urgency { #[fairlane(express)] Wake, Interactive, #[fairlane(name = "bulk")] Batch }
   });
-  assert!(out.contains(":: fairlane :: Lane for Urgency"), "{out}");
+  assert!(
+    out.contains(":: fairlane :: __private :: Lane for Urgency"),
+    "{out}"
+  );
   assert!(
     out.contains("type N = :: fairlane :: __private :: typenum :: U < 3 >"),
     "{out}"
@@ -61,7 +64,7 @@ fn roots_paths_at_the_crate_word() {
     enum Band { One }
   });
   assert!(
-    out.contains("resident :: fairlane :: Lane for Band"),
+    out.contains("resident :: fairlane :: __private :: Lane for Band"),
     "{out}"
   );
   assert!(
@@ -89,7 +92,7 @@ fn refuses_generics() {
 fn keeps_a_where_clause_without_parameters() {
   let out = expansion(parse_quote! { enum Urgency where u8: Copy { One } });
   assert!(
-    out.contains(":: fairlane :: Lane for Urgency where u8 : Copy"),
+    out.contains(":: fairlane :: __private :: Lane for Urgency where u8 : Copy"),
     "{out}"
   );
 }
