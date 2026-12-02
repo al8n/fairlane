@@ -12,13 +12,15 @@ use crate::read::LaneVariant;
 /// words its own way.
 ///
 /// Every name it binds begins with `__fairlane_`, a namespace the input may not use: a caller's
-/// constant beside the enum cannot turn a binding into a pattern.
+/// constant beside the enum cannot turn a binding into a pattern. Both items take `lints`, the
+/// lint levels of the enum the derive reads.
 pub(crate) fn lane_impl(
   krate: &Path,
   ident: &Ident,
   where_clause: Option<&WhereClause>,
   lanes: &[LaneVariant<'_>],
   too_many: &str,
+  lints: &[TokenStream],
 ) -> TokenStream {
   let count = Literal::usize_unsuffixed(lanes.len());
   let indices: Vec<Literal> = (0..lanes.len()).map(Literal::usize_unsuffixed).collect();
@@ -32,6 +34,7 @@ pub(crate) fn lane_impl(
     .collect();
 
   quote! {
+    #( #lints )*
     #[automatically_derived]
     impl #krate::__private::Lane for #ident #where_clause {
       type N = #krate::__private::typenum::U<#count>;
@@ -64,6 +67,7 @@ pub(crate) fn lane_impl(
       }
     }
 
+    #( #lints )*
     const _: () = {
       #( ::core::assert!(#ident::#variants as ::core::primitive::usize == #indices, #messages); )*
       ::core::assert!(#count <= #krate::__private::MAX_LANES, #too_many);

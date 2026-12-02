@@ -1,7 +1,7 @@
 //! The two derives. Each reads its input with the shared reader and emits the `impl Lane` with the
 //! shared emitter, so a word, a refusal and the lane limit are one piece of code for both.
 
-use proc_macro2::{TokenStream, TokenTree};
+use proc_macro2::TokenStream;
 use quote::{ToTokens, format_ident, quote};
 use syn::{
   Attribute, Data, DeriveInput, GenericParam, Generics, Ident, Meta, Path, Token, ext::IdentExt,
@@ -58,6 +58,7 @@ pub(crate) fn lane(input: &DeriveInput) -> syn::Result<TokenStream> {
     input.generics.where_clause.as_ref(),
     &lanes,
     &too_many,
+    &lint_levels(&input.attrs),
   ))
 }
 
@@ -104,8 +105,8 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
   }
   errors.finish()?;
 
-  // `format_ident!` keeps the message's span, and leaves a raw prefix out: `r#Type` gives
-  // `TypeLane`.
+  // `format_ident!` keeps the message's span, and so its edition, and leaves a raw prefix out:
+  // `r#Type` gives `TypeLane`.
   let lane_enum = words.lane.unwrap_or_else(|| format_ident!("{}Lane", ident));
   let krate = root(words.krate);
   let vis = &input.vis;
@@ -125,6 +126,15 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
      `#[derive(Routed)]` on [`{message}`]."
   );
   let variants: Vec<&Ident> = lanes.iter().map(|lane| lane.ident).collect();
+  let lints = lint_levels(&input.attrs);
+  // Each lane takes its variant's own lint levels too.
+  let lane_lints: Vec<TokenStream> = lanes
+    .iter()
+    .map(|lane| {
+      let lints = lint_levels(lane.attrs);
+      quote!(#( #lints )*)
+    })
+    .collect();
   let docs: Vec<String> = lanes
     .iter()
     .map(|lane| {
@@ -147,7 +157,7 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
   );
   // The lane enum has no generic parameter, so it takes no where clause either: the message's
   // can name the message's own parameters.
-  let lane_impl = emit::lane_impl(&krate, &lane_enum, None, &lanes, &too_many);
+  let lane_impl = emit::lane_impl(&krate, &lane_enum, None, &lanes, &too_many, &lints);
   let Header {
     params,
     arguments,
@@ -158,6 +168,7 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
     #[doc = #doc]
     #open
     #hidden
+    #( #lints )*
     #[derive(
       ::core::clone::Clone,
       ::core::marker::Copy,
@@ -167,7 +178,7 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
       ::core::fmt::Debug
     )]
     #vis enum #lane_enum {
-      #( #[doc = #docs] #variants, )*
+      #( #[doc = #docs] #lane_lints #variants, )*
     }
 
     #lane_impl
@@ -175,6 +186,7 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
     // What the impl reaches from the caller's crate, the trait and the lane enum, is bound here,
     // outside the message's generics, which could otherwise hide it; each under a name of the
     // reserved namespace, which the input cannot take.
+    #( #lints )*
     const _: () = {
       use #krate::__private::Routed as __fairlane_Routed;
 
@@ -208,31 +220,19 @@ struct Header {
   where_clause: TokenStream,
 }
 
-/// The routed impl's header, from the message's generics, lifetimes first as syn writes them. No
-/// attribute of a parameter is carried: each is the message's, and a derive helper's would stand
-/// outside its derive's scope here. Bounds are carried, and defaults are not, as an impl takes
-/// none. A const parameter goes into the type's arguments in braces: bare, a type of its name in
-/// scope would be read in its place.
+/// The routed impl's header, from the message's generics, lifetimes first as syn writes them. Of a
+/// parameter's attributes only its lint levels are carried, so its own allowance covers the impl's
+/// parameter; a derive helper's would stand outside its derive's scope here. Bounds are carried,
+/// and defaults are not, as an impl takes none. A const parameter goes into the type's arguments
+/// in braces: bare, a type of its name in scope would be read in its place.
 ///
-/// The header leaves `single_use_lifetimes` nothing to report, so the derive needs no lint
-/// override, which a caller's `forbid` would refuse. A lifetime that no bound and no predicate
-/// names, and that has no bound of its own, would be named once, in the message's type: it is
-/// written `'_` there and not declared. Every other lifetime is declared bare, its own bounds moved
-/// into the where clause, so the header names it at least twice.
+/// Every lifetime is named as the message declares it, with its bounds, and none is elided: a
+/// bound may name one where the derive cannot see, as through a macro. Each also gets a `'a: 'a`
+/// predicate, so the header names it at least twice: `single_use_lifetimes` has nothing to report,
+/// and the derive needs no lint override, which a caller's `forbid` would refuse.
 fn header(generics: &Generics) -> Header {
-  // Every token that can name a lifetime of the message, besides its type: the bounds and the
-  // where clause. A default is no part of an impl, and a const parameter's type names no lifetime.
-  let mut elsewhere = TokenStream::new();
-  for param in &generics.params {
-    match param {
-      GenericParam::Lifetime(param) => param.bounds.to_tokens(&mut elsewhere),
-      GenericParam::Type(param) => param.bounds.to_tokens(&mut elsewhere),
-      GenericParam::Const(_) => {}
-    }
-  }
   let mut predicates: Vec<TokenStream> = Vec::new();
   if let Some(clause) = &generics.where_clause {
-    clause.predicates.to_tokens(&mut elsewhere);
     predicates.extend(clause.predicates.iter().map(ToTokens::to_token_stream));
   }
 
@@ -243,32 +243,33 @@ fn header(generics: &Generics) -> Header {
   for param in &generics.params {
     match param {
       GenericParam::Lifetime(param) => {
+        let lints = lint_levels(&param.attrs);
         let lifetime = &param.lifetime;
         let bounds = &param.bounds;
-        if bounds.is_empty() && !names(elsewhere.clone(), &lifetime.ident) {
-          lifetime_arguments.push(quote!('_));
+        lifetimes.push(if bounds.is_empty() {
+          quote!(#( #lints )* #lifetime)
         } else {
-          lifetimes.push(quote!(#lifetime));
-          lifetime_arguments.push(quote!(#lifetime));
-          if !bounds.is_empty() {
-            predicates.push(quote!(#lifetime: #bounds));
-          }
-        }
+          quote!(#( #lints )* #lifetime: #bounds)
+        });
+        lifetime_arguments.push(quote!(#lifetime));
+        predicates.push(quote!(#lifetime: #lifetime));
       }
       GenericParam::Type(param) => {
+        let lints = lint_levels(&param.attrs);
         let ident = &param.ident;
         let bounds = &param.bounds;
         others.push(if bounds.is_empty() {
-          quote!(#ident)
+          quote!(#( #lints )* #ident)
         } else {
-          quote!(#ident: #bounds)
+          quote!(#( #lints )* #ident: #bounds)
         });
         other_arguments.push(quote!(#ident));
       }
       GenericParam::Const(param) => {
+        let lints = lint_levels(&param.attrs);
         let ident = &param.ident;
         let ty = &param.ty;
-        others.push(quote!(const #ident: #ty));
+        others.push(quote!(#( #lints )* const #ident: #ty));
         other_arguments.push(quote!({ #ident }));
       }
     }
@@ -290,28 +291,6 @@ fn header(generics: &Generics) -> Header {
   }
 }
 
-/// Whether `tokens` name the lifetime `'lifetime`: a `'`, then its identifier, written raw or not.
-fn names(tokens: TokenStream, lifetime: &Ident) -> bool {
-  let mut trees = tokens.into_iter().peekable();
-  while let Some(tree) = trees.next() {
-    match tree {
-      TokenTree::Punct(punct) if punct.as_char() == '\'' => {
-        let next = trees.peek();
-        if matches!(next, Some(TokenTree::Ident(ident)) if ident.unraw() == lifetime.unraw()) {
-          return true;
-        }
-      }
-      TokenTree::Group(group) => {
-        if names(group.stream(), lifetime) {
-          return true;
-        }
-      }
-      _ => {}
-    }
-  }
-  false
-}
-
 /// `<…>` around `items`, or nothing where there are none.
 fn wrap(items: &[TokenStream]) -> TokenStream {
   if items.is_empty() {
@@ -319,6 +298,34 @@ fn wrap(items: &[TokenStream]) -> TokenStream {
   } else {
     quote!(< #( #items ),* >)
   }
+}
+
+/// A declaration's lint levels, for what a derive writes from it: the enum's for every item beside
+/// it, a variant's for its lane, a parameter's for the impl's. The names a derive writes keep the
+/// caller's spans, and so the caller's edition, so a naming lint reaches them as it does the
+/// declaration: its allowance covers them too. `expect` is copied as `allow`: an expectation the
+/// declaration meets may go unmet on what the derive writes.
+fn lint_levels(attrs: &[Attribute]) -> Vec<TokenStream> {
+  attrs
+    .iter()
+    .filter_map(|attr| {
+      let path = attr.path();
+      if read::is_ident(path, "expect") {
+        let Meta::List(list) = &attr.meta else {
+          return None;
+        };
+        let tokens = &list.tokens;
+        Some(quote!(#[allow(#tokens)]))
+      } else if ["allow", "warn", "deny", "forbid"]
+        .into_iter()
+        .any(|level| read::is_ident(path, level))
+      {
+        Some(quote!(#attr))
+      } else {
+        None
+      }
+    })
+    .collect()
 }
 
 /// Whether `attr` is `#[doc(hidden)]`, alone or among other doc words, each written raw or not.
