@@ -69,8 +69,8 @@ use crate::lane::Lane;
 /// call would name. It cannot cost the channel a unit of room or an item.
 ///
 /// Where `lane` panics, the panic unwinds out of a sender's door before any room is taken, or out
-/// of a permit's `route`, dropping the permit, which gives its room back. The message goes with the
-/// unwind.
+/// of a permit's `route` once the permit's room is given back. The message is dropped by the
+/// unwind, after the room is back.
 pub trait Routed {
   /// The lanes the message is routed among: the lane type of the channels that carry it.
   type Lane: Lane;

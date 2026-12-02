@@ -189,20 +189,24 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Permit<'_, T, L, Y> {
   ///
   /// # Panics
   ///
-  /// - Where `msg`'s [`lane`](Routed::lane) panics, the permit is dropped, which gives its room
-  ///   back, and the message goes with the unwind.
+  /// - Where `msg`'s [`lane`](Routed::lane) panics, the room is given back, and then the message
+  ///   is dropped by the unwind.
   /// - A `Waker` must not panic (the crate's documentation, "Wakers, policies and items"). If one
   ///   that a refused permit's room wakes panics anyway, the panic unwinds out of this call, and
   ///   the message is dropped with it.
   /// - Otherwise as [`send`](Self::send).
   pub fn route(self, msg: T) -> Result<(), RouteError<T>> {
-    let index = self.shared.resolve(<T as Routed>::lane(&msg));
-    if index != self.index {
+    // The parameters drop after every local, and `msg` before `self`. So the permit is moved into a
+    // local: where `lane` unwinds, its room goes back before the message is dropped, as on an
+    // unwind out of a send.
+    let permit = self;
+    let index = permit.shared.resolve(<T as Routed>::lane(&msg));
+    if index != permit.index {
       // The room goes back before the message is handed back.
-      drop(self);
+      drop(permit);
       return Err(RouteError::WrongLane(msg));
     }
-    self
+    permit
       .send(msg)
       .map_err(|SendError(msg)| RouteError::Closed(msg))
   }
