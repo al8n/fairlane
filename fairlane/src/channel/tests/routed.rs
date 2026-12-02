@@ -1,7 +1,7 @@
 //! Laws of the routed doors: a message names its own lane, and each door reads it once.
 
-use core::task::Waker;
-use std::rc::Rc;
+use core::{panic::AssertUnwindSafe, task::Waker};
+use std::{panic::catch_unwind, rc::Rc};
 
 use super::*;
 use crate::{
@@ -494,4 +494,65 @@ fn pointer_wrappers_route() {
   let (tx, rx) = three_lanes::<Box<dyn Routed<Lane = Three>>>(1);
   tx.try_route(Box::new(Msg::C(4))).unwrap();
   assert_eq!(rx.try_recv().unwrap().unwrap().lane(), Three::C);
+}
+
+/// A message whose `lane` panics, and whose drop reads the room left in its channel's lane.
+struct Unwinding {
+  tx: Sender<Unwinding>,
+  /// The room the drop read; `usize::MAX` until it runs.
+  seen: StdArc<AtomicUsize>,
+}
+
+impl Routed for Unwinding {
+  type Lane = Single;
+
+  fn lane(&self) -> Single {
+    panic!("a lane that panics");
+  }
+}
+
+impl Drop for Unwinding {
+  fn drop(&mut self) {
+    self
+      .seen
+      .store(self.tx.snapshot().remaining(Single), SeqCst);
+  }
+}
+
+/// Where a message's `lane` panics inside a permit's `route`, the permit's room goes back before
+/// the unwind drops the message, as on an unwind out of a send: the message's drop finds the one
+/// unit of its lane free. An owned permit's `route` goes the same way.
+#[test]
+fn a_lane_that_panics_gives_the_room_back_before_the_message_drops() {
+  let (tx, _rx) = bounded::<Unwinding>(cap(1)).unwrap();
+  let seen = StdArc::new(AtomicUsize::new(usize::MAX));
+
+  let msg = Unwinding {
+    tx: tx.clone(),
+    seen: seen.clone(),
+  };
+  let permit = tx.try_reserve(Single).unwrap();
+  assert!(catch_unwind(AssertUnwindSafe(move || permit.route(msg))).is_err());
+  assert_eq!(
+    seen.load(SeqCst),
+    1,
+    "the room was back when the message dropped"
+  );
+
+  seen.store(usize::MAX, SeqCst);
+  let msg = Unwinding {
+    tx: tx.clone(),
+    seen: seen.clone(),
+  };
+  let permit = match poll_with(&mut tx.reserve_owned(Single), Waker::noop()) {
+    Poll::Ready(Ok(permit)) => permit,
+    other => panic!("the lane has room: {other:?}"),
+  };
+  assert!(catch_unwind(AssertUnwindSafe(move || permit.route(msg))).is_err());
+  assert_eq!(
+    seen.load(SeqCst),
+    1,
+    "the owned permit's room was back when the message dropped"
+  );
+  assert_eq!(tx.snapshot().remaining(Single), 1);
 }
