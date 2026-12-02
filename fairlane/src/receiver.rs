@@ -128,9 +128,10 @@ pub(crate) enum Took {
 /// An item leaves its lane only into room the sink has made for it, so that putting it there runs
 /// no user code and cannot fail: between the pop and the sink, nothing can drop it.
 pub(crate) trait Sink<T, L: Lane> {
-  /// Makes room for one more item, before it is taken. False where there is none: the batch stops
-  /// there, and keeps what it holds. `first` is true while the batch holds nothing.
-  fn room(&mut self, first: bool) -> bool;
+  /// Makes room for one more item, before it is taken. False where there is none, and the batch
+  /// stops there, keeping what it holds: a single receive's slot, once it holds its item. A batch's
+  /// `Vec` always makes room, as std grows it.
+  fn room(&mut self) -> bool;
 
   /// Puts an item into the room [`room`](Self::room) made.
   fn put(&mut self, received: Received<T, L>);
@@ -139,7 +140,7 @@ pub(crate) trait Sink<T, L: Lane> {
 /// A batch's `Vec`, grown one item at a time, as std grows it: reserving a whole quota up front
 /// would reserve for items the batch never takes.
 impl<T, L: Lane> Sink<T, L> for Vec<Received<T, L>> {
-  fn room(&mut self, _: bool) -> bool {
+  fn room(&mut self) -> bool {
     self.reserve(1);
     true
   }
@@ -152,7 +153,7 @@ impl<T, L: Lane> Sink<T, L> for Vec<Received<T, L>> {
 
 /// A single receive's result.
 impl<T, L: Lane> Sink<T, L> for Option<Received<T, L>> {
-  fn room(&mut self, _: bool) -> bool {
+  fn room(&mut self) -> bool {
     self.is_none()
   }
 
@@ -191,30 +192,29 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     let lane_limit = quota.limit_at(0);
     let mut held = 0;
     while fits(held, quota.limit(), lane_limit) {
-      // A lane with no item asks the sink for no room: an empty or ended lane answers as such, and
-      // grows nothing.
+      // The lane is looked at before the first room, so that an empty lane does not grow the
+      // destination: it answers "nothing now", or "ended", with the destination as it was.
       if held == 0 && state.ring.is_empty() {
         break;
       }
-      // Room for the item, and a place for the waker its room may be granted to, are both made
-      // before the item leaves its lane: after the pop nothing can fail.
-      if !sink.room(held == 0) {
+      // Only the destination's room is made before the item leaves its lane.
+      if !sink.room() {
         break;
       }
-      granted.room();
       let Some(popped) = state.ring.pop() else {
-        granted.unroom();
         break;
       };
-      // The room goes back first, and the item to the sink. The wakers of the reserves the
-      // batch's rooms are granted to are the caller's, to run once the receive has left its lines
-      // and chained, so a waker that panics, or blocks, costs no item and holds back no room.
-      granted.keep(state.release());
+      // The room goes back first, then the item to the sink, so that nothing stands between the
+      // pop and the sink. The waker of a reserve the room is granted to is kept after, as std
+      // allocates: the caller's, to run once the receive has left its lines and chained, so a
+      // waker that panics, or blocks, costs no item and holds back no room.
+      let waker = state.release();
       sink.put(Received {
         item: popped.item,
         lane: self.name(0),
         ordinal: popped.ordinal,
       });
+      granted.keep(waker);
       held += 1;
     }
     match NonZeroUsize::new(held) {
@@ -338,21 +338,18 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       };
 
       let lane_limit = quota.limit_at(chosen);
-      // Room for the item, and a place for the waker its room may be granted to, are both made
-      // before the item leaves its lane: after the pop nothing can fail.
-      if !fits(held, limit, lane_limit) || !sink.room(held == 0) {
+      // Only the destination's room is made before the item leaves its lane. The waker of a
+      // reserve its unit is granted to is kept after the choice lock, as std allocates
+      // ([`RoomBack`]).
+      if !fits(held, limit, lane_limit) || !sink.room() {
         break;
       }
-      back.granted.room();
       let state = self.lane_at(chosen);
       let popped = match choice.ahead[chosen].take() {
         Some(popped) => popped,
         None => match state.ring.pop() {
           Some(popped) => popped,
-          None => {
-            back.granted.unroom();
-            break;
-          }
+          None => break,
         },
       };
       if state.lookahead {
@@ -473,10 +470,10 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Unwind<'_, T, L, Y> {
 
 /// The room of the items one receive took, given back when it is dropped: after the choice lock.
 ///
-/// Every unit is given back, and the wakers of the reserves the units are granted to are kept in
-/// the caller's [`Staged`], each in a place made before its item was taken, so keeping it cannot
-/// fail. None runs here: the caller wakes them once the receive has left its lines and chained, or,
-/// on an unwind, the `Staged` does as it is dropped, after the receive's guard.
+/// Every unit is given back, and the waker of each reserve a unit is granted to is kept in the
+/// caller's [`Staged`], as std allocates, with no lock of fairlane's held. None runs here: the
+/// caller wakes them once the receive has left its lines and chained, or, on an unwind, the
+/// `Staged` does as it is dropped, after the receive's guard.
 struct RoomBack<'a, T, L: Lane, Y: Policy<L>> {
   shared: &'a Shared<T, L, Y>,
   units: PerLane<usize, L>,
@@ -741,10 +738,10 @@ pub(crate) struct Arrival<L: Lane> {
   keys: PerLane<Option<Key>, L>,
   /// Its notification identity while it is in the lines, shared by its places.
   receive: Option<Arc<Receive>>,
-  /// Whether it may hold a place: it began to join the lines.
+  /// Whether it is in the lines: from the start of [`sleep`](Self::sleep) to its
+  /// [`leave`](Self::leave). Every unwind leaves every line, so it is in the line of every lane
+  /// its quota admits exactly while this is true.
   asleep: bool,
-  /// Whether it is in the line of every lane its quota admits.
-  registered: bool,
 }
 
 impl<L: Lane> Arrival<L> {
@@ -753,20 +750,24 @@ impl<L: Lane> Arrival<L> {
       keys: PerLane::from_array(Array::from_fn(|_| None)),
       receive: None,
       asleep: false,
-      registered: false,
     }
   }
 
-  /// Joins the line of every lane `quota` admits that it is not in yet.
+  /// Joins the line of every lane `quota` admits, with a fresh identity. It is called only from
+  /// outside the lines: a panic on a later lane leaves the earlier places to the poll's
+  /// [`Unwind`], which leaves every line.
   fn sleep<T, Y: Policy<L>>(&mut self, shared: &Shared<T, L, Y>, quota: &Quota<L>, waker: &Waker) {
+    debug_assert!(
+      !self.asleep,
+      "a receive joins the lines only from outside them"
+    );
     // A fresh identity each time it joins the lines, made before its first place.
-    let receive = self
-      .receive
-      .get_or_insert_with(|| Arc::new(Receive::new()))
-      .clone();
+    let receive = Arc::new(Receive::new());
+    self.receive = Some(receive.clone());
     self.asleep = true;
     for (index, key) in self.keys.as_mut_slice().iter_mut().enumerate() {
-      if quota.admits_at(index) && key.is_none() {
+      if quota.admits_at(index) {
+        debug_assert!(key.is_none(), "every unwind left every line");
         let fresh = waker.clone();
         *key = Some(
           shared
@@ -776,7 +777,6 @@ impl<L: Lane> Arrival<L> {
         );
       }
     }
-    self.registered = true;
   }
 
   /// Whether a lane's notification has come.
@@ -802,7 +802,6 @@ impl<L: Lane> Arrival<L> {
       return;
     }
     self.asleep = false;
-    self.registered = false;
     // First the identity, so that no line gives the receive a notice while it leaves.
     let held = self.receive.take().and_then(|receive| receive.leave());
     let mut stored: PerLane<Option<Waker>, L> = PerLane::from_array(Array::from_fn(|_| None));
@@ -859,7 +858,7 @@ impl<L: Lane> Arrival<L> {
         }
         Took::Nothing => {}
       }
-      if !arrival.registered {
+      if !arrival.asleep {
         arrival.sleep(shared, quota, cx.waker());
         continue;
       }

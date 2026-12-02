@@ -270,7 +270,7 @@ struct Cramped<L: Lane> {
 }
 
 impl<L: Lane> crate::receiver::Sink<u32, L> for Cramped<L> {
-  fn room(&mut self, _: bool) -> bool {
+  fn room(&mut self) -> bool {
     self.items.len() < self.room
   }
 
@@ -472,7 +472,7 @@ fn a_batch_wakes_every_reserve_it_grants() {
 struct NoRoom;
 
 impl<L: Lane> crate::receiver::Sink<u32, L> for NoRoom {
-  fn room(&mut self, _: bool) -> bool {
+  fn room(&mut self) -> bool {
     panic!("no room");
   }
 

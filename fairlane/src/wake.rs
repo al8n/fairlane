@@ -105,27 +105,22 @@ pub(crate) fn wake(waker: Option<Waker>) {
   }
 }
 
-/// How many wakers [`Staged`] keeps without allocating: a single receive needs one, and a batch that
-/// takes fewer items allocates nothing for the reserves it grants room to. One that takes this many
-/// may try one pop more, and make that place, allocating, before it finds the lane empty.
+/// How many wakers [`Staged`] keeps without allocating: a single receive grants room to one
+/// reserve at most, and a batch that grants room to no more than this many allocates nothing.
 const STAGED_INLINE: usize = 8;
 
-/// The wakers of the reserves a batch grants room to, kept until the receive has taken every item,
-/// given back every unit, left its lines and chained, and woken then: by [`wake`](Self::wake), or,
-/// where it is dropped first, as on an unwind, by its drop.
+/// The wakers of the reserves a receive grants room to, kept until the receive has taken every
+/// item, given back every unit, left its lines and chained, and woken then: by
+/// [`wake`](Self::wake), or, where it is dropped first, as on an unwind, by its drop.
 ///
-/// A place for each is made before the item that may produce it leaves its lane, so that keeping
-/// the waker once the item is out needs no memory. The first places are inline; the rest are in a
-/// `Vec`, grown one place at a time, beforehand, as std grows it, where a batch makes more places
-/// than the inline ones: a batch that has taken as many items may grow it for one more pop that
-/// then finds nothing. A place a missed pop made is given back ([`unroom`](Self::unroom)).
+/// Only a waker that exists is kept: a unit given back to nobody keeps nothing, so a batch that
+/// grants room to nobody allocates nothing. The first wakers are inline; the rest go into a `Vec`,
+/// as std grows it.
 pub(crate) struct Staged {
   inline: [Option<Waker>; STAGED_INLINE],
   more: Vec<Waker>,
-  /// Places made.
-  made: usize,
-  /// Places used: one per item taken, whether it produced a waker or not.
-  used: usize,
+  /// Inline places filled.
+  filled: usize,
 }
 
 impl Staged {
@@ -134,57 +129,36 @@ impl Staged {
     Self {
       inline: [const { None }; STAGED_INLINE],
       more: Vec::new(),
-      made: 0,
-      used: 0,
+      filled: 0,
     }
   }
 
-  /// Makes a place for the waker one more item may produce, before the item is taken.
-  pub(crate) fn room(&mut self) {
-    if self.made >= STAGED_INLINE {
-      let needed = self.made + 1 - STAGED_INLINE;
-      if self.more.capacity() < needed {
-        self.more.reserve(needed - self.more.len());
-      }
-    }
-    self.made += 1;
-  }
-
-  /// Gives back the last place made, where the item it was made for was not there to take: a
-  /// missed pop grows nothing.
-  pub(crate) fn unroom(&mut self) {
-    debug_assert!(self.used < self.made, "an unused place was made");
-    self.made -= 1;
-  }
-
-  /// Keeps the waker an item taken produced, where it produced one, in the place made for it.
+  /// Keeps the waker of the reserve a unit was granted to, where there is one, to be woken with
+  /// the rest.
   pub(crate) fn keep(&mut self, waker: Option<Waker>) {
-    debug_assert!(self.used < self.made, "a place was made first");
-    let place = self.used;
-    self.used += 1;
-    if let Some(waker) = waker {
-      match self.inline.get_mut(place) {
-        Some(slot) => *slot = Some(waker),
-        None => {
-          debug_assert!(self.more.len() < self.more.capacity());
-          self.more.push(waker);
-        }
+    let Some(waker) = waker else {
+      return;
+    };
+    match self.inline.get_mut(self.filled) {
+      Some(slot) => {
+        *slot = Some(waker);
+        self.filled += 1;
       }
+      None => self.more.push(waker),
     }
   }
 
   /// Wakes every waker kept, each under its own catch, and raises the first panic again once all
-  /// have run, unless the thread is already unwinding. Its places are free again after.
+  /// have run, unless the thread is already unwinding. It is empty again after.
   pub(crate) fn wake(&mut self) {
     let mut wakes = Wakes::new();
-    for slot in &mut self.inline {
+    for slot in &mut self.inline[..self.filled] {
       wakes.wake(slot.take());
     }
+    self.filled = 0;
     for waker in self.more.drain(..) {
       wakes.wake(Some(waker));
     }
-    self.made = 0;
-    self.used = 0;
     wakes.finish();
   }
 }
@@ -241,6 +215,3 @@ impl Drop for Spare {
     wakes.finish();
   }
 }
-
-#[cfg(test)]
-mod tests;

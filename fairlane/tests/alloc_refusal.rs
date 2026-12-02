@@ -1,8 +1,12 @@
-//! Allocation refusal at construction: a table or a ring the constructor cannot allocate is refused
-//! as `Malformed::Capacity`, without aborting. During a call fairlane allocates as std does.
+//! Allocation at construction and in a batch.
 //!
-//! A global allocator refuses the one request it is armed for. The binary has no test harness, so
-//! no other thread allocates while it is armed, and the requests are counted exactly.
+//! - **At construction,** a table or a ring the constructor cannot allocate is refused as
+//!   `Malformed::Capacity`, without aborting. During a call fairlane allocates as std does.
+//! - **A batch with nobody waiting** makes no allocator request: no waker is kept for a unit given
+//!   back to nobody.
+//!
+//! A global allocator counts every request, and refuses the one it is armed for. The binary has no
+//! test harness, so no other thread allocates meanwhile, and the requests are counted exactly.
 
 use std::{
   alloc::{GlobalAlloc, Layout, System},
@@ -10,7 +14,7 @@ use std::{
   sync::atomic::{AtomicUsize, Ordering::SeqCst},
 };
 
-use fairlane::{Lane, LaneOptions, Malformed, Options, Single, Strict, channel_with};
+use fairlane::{Lane, LaneOptions, Malformed, Options, Received, Single, Strict, channel_with};
 
 /// The requests seen since the allocator was last armed.
 static SEEN: AtomicUsize = AtomicUsize::new(0);
@@ -145,7 +149,36 @@ fn construction_refuses_each_table_by_lane() {
   }
 }
 
+/// A batch of 32 into a destination that has the room already, with nobody waiting on either side,
+/// makes no allocator request: on one lane, and on two lanes or more, where the policy is asked for
+/// each item. The channels, the items and the destinations are made before the count starts.
+fn a_batch_with_nobody_waiting_makes_no_allocator_request() {
+  let size = NonZeroUsize::new(32).unwrap();
+
+  let one = Options::<Single>::from_fn(|_| LaneOptions::new(size));
+  let (tx, rx) = channel_with::<u64, Single, Strict>(one, Strict).unwrap();
+  for item in 0..32 {
+    tx.try_send(Single, item).unwrap();
+  }
+  let mut into: Vec<Received<u64, Single>> = Vec::with_capacity(32);
+  let (taken, requests) = refusing(usize::MAX, || rx.try_recv_many(&mut into, 32));
+  assert_eq!(taken, Ok(32));
+  assert_eq!(requests, 0, "one lane: no allocator request");
+
+  let three = Options::<Three>::from_fn(|_| LaneOptions::new(size));
+  let (tx, rx) = channel_with::<u64, Three, Strict>(three, Strict).unwrap();
+  for item in 0..16 {
+    tx.try_send(Three::B, item).unwrap();
+    tx.try_send(Three::C, item).unwrap();
+  }
+  let mut into: Vec<Received<u64, Three>> = Vec::with_capacity(32);
+  let (taken, requests) = refusing(usize::MAX, || rx.try_recv_many(&mut into, 32));
+  assert_eq!(taken, Ok(32));
+  assert_eq!(requests, 0, "two lanes and more: no allocator request");
+}
+
 fn main() {
   construction_refuses_each_table_by_lane();
-  println!("alloc_refusal: every construction refusal answered, none aborted");
+  a_batch_with_nobody_waiting_makes_no_allocator_request();
+  println!("alloc_refusal: every construction refusal answered, and a batch allocated nothing");
 }
