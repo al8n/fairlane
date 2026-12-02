@@ -13,6 +13,7 @@ use crate::{
   permit::{OwnedPermit, Permit},
   policy::{DefaultPolicy, Policy},
   reserves::Wait,
+  routed::Routed,
   snapshot::Snapshot,
   sync::Arc,
   waiters::Key,
@@ -22,7 +23,9 @@ use crate::{
 /// The sending half of a channel. Clones share the channel; the last one dropped closes it, and
 /// what is queued can still be received.
 ///
-/// Every door takes the lane, also on a channel of one lane: `tx.send(Single, item)`.
+/// Every door takes the lane, also on a channel of one lane: `tx.send(Single, item)`. The
+/// exception is the routed doors ([`route`](Self::route) and its forms), whose message names the
+/// lane.
 pub struct Sender<T, L: Lane = Single, Y: Policy<L> = DefaultPolicy<L>> {
   shared: Arc<Shared<T, L, Y>>,
 }
@@ -123,6 +126,9 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// Reserves room in `lane`, waiting for it, and commits `item` there. The item comes back in
   /// the error where the channel is closed.
   ///
+  /// On a channel of routed messages, the lane given is used as it is: the message's own lane is
+  /// not read.
+  ///
   /// # Panics
   ///
   /// As [`Permit::send`]: a panicking `stamp`, or a `Waker` that panics against its contract,
@@ -137,6 +143,9 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
 
   /// Commits `item` to `lane` now, or hands it back: `Full` where the lane has no room, or where
   /// an earlier reserve waits for it.
+  ///
+  /// On a channel of routed messages, the lane given is used as it is: the message's own lane is
+  /// not read.
   ///
   /// # Panics
   ///
@@ -156,6 +165,9 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   }
 
   /// [`send`](Self::send), parking this thread while it waits.
+  ///
+  /// On a channel of routed messages, the lane given is used as it is: the message's own lane is
+  /// not read.
   ///
   /// # Panics
   ///
@@ -219,6 +231,139 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   #[inline]
   pub fn snapshot(&self) -> Snapshot<L> {
     self.shared.snapshot()
+  }
+}
+
+/// The routed doors: on a channel whose item is a [`Routed`] message among the channel's own lanes,
+/// each sends a message to the lane it names.
+impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
+  /// [`send`](Self::send), to the lane `msg` names. The lane is read once, here: the wait, the
+  /// grant and the commit all go to that lane.
+  ///
+  /// ```
+  /// # #[cfg(feature = "derive")] {
+  /// use fairlane::{Lane, Routed, Sender};
+  ///
+  /// #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Lane)]
+  /// enum Urgency {
+  ///   Interactive,
+  ///   Batch,
+  /// }
+  ///
+  /// enum Job {
+  ///   Query(u32),
+  ///   Rows(Vec<u8>),
+  /// }
+  ///
+  /// impl Routed for Job {
+  ///   type Lane = Urgency;
+  ///
+  ///   fn lane(&self) -> Urgency {
+  ///     match self {
+  ///       Self::Query(_) => Urgency::Interactive,
+  ///       Self::Rows(_) => Urgency::Batch,
+  ///     }
+  ///   }
+  /// }
+  ///
+  /// async fn produce(tx: Sender<Job, Urgency>) {
+  ///   for query in 0..8 {
+  ///     // Waits for room in `Interactive`, the lane a query names.
+  ///     if tx.route(Job::Query(query)).await.is_err() {
+  ///       return;
+  ///     }
+  ///   }
+  ///   let _ = tx.route(Job::Rows(vec![1, 2, 3])).await;
+  /// }
+  /// # }
+  /// ```
+  ///
+  /// The routed doors exist where the item names lanes of the channel's own type. A channel of
+  /// items that name no lane has none:
+  ///
+  /// ```compile_fail
+  /// use core::num::NonZeroUsize;
+  ///
+  /// let (tx, _rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN).unwrap();
+  /// // `u32` is not `Routed`.
+  /// let _ = tx.route(7);
+  /// ```
+  ///
+  /// Nor has a channel whose lanes are not the ones its messages name. Such a channel is made
+  /// without complaint, and its routed doors do not compile:
+  ///
+  /// ```compile_fail
+  /// use core::num::NonZeroUsize;
+  ///
+  /// use fairlane::{Lane, Routed};
+  ///
+  /// #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  /// struct Elsewhere;
+  ///
+  /// impl Lane for Elsewhere {
+  ///   type N = typenum::U1;
+  ///
+  ///   fn index(self) -> usize {
+  ///     0
+  ///   }
+  ///
+  ///   fn from_index(index: usize) -> Option<Self> {
+  ///     (index == 0).then_some(Self)
+  ///   }
+  ///
+  ///   fn as_str(self) -> &'static str {
+  ///     "elsewhere"
+  ///   }
+  /// }
+  ///
+  /// struct Job;
+  ///
+  /// impl Routed for Job {
+  ///   type Lane = Elsewhere;
+  ///
+  ///   fn lane(&self) -> Elsewhere {
+  ///     Elsewhere
+  ///   }
+  /// }
+  ///
+  /// // `Job` names `Elsewhere`'s lanes, and this channel's lane is `Single`.
+  /// let (tx, _rx) = fairlane::bounded::<Job>(NonZeroUsize::MIN).unwrap();
+  /// let _ = tx.route(Job);
+  /// ```
+  ///
+  /// # Panics
+  ///
+  /// Where `msg`'s [`lane`](Routed::lane) panics, the panic unwinds out of this call before any
+  /// room is taken, and the message goes with it. Otherwise as [`send`](Self::send).
+  #[inline]
+  pub fn route(&self, msg: T) -> Sending<'_, T, L, Y> {
+    let lane = <T as Routed>::lane(&msg);
+    self.send(lane, msg)
+  }
+
+  /// [`try_send`](Self::try_send), to the lane `msg` names: committed now, or handed back. The
+  /// lane is read once, here.
+  ///
+  /// # Panics
+  ///
+  /// Where `msg`'s [`lane`](Routed::lane) panics, the panic unwinds out of this call before any
+  /// room is taken, and the message goes with it. Otherwise as [`try_send`](Self::try_send).
+  pub fn try_route(&self, msg: T) -> Result<(), TrySendError<T>> {
+    let lane = <T as Routed>::lane(&msg);
+    self.try_send(lane, msg)
+  }
+
+  /// [`route`](Self::route), parking this thread while it waits. The lane is read once, here,
+  /// before the first try: a wait after it is for room in the same lane.
+  ///
+  /// # Panics
+  ///
+  /// Where `msg`'s [`lane`](Routed::lane) panics, the panic unwinds out of this call before any
+  /// room is taken, and the message goes with it. Otherwise as
+  /// [`send_blocking`](Self::send_blocking).
+  pub fn route_blocking(&self, msg: T) -> Result<(), SendError<T>> {
+    let lane = <T as Routed>::lane(&msg);
+    self.send_blocking(lane, msg)
   }
 }
 

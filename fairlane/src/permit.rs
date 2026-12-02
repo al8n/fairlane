@@ -1,7 +1,13 @@
 use core::{fmt, mem::ManuallyDrop};
 
 use crate::{
-  channel::Shared, error::SendError, lane::Lane, policy::Policy, sender::Sender, wake::wake,
+  channel::Shared,
+  error::{RouteError, SendError},
+  lane::Lane,
+  policy::Policy,
+  routed::Routed,
+  sender::Sender,
+  wake::wake,
 };
 
 /// Room held in one lane, borrowed from its sender. Its `send` commits an item there and never
@@ -42,6 +48,9 @@ impl<'a, T, L: Lane, Y: Policy<L>> Permit<'a, T, L, Y> {
   /// or alone, having taken its 2^63 − 1 items ([`Received::ordinal`](crate::Received::ordinal)).
   /// It then hands the item back and lets the room go.
   ///
+  /// On a channel of routed messages, the permit's lane is used as it is: the message's own lane
+  /// is not read. [`route`](Self::route) reads it.
+  ///
   /// # Panics
   ///
   /// - Where the policy's `stamp` panics, before the commit, the room is given back, and then the
@@ -71,6 +80,131 @@ impl<'a, T, L: Lane, Y: Policy<L>> Permit<'a, T, L, Y> {
   pub fn send(self, item: T) -> Result<(), SendError<T>> {
     let this = ManuallyDrop::new(self);
     this.shared.commit(this.index, item).map_err(SendError)
+  }
+}
+
+/// A permit's routed door: on a channel whose item is a [`Routed`] message among the channel's own
+/// lanes.
+impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Permit<'_, T, L, Y> {
+  /// Commits `msg` where it names the permit's lane. It never waits.
+  ///
+  /// `msg`'s lane is read once, and its index is compared with the index the room was reserved
+  /// at, before anything is committed:
+  ///
+  /// - a message of another lane is refused as [`WrongLane`](RouteError::WrongLane): nothing is
+  ///   committed, and the room goes back, to the lane's oldest waiting reserve first;
+  /// - a message of the permit's lane is committed as [`send`](Self::send) commits it, at the index
+  ///   the room was reserved at, or comes back as [`Closed`](RouteError::Closed) where `send` hands
+  ///   its item back.
+  ///
+  /// The lane is checked before the close, so a message of another lane reads `WrongLane` on a
+  /// closed channel too.
+  ///
+  /// ```
+  /// # #[cfg(feature = "derive")] {
+  /// use core::num::NonZeroUsize;
+  ///
+  /// use fairlane::{Lane, LaneOptions, Options, RouteError, Routed};
+  ///
+  /// #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Lane)]
+  /// enum Urgency {
+  ///   Interactive,
+  ///   Batch,
+  /// }
+  ///
+  /// #[derive(Debug, PartialEq)]
+  /// enum Job {
+  ///   Query(u32),
+  ///   Rows(Vec<u8>),
+  /// }
+  ///
+  /// impl Routed for Job {
+  ///   type Lane = Urgency;
+  ///
+  ///   fn lane(&self) -> Urgency {
+  ///     match self {
+  ///       Self::Query(_) => Urgency::Interactive,
+  ///       Self::Rows(_) => Urgency::Batch,
+  ///     }
+  ///   }
+  /// }
+  ///
+  /// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(4).unwrap()));
+  /// let (tx, rx) = fairlane::channel::<Job, Urgency>(options)?;
+  /// let permit = tx.try_reserve(Urgency::Interactive)?;
+  /// // Rows go to `Batch`, and the permit holds room in `Interactive`.
+  /// match permit.route(Job::Rows(vec![1, 2])) {
+  ///   Err(RouteError::WrongLane(job)) => assert_eq!(job, Job::Rows(vec![1, 2])),
+  ///   other => unreachable!("{other:?}"),
+  /// }
+  /// // The room went back with the refusal.
+  /// assert_eq!(tx.snapshot().remaining(Urgency::Interactive), 4);
+  /// # drop(rx);
+  /// # }
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
+  ///
+  /// A permit has this door where its sender has [`route`](crate::Sender::route): where the item
+  /// names lanes of the channel's own type.
+  ///
+  /// ```compile_fail
+  /// use core::num::NonZeroUsize;
+  ///
+  /// use fairlane::{Lane, Routed, Single};
+  ///
+  /// #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  /// struct Elsewhere;
+  ///
+  /// impl Lane for Elsewhere {
+  ///   type N = typenum::U1;
+  ///
+  ///   fn index(self) -> usize {
+  ///     0
+  ///   }
+  ///
+  ///   fn from_index(index: usize) -> Option<Self> {
+  ///     (index == 0).then_some(Self)
+  ///   }
+  ///
+  ///   fn as_str(self) -> &'static str {
+  ///     "elsewhere"
+  ///   }
+  /// }
+  ///
+  /// struct Job;
+  ///
+  /// impl Routed for Job {
+  ///   type Lane = Elsewhere;
+  ///
+  ///   fn lane(&self) -> Elsewhere {
+  ///     Elsewhere
+  ///   }
+  /// }
+  ///
+  /// // `Job` names `Elsewhere`'s lanes, and this channel's lane is `Single`.
+  /// let (tx, _rx) = fairlane::bounded::<Job>(NonZeroUsize::MIN).unwrap();
+  /// let permit = tx.try_reserve(Single).unwrap();
+  /// let _ = permit.route(Job);
+  /// ```
+  ///
+  /// # Panics
+  ///
+  /// - Where `msg`'s [`lane`](Routed::lane) panics, the permit is dropped, which gives its room
+  ///   back, and the message goes with the unwind.
+  /// - A `Waker` must not panic (the crate's documentation, "Wakers, policies and items"). If one
+  ///   that a refused permit's room wakes panics anyway, the panic unwinds out of this call, and
+  ///   the message is dropped with it.
+  /// - Otherwise as [`send`](Self::send).
+  pub fn route(self, msg: T) -> Result<(), RouteError<T>> {
+    let index = self.shared.resolve(<T as Routed>::lane(&msg));
+    if index != self.index {
+      // The room goes back before the message is handed back.
+      drop(self);
+      return Err(RouteError::WrongLane(msg));
+    }
+    self
+      .send(msg)
+      .map_err(|SendError(msg)| RouteError::Closed(msg))
   }
 }
 
@@ -118,6 +252,9 @@ impl<T, L: Lane, Y: Policy<L>> OwnedPermit<T, L, Y> {
   /// was the last sender, that closes the channel, and a waker the close runs that panics unwinds
   /// out of this call with the item already committed.
   ///
+  /// On a channel of routed messages, the permit's lane is used as it is: the message's own lane
+  /// is not read. [`route`](Self::route) reads it.
+  ///
   /// # Panics
   ///
   /// As [`Permit::send`].
@@ -125,6 +262,24 @@ impl<T, L: Lane, Y: Policy<L>> OwnedPermit<T, L, Y> {
     match self.sender.take() {
       Some(sender) => Permit::new(sender.shared(), self.index, self.lane).send(item),
       None => Err(SendError(item)),
+    }
+  }
+}
+
+/// An owned permit's routed door, as a borrowed one's.
+impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> OwnedPermit<T, L, Y> {
+  /// [`Permit::route`], for an owned permit. Its sender goes once the message is committed or
+  /// refused. Where it was the last sender, that closes the channel, and a waker the close runs
+  /// that panics unwinds out of this call: after the message is committed, or with a refused
+  /// message dropped.
+  ///
+  /// # Panics
+  ///
+  /// As [`Permit::route`].
+  pub fn route(mut self, msg: T) -> Result<(), RouteError<T>> {
+    match self.sender.take() {
+      Some(sender) => Permit::new(sender.shared(), self.index, self.lane).route(msg),
+      None => Err(RouteError::Closed(msg)),
     }
   }
 }

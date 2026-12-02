@@ -582,6 +582,7 @@ mod differential;
 mod differential_lanes;
 mod lanes;
 mod linearizability;
+mod routed;
 mod stress;
 
 /// Each commit notifies the next receiver in line, even while an earlier notice is outstanding: a

@@ -36,7 +36,7 @@ pub use channel::{bounded, channel, channel_with};
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
 pub use clock::ManualClock;
 pub use clock::{Clock, Moment, Monotonic};
-pub use error::{Closed, Ended, SendError, TryReserveError, TrySendError};
+pub use error::{Closed, Ended, RouteError, SendError, TryReserveError, TrySendError};
 pub use lane::{Lane, PerLane, Single};
 pub use options::{LaneOptions, Malformed, Options};
 pub use permit::{OwnedPermit, Permit};
@@ -46,6 +46,7 @@ pub use policy::{
 };
 pub use quota::Quota;
 pub use receiver::{Received, Receiver, Recv, RecvMany, RecvManyError};
+pub use routed::Routed;
 pub use sender::{Reserve, ReserveOwned, Sender, Sending, WhenClosed};
 pub use snapshot::Snapshot;
 
@@ -101,6 +102,7 @@ mod remaining;
 mod reserves;
 #[allow(unsafe_code)]
 mod ring;
+mod routed;
 mod sender;
 mod snapshot;
 mod sync;
@@ -119,7 +121,7 @@ mod testing;
 pub mod __private {
   pub use typenum;
 
-  pub use crate::lane::Lane;
+  pub use crate::{lane::Lane, routed::Routed};
 
   /// The most lanes a vocabulary has: `Lane::N` is at most 256. The derive asserts it at compile
   /// time, and `Options::check` refuses a hand-written vocabulary past it.
