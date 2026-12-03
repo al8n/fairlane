@@ -44,3 +44,12 @@ a-send-error-converts-to-timeout.patch channel::tests::limit::the_timeout_errors
 the-limit-is-polled-with-a-waker-that-wakes-nobody.patch channel::tests::limit::the_limit_wakes_the_task_awaited
 a-dropped-send-forgets-its-wait.patch channel::tests::limit::a_dropped_door_leaves_its_line_awaited
 an-answered-door-polls-its-limit.patch channel::tests::limit::one_limit_bounds_two_doors_and_an_answered_door_polls_nothing
+the-parked-door-looks-before-it-tries.patch channel::tests::limit::a_door_with_room_or_an_item_answers_at_once_blocking
+the-parked-door-joins-and-forgets-its-wait.patch channel::tests::limit::a_deadline_that_has_passed_joins_no_line_blocking
+leave-on-a-granted-place-frees-nothing.patch channel::tests::limit::a_reserve_granted_then_given_up_passes_its_grant_on_blocking
+a-dropped-receive-spends-its-notice.patch channel::tests::limit::a_receive_woken_then_given_up_gives_its_notice_again_blocking
+taking-the-item-leaves-it-in-the-send.patch channel::tests::limit::a_send_with_a_deadline_hands_its_item_back_blocking
+the-deadline-is-looked-at-before-the-wait.patch channel::tests::limit::a_close_that_comes_with_the_deadline_answers_the_close_blocking
+the-parked-batched-door-looks-before-it-tries.patch channel::tests::limit::the_batched_door_with_a_deadline_blocking
+a-timeout-is-added-to-now-unchecked.patch channel::tests::limit::a_timeout_too_large_to_add_is_no_limit
+the-parked-door-answers-without-parking.patch channel::tests::limit::a_blocking_receive_waits_out_its_timeout

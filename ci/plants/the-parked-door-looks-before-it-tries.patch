@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+index b3327b9..2844d97 100644
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -225,6 +225,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
+     deadline: &impl Deadline,
+   ) -> Result<Permit<'_, T, L, Y>, ReserveTimeoutError> {
+     let index = self.shared.resolve(lane);
++    let _ = deadline.left();
+     match self.try_reserve_at(index, lane) {
+       Ok(permit) => return Ok(permit),
+       Err(TryReserveError::Closed) => return Err(ReserveTimeoutError::Closed),

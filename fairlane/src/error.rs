@@ -138,7 +138,9 @@ impl<T> fmt::Display for RouteError<T> {
 impl<T> core::error::Error for RouteError<T> {}
 
 /// Why a reserve with a limit took no room: the error of
-/// [`reserve_until`](crate::Sender::reserve_until).
+/// [`reserve_until`](crate::Sender::reserve_until),
+/// [`reserve_timeout_blocking`](crate::Sender::reserve_timeout_blocking) and
+/// [`reserve_deadline_blocking`](crate::Sender::reserve_deadline_blocking).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReserveTimeoutError {
   /// The limit came before room was granted. It says how the wait ended, not that the lane is
@@ -168,7 +170,8 @@ impl fmt::Display for ReserveTimeoutError {
 impl core::error::Error for ReserveTimeoutError {}
 
 /// Why a send with a limit committed nothing, with the item: the error of
-/// [`send_until`](crate::Sender::send_until) and [`route_until`](crate::Sender::route_until).
+/// [`send_until`](crate::Sender::send_until) and [`route_until`](crate::Sender::route_until), and
+/// of the `_timeout_blocking` and `_deadline_blocking` forms of `send` and `route`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SendTimeoutError<T> {
   /// The limit came before room was granted, as [`ReserveTimeoutError::Timeout`]. The wait has
@@ -216,7 +219,9 @@ impl<T> fmt::Display for SendTimeoutError<T> {
 impl<T> core::error::Error for SendTimeoutError<T> {}
 
 /// Why a receive with a limit took nothing: the error of
-/// [`recv_until`](crate::Receiver::recv_until).
+/// [`recv_until`](crate::Receiver::recv_until),
+/// [`recv_timeout_blocking`](crate::Receiver::recv_timeout_blocking) and
+/// [`recv_deadline_blocking`](crate::Receiver::recv_deadline_blocking).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecvTimeoutError {
   /// The limit came before an item did. The wait has left its lines, and a notice it held was
@@ -245,7 +250,9 @@ impl fmt::Display for RecvTimeoutError {
 impl core::error::Error for RecvTimeoutError {}
 
 /// Why a batched receive with a limit took nothing: the error of
-/// [`recv_many_until`](crate::Receiver::recv_many_until).
+/// [`recv_many_until`](crate::Receiver::recv_many_until),
+/// [`recv_many_timeout_blocking`](crate::Receiver::recv_many_timeout_blocking) and
+/// [`recv_many_deadline_blocking`](crate::Receiver::recv_many_deadline_blocking).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecvManyTimeoutError {
   /// The limit came before an item the quota admits did. Nothing was appended, and a notice the

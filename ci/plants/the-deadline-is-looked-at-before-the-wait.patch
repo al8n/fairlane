@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/park.rs b/fairlane/src/park.rs
+index 3ae5d4b..999e731 100644
+--- a/fairlane/src/park.rs
++++ b/fairlane/src/park.rs
+@@ -89,6 +89,7 @@ mod std_driver {
+         return Some(output);
+       }
+       thread::park_timeout(deadline.left()?);
++      deadline.left()?;
+     }
+   }
+ }
