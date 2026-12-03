@@ -1,10 +1,14 @@
 //! Laws for callers' code that breaks its contract: a hand-written `Lane` whose answers change, and
 //! the like. The channel may answer wrongly for such a caller, but it never writes to a lane it
 //! holds no room in, and loses no item and no room.
+//!
+//! Beside them, the laws of the two values a sink holds, an owned wait and a unit: each leaves its
+//! line or gives its room back as a dropped reserve or permit does, once.
 
 use core::{
   panic::AssertUnwindSafe,
   sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+  task::Context,
 };
 use std::panic::catch_unwind;
 
@@ -12,6 +16,9 @@ use super::*;
 use crate::{
   LaneView, Policy, Strict,
   lane::Lane,
+  permit::Unit,
+  remaining::free,
+  sender::OwnedWait,
   testing::{Faults, Three},
 };
 
@@ -459,4 +466,202 @@ fn a_receive_whose_take_unwinds_passes_its_notifications_on() {
     poll_with(&mut first, &first_waker).is_pending(),
     "the receive that unwound joins the lines again"
   );
+}
+
+/// A lane's raw room: the free units of its word, with nothing derived beside it.
+fn raw<T, L: Lane, Y: Policy<L>>(shared: &Shared<T, L, Y>, index: usize) -> usize {
+  free(shared.lane_at(index).remaining.load())
+}
+
+/// V-1: an owned wait leaves as a dropped reserve does, and counts as no sender. (a) Queued, then
+/// dropped, it is counted as waiting no more. (b) Granted, then dropped unpolled, it passes the
+/// grant to the reserve behind it, whose waker is woken. (c) Granted, its lane closed, then
+/// dropped, the lane's room is whole. (d) While it lives, the sender count is what it was. (e)
+/// Polled again after it answered, it answers `Pending`, and its drop gives nothing back.
+#[test]
+fn an_owned_wait_leaves_as_a_dropped_reserve_does() {
+  let (_, waker) = Probe::new();
+  let mut cx = Context::from_waker(&waker);
+  {
+    let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+    tx.try_send(Single, 0).unwrap();
+    let mut wait = OwnedWait::new(&tx, 0, Single);
+    assert!(wait.poll(&mut cx).is_pending(), "the wait joins its line");
+    assert_eq!(tx.snapshot().senders_waiting(Single), 1);
+    assert_eq!(tx.sender_count(), 1, "the wait counts as no sender");
+    drop(wait);
+    assert_eq!(
+      tx.snapshot().senders_waiting(Single),
+      0,
+      "the dropped wait left its line"
+    );
+  }
+  {
+    let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+    tx.try_send(Single, 0).unwrap();
+    let mut wait = OwnedWait::new(&tx, 0, Single);
+    assert!(wait.poll(&mut cx).is_pending(), "the wait joins its line");
+    let (behind_probe, behind_waker) = Probe::new();
+    let mut behind = tx.reserve(Single);
+    assert!(
+      poll_with(&mut behind, &behind_waker).is_pending(),
+      "a reserve joins behind the wait"
+    );
+    assert!(
+      rx.try_recv().unwrap().is_some(),
+      "a receive grants the wait"
+    );
+    drop(wait);
+    assert!(
+      behind_probe.take(),
+      "the grant passed on to the reserve behind"
+    );
+    assert!(matches!(
+      poll_with(&mut behind, &behind_waker),
+      Poll::Ready(Ok(_))
+    ));
+  }
+  {
+    let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+    tx.try_send(Single, 0).unwrap();
+    let mut wait = OwnedWait::new(&tx, 0, Single);
+    assert!(wait.poll(&mut cx).is_pending(), "the wait joins its line");
+    assert!(
+      rx.try_recv().unwrap().is_some(),
+      "a receive grants the wait"
+    );
+    assert!(tx.close());
+    drop(wait);
+    assert_eq!(tx.snapshot().senders_waiting(Single), 0);
+    assert_eq!(
+      tx.snapshot().remaining(Single),
+      1,
+      "the close settled the grant, once"
+    );
+  }
+  {
+    let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+    let mut wait = OwnedWait::new(&tx, 0, Single);
+    let Poll::Ready(Ok(unit)) = wait.poll(&mut cx) else {
+      panic!("room is free");
+    };
+    assert!(
+      wait.poll(&mut cx).is_pending(),
+      "a wait that answered answers `Pending`"
+    );
+    drop(wait);
+    assert_eq!(
+      raw(tx.shared(), 0),
+      0,
+      "the answered wait's drop gave nothing back: the unit holds the room"
+    );
+    drop(unit);
+    assert_eq!(raw(tx.shared(), 0), 1);
+  }
+}
+
+/// V-2: a unit goes back exactly once, or becomes an item's room. (a) Dropped with nobody in line,
+/// the lane's raw room reads its capacity again; dropped with a reserve in line, that reserve is
+/// granted, and woken. (b) Sent, the item is queued, and the raw room stays where the take left
+/// it. (c) Sent with a `stamp` that panics, or after a close, the raw room reads the capacity, not
+/// one more. (d) `try_take` on a full lane, and behind a waiting reserve, answers `Full`, takes
+/// nothing and joins no line. (e) With the last sender gone while a unit is out, the channel is
+/// closed, and the unit's drop gives the room back to nobody in line.
+#[test]
+fn a_unit_goes_back_exactly_once_or_becomes_an_items_room() {
+  {
+    let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+    let unit = Unit::try_take(&tx, 0, Single).unwrap();
+    assert_eq!(raw(tx.shared(), 0), 0);
+    drop(unit);
+    assert_eq!(raw(tx.shared(), 0), 1, "the unit went back");
+    let unit = Unit::try_take(&tx, 0, Single).unwrap();
+    let (probe, waker) = Probe::new();
+    let mut waiting = tx.reserve(Single);
+    assert!(poll_with(&mut waiting, &waker).is_pending());
+    drop(unit);
+    assert!(probe.take(), "the reserve in line was granted");
+    assert!(matches!(
+      poll_with(&mut waiting, &waker),
+      Poll::Ready(Ok(_))
+    ));
+  }
+  {
+    let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+    let unit = Unit::try_take(&tx, 0, Single).unwrap();
+    assert_eq!(raw(tx.shared(), 0), 1);
+    assert_eq!(unit.send(7), Ok(()));
+    assert_eq!(
+      raw(tx.shared(), 0),
+      1,
+      "the item holds the room the take left"
+    );
+    assert_eq!(
+      rx.try_recv().unwrap().map(|received| received.into_item()),
+      Some(7)
+    );
+  }
+  {
+    let (tx, _rx) = stamped();
+    let lane = Three::B.index();
+    let unit = Unit::try_take(&tx, lane, Three::B).unwrap();
+    tx.policy().armed.store(true, Ordering::SeqCst);
+    let sent = catch_unwind(AssertUnwindSafe(move || unit.send(1)));
+    tx.policy().armed.store(false, Ordering::SeqCst);
+    assert!(sent.is_err(), "the stamp panicked");
+    assert_eq!(raw(tx.shared(), lane), 1, "the room went back once");
+    let unit = Unit::try_take(&tx, lane, Three::B).unwrap();
+    assert!(tx.close());
+    assert_eq!(unit.send(2), Err(SendError(2)));
+    assert_eq!(raw(tx.shared(), lane), 1, "the room went back once");
+  }
+  {
+    let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+    tx.try_send(Single, 0).unwrap();
+    assert!(matches!(
+      Unit::try_take(&tx, 0, Single),
+      Err(TryReserveError::Full)
+    ));
+    assert_eq!(
+      tx.snapshot().senders_waiting(Single),
+      0,
+      "the take joined no line"
+    );
+  }
+  {
+    let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+    tx.try_send(Single, 0).unwrap();
+    let (_, waker) = Probe::new();
+    let mut waiting = tx.reserve(Single);
+    assert!(poll_with(&mut waiting, &waker).is_pending());
+    assert!(
+      rx.try_recv().unwrap().is_some(),
+      "a receive grants the reserve in line"
+    );
+    assert!(matches!(
+      Unit::try_take(&tx, 0, Single),
+      Err(TryReserveError::Full)
+    ));
+    assert_eq!(
+      raw(tx.shared(), 0),
+      0,
+      "the take took nothing: the unit is the reserve's"
+    );
+    assert_eq!(
+      tx.snapshot().senders_waiting(Single),
+      1,
+      "the take joined no line"
+    );
+  }
+  {
+    let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+    let unit = Unit::try_take(&tx, 0, Single).unwrap();
+    drop(tx);
+    assert!(
+      rx.is_closed(),
+      "the unit counts as no sender: the last sender's drop closed the channel"
+    );
+    drop(unit);
+    assert_eq!(raw(rx.shared(), 0), 1, "the unit went back");
+  }
 }

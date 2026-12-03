@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/permit.rs b/fairlane/src/permit.rs
+index 078343f..afbdbc2 100644
+--- a/fairlane/src/permit.rs
++++ b/fairlane/src/permit.rs
+@@ -343,7 +343,7 @@ impl<T, L: Lane, Y: Policy<L>> Unit<T, L, Y> {
+   /// Commits `item` through a [`Permit`] over the unit. The unit is consumed first: the commit
+   /// owns it from then on, and gives it back itself where it refuses or where a `stamp` unwinds.
+   pub(crate) fn send(mut self, item: T) -> Result<(), SendError<T>> {
+-    match self.shared.take() {
++    match self.shared.clone() {
+       Some(shared) => Permit::new(&shared, self.index, self.lane).send(item),
+       None => Err(SendError(item)),
+     }

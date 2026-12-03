@@ -15,7 +15,7 @@ use crate::{
   },
   lane::{Lane, Single},
   park::{Deadline, park_on, park_on_until},
-  permit::{OwnedPermit, Permit},
+  permit::{OwnedPermit, Permit, Unit},
   policy::{DefaultPolicy, Policy},
   reserves::Wait,
   routed::Routed,
@@ -43,6 +43,13 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
 
   #[inline]
   pub(crate) fn shared(&self) -> &Shared<T, L, Y> {
+    &self.shared
+  }
+
+  /// The channel's `Arc`, for a value that holds the channel and counts as no sender.
+  #[cfg_attr(not(test), allow(dead_code))]
+  #[inline]
+  pub(crate) fn shared_arc(&self) -> &Arc<Shared<T, L, Y>> {
     &self.shared
   }
 
@@ -991,6 +998,49 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Reserve<'_, T, L, Y> {
     f.debug_struct("Reserve")
       .field("lane", &self.lane)
       .finish_non_exhaustive()
+  }
+}
+
+/// A reserve's wait that owns a handle on its channel, for a sink: no place yet, a place in one
+/// lane's line, or done. Dropped, it leaves its line as a dropped [`Reserve`] does. It counts as no
+/// sender. The sinks are its users; until they come, the laws alone make one.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct OwnedWait<T, L: Lane, Y: Policy<L>> {
+  shared: Arc<Shared<T, L, Y>>,
+  /// As [`Reserve`]'s: resolved once, by the caller.
+  index: usize,
+  lane: L,
+  wait: Wait,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<T, L: Lane, Y: Policy<L>> OwnedWait<T, L, Y> {
+  pub(crate) fn new(sender: &Sender<T, L, Y>, index: usize, lane: L) -> Self {
+    Self {
+      shared: sender.shared.clone(),
+      index,
+      lane,
+      wait: Wait::Start,
+    }
+  }
+
+  /// The reserve's poll. A grant comes out as a [`Unit`], made before a spare waker is dropped.
+  pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Unit<T, L, Y>, Closed>> {
+    let mut spare = Spare::new();
+    let output = self
+      .shared
+      .poll_reserve(self.index, &mut self.wait, cx, &mut spare)
+      .map_ok(|()| Unit::granted(self.shared.clone(), self.index, self.lane));
+    // As `Reserve`'s: the unit exists before a spare waker's drop runs.
+    drop(spare);
+    output
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>> Drop for OwnedWait<T, L, Y> {
+  #[inline]
+  fn drop(&mut self) {
+    self.shared.leave_reserve(self.index, &mut self.wait);
   }
 }
 

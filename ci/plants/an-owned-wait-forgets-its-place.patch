@@ -1,0 +1,15 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+index d4e3682..4ad9963 100644
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -1039,9 +1039,7 @@ impl<T, L: Lane, Y: Policy<L>> OwnedWait<T, L, Y> {
+ 
+ impl<T, L: Lane, Y: Policy<L>> Drop for OwnedWait<T, L, Y> {
+   #[inline]
+-  fn drop(&mut self) {
+-    self.shared.leave_reserve(self.index, &mut self.wait);
+-  }
++  fn drop(&mut self) {}
+ }
+ 
+ /// The future of [`Sender::reserve_owned`]: an [`OwnedPermit`], or [`Closed`].
