@@ -92,7 +92,8 @@ pub use snapshot::Snapshot;
 /// reads words in its own attributes alone, on the enum, its variants, fields and parameters: none
 /// inside a type, an expression, a macro or another attribute. An input that syn's derive parser
 /// cannot read is refused by syn's own error, outside this contract. The derives support editions
-/// 2018 and later.
+/// 2018 and later, and stable Rust's syntax: what syn reads only as `Verbatim`, such as a nightly
+/// type, is opaque to them, as a macro's arguments are.
 ///
 /// Identifiers beginning with `__fairlane` are reserved for fairlane's derives: every private name
 /// a derive binds or writes begins with `__fairlane_`. The enum, its parameters, variants and
@@ -178,7 +179,8 @@ pub use fairlane_derive::Lane;
 /// inside a bound or the where clause, which the derive copies onto its impl, where a derive
 /// helper's attribute would be out of scope (an expression there is copied as written, and not
 /// read); a name beginning with `__fairlane` where the derive declares a name from the message; a
-/// type parameter named like the message; a const parameter named like the lane enum.
+/// type parameter named like the message; a const parameter named like the lane enum; a relative
+/// `crate` path that begins with the lane enum's name.
 ///
 /// It reports, in one pass, a refusal for every word it can read. A refused word may hide the
 /// checks that depend on it: the value of a `lane` or `type` given twice, against the message's
@@ -186,13 +188,15 @@ pub use fairlane_derive::Lane;
 /// beside another refusal; and the words on an item that is not an enum. It reads words in its own
 /// attributes alone, on the message, its variants, fields and parameters: none inside a type, an
 /// expression, a macro or another attribute. An input that syn's derive parser cannot read is
-/// refused by syn's own error, outside this contract. The derives support editions 2018 and later:
-/// in edition 2015, a `crate = "…"` that names a module's local alias is outside the contract.
+/// refused by syn's own error, outside this contract. The derives support editions 2018 and later,
+/// and stable Rust's syntax: what syn reads only as `Verbatim`, such as a nightly type, is opaque
+/// to them, as a macro's arguments are. In edition 2015, a `crate = "…"` that names a module's
+/// local alias is outside the contract.
 ///
 /// The impl names every lifetime of the message as written, bounds and all, and elides none, so a
 /// bound may name one through a macro.
 ///
-/// Three names are not yours to give:
+/// Four names are not yours to give:
 ///
 /// - identifiers beginning with `__fairlane` are reserved for fairlane's derives: every private
 ///   name a derive binds or writes begins with `__fairlane_`. The public names this derive writes
@@ -205,19 +209,25 @@ pub use fairlane_derive::Lane;
 ///   take one either;
 /// - a type parameter of the message may not take the message's own name: the impl's header names
 ///   the message inside the message's generics, where the parameter would hide it. Everything else
-///   the impl reaches, the trait and the lane enum, is bound outside those generics, so a type
-///   parameter may take the lane enum's name, or that of a `crate = "…"` path's first segment;
+///   the impl reaches, fairlane's private module and the lane enum, is bound outside those generics
+///   under reserved names, so a type parameter may take the lane enum's name, or that of a
+///   `crate = "…"` path's first segment;
 /// - a const parameter of the message may not take the lane enum's name: written beside the
 ///   message, the lane enum would be read in its place wherever a type argument names it bare, as
 ///   in `Slot<JobLane>`, and change what the message's own types mean. The derive does not read
 ///   those types, so it refuses the name even where each use reads the const, as in
-///   `[u8; JobLane]`. Rename the parameter, or name the lane enum with `lane = "…"`.
+///   `[u8; JobLane]`. Rename the parameter, or name the lane enum with `lane = "…"`;
+/// - a relative `crate = "…"` path may not begin with the lane enum's name: written beside the
+///   message, the lane enum would be read in the path's place. Write the path from the crate root,
+///   as `crate = "::JobLane"`.
 ///
 /// The code it writes reaches `core` by its absolute path, `::core`, and calls the built-in
 /// attributes it writes by their names: `derive`, `inline`, `doc`, `automatically_derived` and the
 /// lint levels, `allow`, `warn`, `deny`, `forbid` and `expect`. A crate that renames `core` in its
 /// extern prelude, or shadows one of those attributes, is outside the derives' contract. It
-/// overrides no lint, so a crate's `forbid` holds over it.
+/// imports no trait: it binds fairlane's private module under a reserved name and names the trait
+/// through it, so no method enters scope over the code it copies; and it overrides no lint, so a
+/// crate's `forbid` holds over it.
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use fairlane_derive::Routed;

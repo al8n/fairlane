@@ -214,7 +214,8 @@ enum Remote<Api> {
 }
 
 /// A type parameter of the message may take the name a relative `crate = "…"` path begins with:
-/// the derive's impl reaches the trait through a name bound outside the message's generics.
+/// the derive's impl reaches fairlane's private module through a name bound outside the message's
+/// generics.
 #[test]
 fn a_type_parameter_may_take_the_crate_paths_first_name() {
   let remote: Remote<u8> = Remote::Work(5);
@@ -416,6 +417,50 @@ fn a_module_that_forbids_the_lints_takes_the_derives() {
   assert_eq!(forbidden::Band::One.index(), 0);
   assert!(matches!(borrowed, forbidden::Borrowed::Text("x")));
   assert!(matches!(pair, forbidden::Bounded::Pair("x", "y", "z")));
+}
+
+/// A message whose where clause names a method that both a local trait and `Routed` define, with
+/// only the local trait in scope. The derive's block binds fairlane's private module, not the
+/// trait, so the copied clause still names one method there.
+mod probe {
+  pub(crate) trait Local {
+    fn lane(&self) -> fairlane::Single;
+  }
+
+  pub(crate) struct Probe;
+
+  impl Local for Probe {
+    fn lane(&self) -> fairlane::Single {
+      fairlane::Single
+    }
+  }
+
+  impl fairlane::Routed for Probe {
+    type Lane = fairlane::Single;
+
+    fn lane(&self) -> fairlane::Single {
+      fairlane::Single
+    }
+  }
+
+  pub(crate) const fn width(_: fn(&Probe) -> fairlane::Single) -> usize {
+    1
+  }
+
+  #[derive(fairlane::Routed)]
+  pub(crate) enum Job
+  where
+    [(); width(Probe::lane)]: Sized,
+  {
+    A,
+  }
+}
+
+/// The derive imports no trait over the copied where clause: it reads the caller's traits alone.
+#[test]
+fn a_copied_where_clause_reads_the_callers_traits_alone() {
+  assert_eq!(probe::Job::A.lane(), probe::JobLane::A);
+  assert_eq!(probe::Local::lane(&probe::Probe), fairlane::Single);
 }
 
 /// An enum whose where clause holds for `'static` alone, so for no lane outside its impls: rustc
