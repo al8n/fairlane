@@ -9,8 +9,12 @@
 //! - **A close seals the room here, and no more.** The lane is closed at its ring's mark, which
 //!   comes after. So a reserve that finds the room sealed does not answer `Closed` itself: it
 //!   answers with the proof, a [`Sealed`], and its lane marks the ring before it says `Closed`.
-//!   Where the seal is set already it reads that proof with no lock, so it never waits for the
-//!   closer that set it.
+//! - **Every path of a reserve reads the seal before it takes the lock:** its first poll, its
+//!   join, a later poll and its drop. Where the seal reads set, the path takes no lock: a reserve
+//!   that reads the seal never waits for the closer that set it, which may be paused before it
+//!   lets the lock go. A reserve in line then leaves its place where it is. The close closed that
+//!   place and settled a grant it held, so nothing of the lane's rests on it; the place, and the
+//!   wake owed in it, are the closer's, in a line that takes no waiter again.
 //! - **The word's flags** change only under the lock, through the line's transitions in
 //!   [`remaining`](crate::remaining): `WAITING` is set exactly while a reserve is in line.
 //! - **No user code runs under the lock.** A waker is cloned before the lock is taken; one taken
@@ -104,6 +108,12 @@ impl Reserves {
     fresh: Waker,
     spare: &mut Spare,
   ) -> Poll<Result<(), Sealed>> {
+    // The seal first: the waker's clone ran since the take was refused, and a close may have
+    // sealed the room meanwhile.
+    if let Some(sealed) = remaining.sealed() {
+      spare.keep(Some(fresh));
+      return done(wait, Err(sealed));
+    }
     let mut line = lock(&self.line);
     let mut current = remaining.load();
     loop {
@@ -156,6 +166,12 @@ impl Reserves {
     let mut fresh: Option<Waker> = None;
     let mut checked = false;
     loop {
+      // The seal first, before each taking of the lock: where it reads set, the verdict needs no
+      // lock.
+      if let Some(sealed) = self.sealed_in_line(remaining, wait) {
+        spare.keep(fresh);
+        return Poll::Ready(Err(sealed));
+      }
       {
         let mut line = lock(&self.line);
         let Wait::Waiting(key) = &*wait else {
@@ -202,8 +218,13 @@ impl Reserves {
   }
 
   /// A reserve dropped while it waits: it gives up its place, or passes on a grant it holds.
+  /// Where its lane's room reads sealed it holds neither, and takes no lock.
   pub(crate) fn leave(&self, remaining: &Remaining, wait: &mut Wait) {
     if !matches!(wait, Wait::Waiting(_)) {
+      return;
+    }
+    // The seal first: where it reads set, the close has settled what this place held.
+    if self.sealed_in_line(remaining, wait).is_some() {
       return;
     }
     let (stored, granted) = {
@@ -228,6 +249,25 @@ impl Reserves {
     wakes.discard(stored);
     wakes.wake(granted);
     wakes.finish();
+  }
+
+  /// Ends the wait of a reserve in line whose lane's room reads sealed, with no lock, and answers
+  /// the proof; `None` where the room is not sealed.
+  ///
+  /// The close that set the seal closed every place in the line first, this one among them, and
+  /// settled a grant it held: the seal is the last change that close makes under the lock. So the
+  /// verdict is `Closed`, and nothing of the lane's rests on the place. The place stays in the
+  /// line, with the wake that close left owed in it: both are the closer's, so neither this call
+  /// nor the future's drop after it waits for the lock that closer may still hold.
+  fn sealed_in_line(&self, remaining: &Remaining, wait: &mut Wait) -> Option<Sealed> {
+    debug_assert!(
+      matches!(wait, Wait::Waiting(_)),
+      "the reserve is in the line"
+    );
+    let sealed = remaining.sealed()?;
+    *wait = Wait::Done;
+    self.parked.fetch_sub(1, Ordering::SeqCst);
+    Some(sealed)
   }
 
   /// One unit back: free again where nobody is in line, else granted to the oldest reserve in
