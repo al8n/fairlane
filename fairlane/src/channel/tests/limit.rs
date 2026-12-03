@@ -10,6 +10,7 @@ use core::{
   future::Future,
   panic::AssertUnwindSafe,
   pin::{Pin, pin},
+  sync::atomic::{AtomicBool, Ordering::SeqCst},
   task::{Context, Waker},
   time::Duration,
 };
@@ -184,6 +185,18 @@ impl Future for Bomb<'_> {
     } else {
       Poll::Pending
     }
+  }
+}
+
+/// A routed message whose `lane` sleeps for the time it holds.
+struct Slow(Duration);
+
+impl Routed for Slow {
+  type Lane = Single;
+
+  fn lane(&self) -> Single {
+    std::thread::sleep(self.0);
+    Single
   }
 }
 
@@ -871,39 +884,56 @@ fn the_batched_receive_registers_its_own_waker_whatever_its_limit_does() {
 
 /// T-16: a limit whose output panics as it is dropped is not polled again. A send waits on a full
 /// lane; at its next poll the limit answers, and its output's drop unwinds out of the poll, which
-/// has recorded that the limit completed. Polled again, the door does not poll the limit: it hands
-/// the item back in `Timeout`, and no send waits in the lane.
+/// has recorded that the limit completed. Polled again, the door does not poll the limit: it
+/// answers as its wait answers, and no send waits in the lane. With the lane still full the wait
+/// has no answer, and the item comes back in `Timeout`; where the channel was closed between the
+/// two polls, it comes back in `Closed`.
 #[test]
 fn a_limit_whose_output_panics_as_it_drops_is_not_polled_again() {
-  let counts = Counts::default();
-  let (tx, _rx) = bounded::<Job<'_>>(cap(1)).unwrap();
-  tx.try_send(Single, Job::new(0, &counts)).unwrap();
-  let polls = Cell::new(0);
-  let (_, waker) = Probe::new();
-  let mut door = tx.send_until(Single, Job::new(1, &counts), Bomb { polls: &polls });
-  assert!(poll_with(&mut door, &waker).is_pending(), "the send waits");
-  assert_eq!(tx.snapshot().senders_waiting(Single), 1);
-  let unwound = catch_unwind(AssertUnwindSafe(|| poll_with(&mut door, &waker)));
-  assert!(
-    unwound.is_err(),
-    "the output's drop unwinds out of the poll"
-  );
-  assert_eq!(polls.get(), 2);
-  assert_eq!(counts.drops.get(), 0, "the unwind dropped no item");
-  let answered = poll_with(&mut door, &waker);
-  assert_eq!(polls.get(), 2, "the limit is not polled again");
-  assert!(
-    matches!(
-      answered,
-      Poll::Ready(Err(SendTimeoutError::Timeout(ref job))) if job.serial == 1
-    ),
-    "the next poll hands the item back"
-  );
-  assert_eq!(
-    tx.snapshot().senders_waiting(Single),
-    0,
-    "no send waits in the lane"
-  );
+  for closed in [false, true] {
+    let counts = Counts::default();
+    let (tx, _rx) = bounded::<Job<'_>>(cap(1)).unwrap();
+    tx.try_send(Single, Job::new(0, &counts)).unwrap();
+    let polls = Cell::new(0);
+    let (_, waker) = Probe::new();
+    let mut door = tx.send_until(Single, Job::new(1, &counts), Bomb { polls: &polls });
+    assert!(poll_with(&mut door, &waker).is_pending(), "the send waits");
+    assert_eq!(tx.snapshot().senders_waiting(Single), 1);
+    let unwound = catch_unwind(AssertUnwindSafe(|| poll_with(&mut door, &waker)));
+    assert!(
+      unwound.is_err(),
+      "the output's drop unwinds out of the poll"
+    );
+    assert_eq!(polls.get(), 2);
+    assert_eq!(counts.drops.get(), 0, "the unwind dropped no item");
+    if closed {
+      assert!(tx.close());
+    }
+    let answered = poll_with(&mut door, &waker);
+    assert_eq!(polls.get(), 2, "the limit is not polled again");
+    if closed {
+      assert!(
+        matches!(
+          answered,
+          Poll::Ready(Err(SendTimeoutError::Closed(ref job))) if job.serial == 1
+        ),
+        "the next poll answers the close, with the item"
+      );
+    } else {
+      assert!(
+        matches!(
+          answered,
+          Poll::Ready(Err(SendTimeoutError::Timeout(ref job))) if job.serial == 1
+        ),
+        "the next poll hands the item back"
+      );
+    }
+    assert_eq!(
+      tx.snapshot().senders_waiting(Single),
+      0,
+      "no send waits in the lane"
+    );
+  }
 }
 
 /// T-1, blocking: with room, or an item, each of the five doors answers at once, with no look at
@@ -1188,8 +1218,8 @@ fn the_batched_door_with_a_deadline_blocking() {
 /// once; on a full lane the reserve answers `Timeout`, and each send `Timeout` with its item; on an
 /// empty channel each receive answers `Timeout`, and the batched one appends nothing; once closed,
 /// each answers `Closed`, with the item, or `Ended`. The batched door refuses a quota that admits
-/// no lane, whatever its timeout. That a zero timeout reads no clock is not seen here: every native
-/// target has one.
+/// no lane, whatever its timeout. That a zero timeout takes no deadline, and reads no clock for
+/// one, is not seen here: every native target has a clock.
 #[test]
 fn a_zero_timeout_is_the_try_door_blocking() {
   let counts = Counts::default();
@@ -1274,6 +1304,43 @@ fn a_zero_timeout_is_the_try_door_blocking() {
     2,
     "each route read its message's lane once"
   );
+}
+
+/// T-18, blocking: a route takes its deadline before it reads its message's lane, so the time
+/// `lane` takes counts against the timeout. The lane is full, and `lane` sleeps three times the
+/// timeout: the deadline has passed once `lane` returns, so the route answers `Timeout`, with the
+/// message, and joins no line. A helper frees room only once it sees a send in line, as a route
+/// that took its deadline after `lane` would be; it sees none. Only `lane`'s sleep is timed, and a
+/// sleep is never shorter than asked, so a slow runner cannot turn the law red.
+#[test]
+#[cfg_attr(miri, ignore = "real time")]
+fn a_route_takes_its_deadline_before_it_reads_its_lane_blocking() {
+  let timeout = Duration::from_millis(200);
+  let (tx, rx) = bounded::<Slow>(cap(1)).unwrap();
+  tx.try_send(Single, Slow(Duration::ZERO)).unwrap();
+  let answered = AtomicBool::new(false);
+  let (helper_tx, helper_rx) = (tx.clone(), rx.clone());
+  let routed = std::thread::scope(|scope| {
+    let answered = &answered;
+    scope.spawn(move || {
+      // Ends once the route has answered, or once it has freed room for a send in line.
+      while !answered.load(SeqCst) {
+        if helper_tx.snapshot().senders_waiting(Single) > 0 {
+          drop(helper_rx.try_recv());
+          return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+      }
+    });
+    let routed = tx.route_timeout_blocking(Slow(timeout * 3), timeout);
+    answered.store(true, SeqCst);
+    routed
+  });
+  assert!(
+    matches!(routed, Err(SendTimeoutError::Timeout(_))),
+    "the deadline was taken before the lane was read"
+  );
+  assert_eq!(tx.snapshot().queued(Single), 1, "nothing was committed");
 }
 
 /// T-8: a timeout too large to add to now is no limit. A receive of `Duration::MAX` answers the

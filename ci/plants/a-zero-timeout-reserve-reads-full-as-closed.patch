@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
-index a5dedbf..14b895a 100644
+index d5c4afb..11ddca7 100644
 --- a/fairlane/src/sender.rs
 +++ b/fairlane/src/sender.rs
-@@ -221,7 +221,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
-     // A zero timeout is the `try_` door alone, and reads no clock: some targets have none.
+@@ -222,7 +222,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
+     // A zero timeout is the `try_` door alone, and takes no deadline: some targets have no clock.
      if timeout.is_zero() {
        return self.try_reserve(lane).map_err(|error| match error {
 -        TryReserveError::Full => ReserveTimeoutError::Timeout,

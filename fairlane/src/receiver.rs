@@ -664,8 +664,9 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   /// As [`recv_many`](Self::recv_many): the items taken before a panic stay in `into`. A limit
   /// that panics unwinds out of the poll; the door's future still holds its wait, and leaves its
   /// lines when it is dropped. So does a limit's output whose drop panics, after the door has
-  /// recorded that the limit completed: the limit is never polled again, and the next poll
-  /// appends the items the wait, looked at first, finds, or answers `Timeout`.
+  /// recorded that the limit completed: the limit is never polled again, and the next poll answers
+  /// as the wait, looked at first, answers: the items it appends, or `Ended` once every lane the
+  /// quota admits is closed and empty. Where the wait has no answer, the door answers `Timeout`.
   #[inline]
   pub fn recv_many_until<'a, F: Future + Unpin>(
     &'a self,
@@ -690,8 +691,9 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   /// looked at. Otherwise it tries once, and then parks against its deadline, as
   /// [`recv_timeout_blocking`](Self::recv_timeout_blocking) does, and appends only where it
   /// answers with items. A zero timeout makes it [`try_recv_many`](Self::try_recv_many),
-  /// answering `Timeout` where that answers `Ok(0)`, and reads no clock; a timeout too large to add
-  /// to now is no limit, and it waits as `recv_many_blocking` does.
+  /// answering `Timeout` where that answers `Ok(0)`, and takes no deadline, so the door reads no
+  /// clock for one; a policy that reads a clock to choose, as `Elapsed` does, still reads it. A
+  /// timeout too large to add to now is no limit, and it waits as `recv_many_blocking` does.
   ///
   /// # Errors
   ///
@@ -712,7 +714,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
     timeout: Duration,
   ) -> Result<NonZeroUsize, RecvManyTimeoutError> {
     // A quota that admits no lane is refused, and a zero timeout is the `try_` door alone, before
-    // the clock is read: some targets have none.
+    // any deadline is taken: some targets have no clock.
     let quota = quota.into();
     if !quota.admits_any() {
       return Err(RecvManyTimeoutError::EmptyQuota);
@@ -929,7 +931,8 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   /// As [`recv`](Self::recv). A limit that panics unwinds out of the poll; the door's future
   /// still holds its wait, and leaves its lines when it is dropped. So does a limit's output whose
   /// drop panics, after the door has recorded that the limit completed: the limit is never polled
-  /// again, and the next poll answers the item the wait, looked at first, finds, or `Timeout`.
+  /// again, and the next poll answers as the wait, looked at first, answers: an item, or `Ended`
+  /// once every lane is closed and empty. Where the wait has no answer, the door answers `Timeout`.
   #[inline]
   pub fn recv_until<F: Future + Unpin>(&self, limit: F) -> RecvUntil<'_, T, L, Y, F> {
     RecvUntil {
@@ -949,8 +952,9 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   /// after it does not change the answer. The wait then leaves its lines as a dropped wait does:
   /// such an item stays in the channel, and a notice the wait held is given again in its lane. A
   /// zero timeout makes it [`try_recv`](Self::try_recv), answering `Timeout` where that answers
-  /// `Ok(None)`, and reads no clock; a timeout too large to add to now is no limit, and it waits as
-  /// `recv_blocking` does.
+  /// `Ok(None)`, and takes no deadline, so the door reads no clock for one; a policy that reads a
+  /// clock to choose, as `Elapsed` does, still reads it. A timeout too large to add to now is no
+  /// limit, and it waits as `recv_blocking` does.
   ///
   /// ```
   /// use core::{num::NonZeroUsize, time::Duration};
@@ -985,7 +989,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
     &self,
     timeout: Duration,
   ) -> Result<Received<T, L>, RecvTimeoutError> {
-    // A zero timeout is the `try_` door alone, and reads no clock: some targets have none.
+    // A zero timeout is the `try_` door alone, and takes no deadline: some targets have no clock.
     if timeout.is_zero() {
       return self.try_recv()?.ok_or(RecvTimeoutError::Timeout);
     }

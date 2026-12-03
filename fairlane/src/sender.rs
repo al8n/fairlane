@@ -176,7 +176,8 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// A limit that panics unwinds out of the poll. The door's future still holds its wait, and
   /// leaves its line when it is dropped. So does a limit's output whose drop panics, after the door
   /// has recorded that the limit completed: the limit is never polled again, and the next poll
-  /// answers the permit where the wait, looked at first, has been granted, or `Timeout`.
+  /// answers as the wait, looked at first, answers: a permit where it was granted, or `Closed` once
+  /// the lane is closed. Where the wait has no answer, the door answers `Timeout`.
   #[inline]
   pub fn reserve_until<F: Future + Unpin>(
     &self,
@@ -200,9 +201,9 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// `Timeout` only where the deadline has then passed. A grant or a close that came before that
   /// poll wins; one that comes after it does not change the answer. The wait then leaves its line
   /// as a dropped wait does, and such a grant goes to the next reserve. A zero timeout makes it
-  /// [`try_reserve`](Self::try_reserve), answering `Timeout` where that answers `Full`, and reads
-  /// no clock; a timeout too large to add to now is no limit, and it waits as `reserve_blocking`
-  /// does.
+  /// [`try_reserve`](Self::try_reserve), answering `Timeout` where that answers `Full`, and takes
+  /// no deadline, so it reads no clock; a timeout too large to add to now is no limit, and it
+  /// waits as `reserve_blocking` does.
   ///
   /// # Errors
   ///
@@ -218,7 +219,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
     lane: L,
     timeout: Duration,
   ) -> Result<Permit<'_, T, L, Y>, ReserveTimeoutError> {
-    // A zero timeout is the `try_` door alone, and reads no clock: some targets have none.
+    // A zero timeout is the `try_` door alone, and takes no deadline: some targets have no clock.
     if timeout.is_zero() {
       return self.try_reserve(lane).map_err(|error| match error {
         TryReserveError::Full => ReserveTimeoutError::Timeout,
@@ -280,7 +281,9 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// # Cancel safety
   ///
   /// As [`reserve`](Self::reserve)'s: dropping the future while it waits leaves its line, and a
-  /// grant it held passes to the next reserve in line. It loses its place.
+  /// grant it held passes to the next reserve in line. It loses its place. The drop also drops the
+  /// sender the future holds, which is counted as one: where it was the channel's last sender,
+  /// that closes the channel.
   #[inline]
   pub fn reserve_owned(&self, lane: L) -> ReserveOwned<T, L, Y> {
     let index = self.shared.resolve(lane);
@@ -457,9 +460,10 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// As [`send`](Self::send). A limit that panics unwinds out of the poll; the item stays in the
   /// door's future, which leaves its line when it is dropped. So does a limit's output whose drop
   /// panics, after the door has recorded that the limit completed: the limit is never polled again,
-  /// and the next poll commits the item where the wait, looked at first, has been granted, or
-  /// hands it back in `Timeout`. Where the door gives up and a waker that the wait's drop runs
-  /// panics, the panic unwinds out of the poll, and the item goes with it.
+  /// and the next poll answers as the wait, looked at first, answers: the item is committed where
+  /// the wait was granted, or comes back in `Closed` once the lane is closed. Where the wait has no
+  /// answer, the item comes back in `Timeout`. Where the door gives up and a waker that the wait's
+  /// drop runs panics, the panic unwinds out of the poll, and the item goes with it.
   #[inline]
   pub fn send_until<F: Future + Unpin>(
     &self,
@@ -483,8 +487,9 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// [`reserve_timeout_blocking`](Self::reserve_timeout_blocking) does, with the item in its wait.
   /// Where it gives up, it takes the item out of the wait before it drops the wait, and the error
   /// carries the item. A zero timeout makes it [`try_send`](Self::try_send), answering `Timeout`
-  /// where that answers `Full`, and reads no clock; a timeout too large to add to now is no limit,
-  /// and it waits as `send_blocking` does.
+  /// where that answers `Full`, and takes no deadline, so the door reads no clock for one; a policy
+  /// that stamps from a clock, as `Elapsed` does, still reads it to stamp the item. A timeout too
+  /// large to add to now is no limit, and it waits as `send_blocking` does.
   ///
   /// On a channel of routed messages, the lane given is used as it is: the message's own lane is
   /// not read.
@@ -507,12 +512,9 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
     item: T,
     timeout: Duration,
   ) -> Result<(), SendTimeoutError<T>> {
-    // As `reserve_timeout_blocking`'s: a zero timeout reads no clock.
+    // As `reserve_timeout_blocking`'s: a zero timeout takes no deadline.
     if timeout.is_zero() {
-      return self.try_send(lane, item).map_err(|error| match error {
-        TrySendError::Full(item) => SendTimeoutError::Timeout(item),
-        TrySendError::Closed(item) => SendTimeoutError::Closed(item),
-      });
+      return self.try_send(lane, item).map_err(zero_timeout);
     }
     match Instant::now().checked_add(timeout) {
       Some(deadline) => self.send_parked(lane, item, &deadline),
@@ -907,7 +909,10 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   }
 
   /// [`send_timeout_blocking`](Self::send_timeout_blocking), to the lane `msg` names. The lane is
-  /// read once, here, before the first try: a wait after it is for room in the same lane.
+  /// read once, here, before the first try: a wait after it is for room in the same lane. The
+  /// deadline is taken before the lane is read, so the time `lane` takes counts against the
+  /// timeout. A zero timeout makes it [`try_route`](Self::try_route), answering `Timeout` where
+  /// that answers `Full`, and takes no deadline.
   ///
   /// # Errors
   ///
@@ -925,8 +930,15 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
     msg: T,
     timeout: Duration,
   ) -> Result<(), SendTimeoutError<T>> {
-    let lane = <T as Routed>::lane(&msg);
-    self.send_timeout_blocking(lane, msg, timeout)
+    // A zero timeout is the `try_` door alone, and takes no deadline. Any other deadline is taken
+    // before the message's `lane` runs, so that the time `lane` takes counts against the timeout.
+    if timeout.is_zero() {
+      return self.try_route(msg).map_err(zero_timeout);
+    }
+    match Instant::now().checked_add(timeout) {
+      Some(deadline) => self.route_parked(msg, &deadline),
+      None => self.route_blocking(msg).map_err(SendTimeoutError::from),
+    }
   }
 
   /// [`send_deadline_blocking`](Self::send_deadline_blocking), to the lane `msg` names. The lane
@@ -938,7 +950,9 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///
   /// # Panics
   ///
-  /// As [`route_timeout_blocking`](Self::route_timeout_blocking).
+  /// Where `msg`'s [`lane`](Routed::lane) panics, the panic unwinds out of this call before any
+  /// room is taken, and the message goes with it. Otherwise as
+  /// [`send_deadline_blocking`](Self::send_deadline_blocking).
   pub fn route_deadline_blocking(
     &self,
     msg: T,
@@ -967,6 +981,14 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ) -> Result<(), SendTimeoutError<T>> {
     let lane = <T as Routed>::lane(&msg);
     self.send_parked(lane, msg, deadline)
+  }
+}
+
+/// A zero timeout's answer, where the `try_` door refused the send: `Full` reads as `Timeout`.
+fn zero_timeout<T>(refused: TrySendError<T>) -> SendTimeoutError<T> {
+  match refused {
+    TrySendError::Full(item) => SendTimeoutError::Timeout(item),
+    TrySendError::Closed(item) => SendTimeoutError::Closed(item),
   }
 }
 

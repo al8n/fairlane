@@ -62,6 +62,7 @@ a-zero-timeout-reserve-reads-full-as-closed.patch channel::tests::limit::a_zero_
 a-zero-timeout-send-reads-full-as-closed.patch channel::tests::limit::a_zero_timeout_is_the_try_door_blocking
 a-zero-timeout-receive-reads-empty-as-ended.patch channel::tests::limit::a_zero_timeout_is_the_try_door_blocking
 a-zero-timeout-batch-reads-empty-as-ended.patch channel::tests::limit::a_zero_timeout_is_the_try_door_blocking
+a-route-reads-its-lane-before-its-deadline.patch channel::tests::limit::a_route_takes_its_deadline_before_it_reads_its_lane_blocking
 the-stream-ends-where-the-channel-is-only-empty.patch stream::tests::a_stream_is_recv_again_and_again
 the-stream-never-joins-a-line.patch stream::tests::a_pending_stream_is_in_line
 the-stream-has-no-drop-of-its-own.patch stream::tests::a_dropped_stream_gives_its_notice_again
