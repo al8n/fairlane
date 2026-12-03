@@ -309,8 +309,9 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for OwnedPermit<T, L, Y> {
 /// One unit of one lane's room, with a handle on its channel, for a sink. Dropped, it gives the
 /// unit back as a dropped [`Permit`] does. It counts as no sender, and is made by a grant, in
 /// [`OwnedWait::poll`](crate::sender::OwnedWait::poll), or by [`try_take`](Self::try_take), and by
-/// nothing else. The sinks are its users; until they come, the laws alone make one.
-#[cfg_attr(not(test), allow(dead_code))]
+/// nothing else. The sinks, behind `futures-sink`, are its users; without that feature only the
+/// laws make one.
+#[cfg_attr(not(any(test, feature = "futures-sink")), allow(dead_code))]
 pub(crate) struct Unit<T, L: Lane, Y: Policy<L>> {
   /// `None` once sent: the commit owns the unit from then on.
   shared: Option<Arc<Shared<T, L, Y>>>,
@@ -319,7 +320,7 @@ pub(crate) struct Unit<T, L: Lane, Y: Policy<L>> {
   lane: L,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "futures-sink")), allow(dead_code))]
 impl<T, L: Lane, Y: Policy<L>> Unit<T, L, Y> {
   /// The unit a grant gave: for [`OwnedWait::poll`](crate::sender::OwnedWait::poll) alone.
   pub(crate) fn granted(shared: Arc<Shared<T, L, Y>>, index: usize, lane: L) -> Self {

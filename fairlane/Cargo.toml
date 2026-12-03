@@ -22,6 +22,8 @@ serde = ["dep:serde_core"]
 either = ["dep:either"]
 # `Stream` for a receiver: `Receiver::into_stream` and `fairlane::stream`.
 futures-core = ["dep:futures-core"]
+# `Sink` for a sender: `Sender::into_sink`, `Sender::into_routed_sink` and `fairlane::sink`.
+futures-sink = ["dep:futures-sink"]
 # `ManualClock`, a clock a test sets.
 test-util = []
 # Builds the crate's atomics, cells and locks on loom, for the models in `src/models`. It takes
@@ -37,6 +39,7 @@ typenum = { version = "1", features = ["const-generics"] }
 
 either = { version = "1", optional = true, default-features = false }
 futures-core = { version = "0.3", optional = true, default-features = false }
+futures-sink = { version = "0.3", optional = true, default-features = false }
 serde_core = { version = "1", optional = true, default-features = false }
 
 [target.'cfg(loom)'.dependencies]

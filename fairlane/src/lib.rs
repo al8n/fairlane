@@ -261,6 +261,9 @@ pub use fairlane_derive::Routed;
 pub struct CallerEdition;
 
 pub mod choice;
+#[cfg(feature = "futures-sink")]
+#[cfg_attr(docsrs, doc(cfg(feature = "futures-sink")))]
+pub mod sink;
 #[cfg(feature = "futures-core")]
 #[cfg_attr(docsrs, doc(cfg(feature = "futures-core")))]
 pub mod stream;

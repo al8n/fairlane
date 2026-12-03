@@ -47,7 +47,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   }
 
   /// The channel's `Arc`, for a value that holds the channel and counts as no sender.
-  #[cfg_attr(not(test), allow(dead_code))]
+  #[cfg_attr(not(any(test, feature = "futures-sink")), allow(dead_code))]
   #[inline]
   pub(crate) fn shared_arc(&self) -> &Arc<Shared<T, L, Y>> {
     &self.shared
@@ -621,6 +621,40 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   pub fn same_channel(&self, other: &Self) -> bool {
     Arc::ptr_eq(&self.shared, &other.shared)
   }
+
+  /// This sender as a [`Sink`](futures_sink::Sink) of items for `lane`: a
+  /// [`LaneSink`](crate::sink::LaneSink), whose `poll_ready` reserves one unit of room in the lane
+  /// and whose `start_send` commits through it. The lane is resolved once, here. The sink owns the
+  /// sender, and gives it back by reference, [`get_ref`](crate::sink::LaneSink::get_ref).
+  ///
+  /// On a channel of routed messages, the sink uses `lane` as it is: the message's own lane is not
+  /// read. [`into_routed_sink`](Self::into_routed_sink) reads it.
+  ///
+  /// ```no_run
+  /// use core::{future::poll_fn, pin::Pin};
+  ///
+  /// use fairlane::Single;
+  /// use futures_sink::Sink;
+  ///
+  /// async fn feed(tx: fairlane::Sender<u64>, items: Vec<u64>) {
+  ///   let mut sink = tx.into_sink(Single);
+  ///   for item in items {
+  ///     if poll_fn(|cx| Pin::new(&mut sink).poll_ready(cx)).await.is_err() {
+  ///       return;
+  ///     }
+  ///     if Pin::new(&mut sink).start_send(item).is_err() {
+  ///       return;
+  ///     }
+  ///   }
+  ///   let _ = poll_fn(|cx| Pin::new(&mut sink).poll_close(cx)).await;
+  /// }
+  /// ```
+  #[cfg(feature = "futures-sink")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "futures-sink")))]
+  #[inline]
+  pub fn into_sink(self, lane: L) -> crate::sink::LaneSink<T, L, Y> {
+    crate::sink::LaneSink::new(self, lane)
+  }
 }
 
 /// The routed doors: on a channel whose item is a [`Routed`] message among the channel's own lanes,
@@ -842,6 +876,17 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
     self.route_parked(msg, &deadline)
   }
 
+  /// This sender as a [`Sink`](futures_sink::Sink) of routed messages: a
+  /// [`RoutedSink`](crate::sink::RoutedSink), whose `start_send` reads each message's lane once
+  /// and sends it there, holding one message at most while its lane has no room. The sink owns
+  /// the sender, and gives it back by reference, [`get_ref`](crate::sink::RoutedSink::get_ref).
+  #[cfg(feature = "futures-sink")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "futures-sink")))]
+  #[inline]
+  pub fn into_routed_sink(self) -> crate::sink::RoutedSink<T, L, Y> {
+    crate::sink::RoutedSink::new(self)
+  }
+
   /// The blocking route with a deadline: the message's lane, read once, and then the blocking send
   /// with a deadline.
   pub(crate) fn route_parked(
@@ -1003,8 +1048,9 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Reserve<'_, T, L, Y> {
 
 /// A reserve's wait that owns a handle on its channel, for a sink: no place yet, a place in one
 /// lane's line, or done. Dropped, it leaves its line as a dropped [`Reserve`] does. It counts as no
-/// sender. The sinks are its users; until they come, the laws alone make one.
-#[cfg_attr(not(test), allow(dead_code))]
+/// sender. The sinks, behind `futures-sink`, are its users; without that feature only the laws
+/// make one.
+#[cfg_attr(not(any(test, feature = "futures-sink")), allow(dead_code))]
 pub(crate) struct OwnedWait<T, L: Lane, Y: Policy<L>> {
   shared: Arc<Shared<T, L, Y>>,
   /// As [`Reserve`]'s: resolved once, by the caller.
@@ -1013,7 +1059,7 @@ pub(crate) struct OwnedWait<T, L: Lane, Y: Policy<L>> {
   wait: Wait,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "futures-sink")), allow(dead_code))]
 impl<T, L: Lane, Y: Policy<L>> OwnedWait<T, L, Y> {
   pub(crate) fn new(sender: &Sender<T, L, Y>, index: usize, lane: L) -> Self {
     Self {

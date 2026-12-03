@@ -1,0 +1,15 @@
+diff --git a/fairlane/src/permit.rs b/fairlane/src/permit.rs
+index 471be45..d83b26b 100644
+--- a/fairlane/src/permit.rs
++++ b/fairlane/src/permit.rs
+@@ -353,9 +353,5 @@ impl<T, L: Lane, Y: Policy<L>> Unit<T, L, Y> {
+ 
+ impl<T, L: Lane, Y: Policy<L>> Drop for Unit<T, L, Y> {
+   #[inline]
+-  fn drop(&mut self) {
+-    if let Some(shared) = self.shared.take() {
+-      wake(shared.lane_at(self.index).release());
+-    }
+-  }
++  fn drop(&mut self) {}
+ }

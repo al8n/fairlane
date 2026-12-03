@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/sink.rs b/fairlane/src/sink.rs
+index 8c2540b..1d32544 100644
+--- a/fairlane/src/sink.rs
++++ b/fairlane/src/sink.rs
+@@ -254,7 +254,7 @@ where
+       return Err(SinkError::NotReady(msg));
+     }
+     let lane = <G::Item as Routed>::lane(&msg);
+-    let index = target.resolve(lane);
++    let index = 0;
+     match target.try_take(index, lane) {
+       Ok(unit) => G::send(unit, msg).map_err(|SendError(msg)| SinkError::Closed(Some(msg))),
+       Err(TryReserveError::Full) => {

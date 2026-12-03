@@ -1,0 +1,36 @@
+diff --git a/fairlane/src/sink.rs b/fairlane/src/sink.rs
+index 8c2540b..73661ad 100644
+--- a/fairlane/src/sink.rs
++++ b/fairlane/src/sink.rs
+@@ -165,20 +165,22 @@ impl<G: Target> LaneCore<G> {
+     // The wait is out of the state while it is polled, and goes back only on `Pending`: a grant
+     // puts the unit in its place, a close leaves nothing, and an unwind drops the wait as a local,
+     // so that the sink holds nothing.
+-    let mut wait = match mem::replace(&mut self.held, Held::Nothing) {
+-      Held::Waiting(wait) => wait,
+-      Held::Nothing | Held::Ready(_) => target.wait(self.index, self.lane),
++    if let Held::Nothing = self.held {
++      self.held = Held::Waiting(target.wait(self.index, self.lane));
++    }
++    let Held::Waiting(wait) = &mut self.held else {
++      return Poll::Pending;
+     };
+-    match G::poll(&mut wait, cx) {
+-      Poll::Pending => {
+-        self.held = Held::Waiting(wait);
+-        Poll::Pending
+-      }
++    match G::poll(wait, cx) {
++      Poll::Pending => Poll::Pending,
+       Poll::Ready(Ok(unit)) => {
+         self.held = Held::Ready(unit);
+         Poll::Ready(Ok(()))
+       }
+-      Poll::Ready(Err(Closed)) => Poll::Ready(Err(SinkError::Closed(None))),
++      Poll::Ready(Err(Closed)) => {
++        self.held = Held::Nothing;
++        Poll::Ready(Err(SinkError::Closed(None)))
++      }
+     }
+   }
+ 
