@@ -137,6 +137,10 @@ pub(crate) const fn word(free: usize, flags: usize) -> usize {
 /// ([`Remaining::seal`]). A ring's mark asks for one, so no lane is marked before its room is
 /// sealed; and a reserve that holds one answers `Closed` only through its lane, which marks the
 /// ring first.
+///
+/// It names no lane: the type would take the proof of another lane's room as well. The lane's own
+/// state is the one caller of a ring's mark, and it pairs the proof of its room with its own
+/// ring; that pairing is the caller's to keep.
 #[derive(Debug)]
 #[must_use = "a sealed room is followed by its ring's mark"]
 pub(crate) struct Sealed(());
@@ -212,8 +216,8 @@ impl Remaining {
     }
   }
 
-  /// The proof that the room is sealed, where the word reads `CLOSED`. The flag is never cleared,
-  /// so the proof holds from then on.
+  /// The proof that the room is sealed, where the word reads `CLOSED`: one read, with no lock. The
+  /// flag is never cleared, so the proof holds from then on.
   #[inline]
   pub(crate) fn sealed(&self) -> Option<Sealed> {
     if self.load() & CLOSED != 0 {

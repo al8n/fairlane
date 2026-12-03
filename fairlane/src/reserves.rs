@@ -9,6 +9,8 @@
 //! - **A close seals the room here, and no more.** The lane is closed at its ring's mark, which
 //!   comes after. So a reserve that finds the room sealed does not answer `Closed` itself: it
 //!   answers with the proof, a [`Sealed`], and its lane marks the ring before it says `Closed`.
+//!   Where the seal is set already it reads that proof with no lock, so it never waits for the
+//!   closer that set it.
 //! - **The word's flags** change only under the lock, through the line's transitions in
 //!   [`remaining`](crate::remaining): `WAITING` is set exactly while a reserve is in line.
 //! - **No user code runs under the lock.** A waker is cloned before the lock is taken; one taken
@@ -260,7 +262,15 @@ impl Reserves {
   /// back, and every reserve in line closed, its wake owed, for [`dispatch`](Self::dispatch) once
   /// every state change of the close is done. A second call changes nothing, and answers the same
   /// proof.
+  ///
+  /// A room sealed already answers its proof with no lock. A reserve that read the seal comes
+  /// here for it, and must not wait for the closer that set the seal, which may be paused before
+  /// it lets the lock go. The seal is the last change a closer makes under the lock, so every
+  /// reserve in line is closed by the time the seal reads set.
   pub(crate) fn close(&self, remaining: &Remaining) -> Sealed {
+    if let Some(sealed) = remaining.sealed() {
+      return sealed;
+    }
     let mut line = lock(&self.line);
     Self::seal(&mut line, remaining)
   }

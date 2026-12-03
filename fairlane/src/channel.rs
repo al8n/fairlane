@@ -122,7 +122,8 @@ pub(crate) fn pair<T, L: Lane, Y: Policy<L>>(
 ///
 /// - a permit's send and a receive read the mark itself;
 /// - a reserve reads the seal, which comes first, so it marks the ring before it answers
-///   ([`closed`](Self::closed)), and never waits on a close that is paused between the two.
+///   ([`closed`](Self::closed)). It never waits for the close that set the seal: the seal's proof
+///   takes no lock, and the mark is the reserve's own to make.
 ///
 /// The room and its line are private to this module for that reason: a door reaches them through
 /// the lane, and cannot read the seal as the close.
