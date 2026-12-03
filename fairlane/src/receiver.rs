@@ -547,6 +547,11 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   /// policies and items"), the waker of another task that this receive wakes, the panic unwinds out
   /// of this call. Every item taken before it is already in `into`, and stays there for a caller
   /// that catches the unwind; no other item, and no room, is lost.
+  ///
+  /// # Cancel safety
+  ///
+  /// Dropping the future while it waits leaves its lines, and a notice it held is given again in
+  /// its lane. Nothing is appended to `into` except in the poll that answers.
   #[inline]
   pub fn recv_many<'a>(
     &'a self,
@@ -781,6 +786,11 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   ///
   /// As [`recv_many`](Self::recv_many): a receive that is woken must be polled promptly, or
   /// dropped. One left unpolled can delay the others, and loses no item and no unit.
+  ///
+  /// # Cancel safety
+  ///
+  /// Dropping the future while it waits leaves its lines, and a notice it held is given again in
+  /// its lane. No item is lost: an item leaves the channel only in the poll that answers it.
   #[inline]
   pub fn recv(&self) -> Recv<'_, T, L, Y> {
     Recv {

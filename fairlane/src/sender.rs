@@ -62,6 +62,11 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// It answers [`Closed`] once the channel is closed. A reserve that was granted room, and had
   /// not resumed to take it when the channel closed, answers [`Closed`] too: a close settles every
   /// grant not yet taken up.
+  ///
+  /// # Cancel safety
+  ///
+  /// Dropping the future while it waits leaves its line. A grant it held passes to the next reserve
+  /// in line, so no unit is lost. It loses its place: a reserve made again joins at the back.
   #[inline]
   pub fn reserve(&self, lane: L) -> Reserve<'_, T, L, Y> {
     self.reserve_at(self.shared.resolve(lane), lane)
@@ -249,6 +254,11 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   }
 
   /// [`reserve`](Self::reserve), for a permit that owns its channel: an [`OwnedPermit`].
+  ///
+  /// # Cancel safety
+  ///
+  /// As [`reserve`](Self::reserve)'s: dropping the future while it waits leaves its line, and a
+  /// grant it held passes to the next reserve in line. It loses its place.
   #[inline]
   pub fn reserve_owned(&self, lane: L) -> ReserveOwned<T, L, Y> {
     let index = self.shared.resolve(lane);
@@ -270,6 +280,14 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///
   /// As [`Permit::send`]: a panicking `stamp`, or a `Waker` that panics against its contract,
   /// unwinds out of the poll, and an item being handed back may be dropped with it.
+  ///
+  /// # Cancel safety
+  ///
+  /// Dropping the future while it waits leaves its line, as a dropped reserve does: a grant it held
+  /// passes to the next reserve in line, and it loses its place. **The item is dropped with the
+  /// future.** To keep it in a `select!`, [`reserve`](Self::reserve) first, then send through the
+  /// permit, whose [`send`](Permit::send) never waits for capacity; or give the other branch to
+  /// [`send_until`](Self::send_until) as its limit, which hands the item back.
   #[inline]
   pub fn send(&self, lane: L, item: T) -> Sending<'_, T, L, Y> {
     Sending {
@@ -565,6 +583,10 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   }
 
   /// Resolves once the channel is closed.
+  ///
+  /// # Cancel safety
+  ///
+  /// Dropping the future while it waits leaves its line. It held nothing else.
   #[inline]
   pub fn closed(&self) -> WhenClosed<'_, T, L, Y> {
     WhenClosed {
@@ -758,6 +780,11 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///
   /// Where `msg`'s [`lane`](Routed::lane) panics, the panic unwinds out of this call before any
   /// room is taken, and the message goes with it. Otherwise as [`send`](Self::send).
+  ///
+  /// # Cancel safety
+  ///
+  /// As [`send`](Self::send)'s: the wait leaves its line, and **the message is dropped with the
+  /// future**. [`route_until`](Self::route_until) hands it back where its limit comes first.
   #[inline]
   pub fn route(&self, msg: T) -> Sending<'_, T, L, Y> {
     let lane = <T as Routed>::lane(&msg);

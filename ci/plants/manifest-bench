@@ -1,0 +1,4 @@
+# One plant per line, as in `manifest`, for the laws of fairlane's futures in `tokio::select!`: each
+# test path names a test of `fairlane-bench`'s `select` target. The patches are the unit laws' own.
+a-dropped-receive-spends-its-notice.patch a_receive_that_loses_a_select_gives_its_notice_again
+leave-on-a-granted-place-frees-nothing.patch a_reserve_that_loses_a_select_passes_its_grant_on
