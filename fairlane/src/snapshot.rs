@@ -54,7 +54,8 @@ impl<L: Lane> Snapshot<L> {
     self.lanes.get(lane).reserved
   }
 
-  /// `lane`'s remaining capacity: what a reserve could take now.
+  /// `lane`'s unused capacity: what a reserve could take now, were the lane open. A closed lane
+  /// keeps its count, though every reserve of it answers `Closed`.
   #[inline]
   pub fn remaining(&self, lane: L) -> usize {
     self.lanes.get(lane).remaining
