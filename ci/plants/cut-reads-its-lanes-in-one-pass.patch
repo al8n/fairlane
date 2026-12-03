@@ -1,0 +1,16 @@
+diff --git a/fairlane/src/choice.rs b/fairlane/src/choice.rs
+index 749d4d6..0b516a5 100644
+--- a/fairlane/src/choice.rs
++++ b/fairlane/src/choice.rs
+@@ -101,9 +101,8 @@ impl<L: Lane> Cut<L> {
+           read_empty = true;
+         }
+       }
+-      if !torn {
+-        return Self { holds: cut };
+-      }
++      let _ = torn;
++      return Self { holds: cut };
+     }
+   }
+ 
