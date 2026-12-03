@@ -171,8 +171,9 @@ Each poll looks at the wait before the limit, and answers `Timeout` only where t
 complete. A grant, an item or a close that came before that look at the wait wins; one that comes
 after it goes on as it does after a dropped wait: a grant passes to the next in line, and an item
 or a notice stays. No unit or notice is lost. A limit that has come already, or a zero timeout,
-makes the door its `try_` form, answering `Timeout` where that finds no room or no item; a zero
-timeout reads no clock, and a timeout too large to add to now is no limit.
+makes the door its `try_` form, answering `Timeout` where that finds no room or no item. A zero
+timeout takes no deadline, so the door reads no clock for one; a policy may still read its own, as
+`Elapsed` does. A timeout too large to add to now is no limit.
 
 The limit of an awaited door is any future, so the clock is your runtime's, and fairlane names
 none:

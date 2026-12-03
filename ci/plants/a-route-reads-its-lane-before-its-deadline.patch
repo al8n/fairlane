@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+index d5c4afb..e2ad41c 100644
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -935,10 +935,8 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
+     if timeout.is_zero() {
+       return self.try_route(msg).map_err(zero_timeout);
+     }
+-    match Instant::now().checked_add(timeout) {
+-      Some(deadline) => self.route_parked(msg, &deadline),
+-      None => self.route_blocking(msg).map_err(SendTimeoutError::from),
+-    }
++    let lane = <T as Routed>::lane(&msg);
++    self.send_timeout_blocking(lane, msg, timeout)
+   }
+ 
+   /// [`send_deadline_blocking`](Self::send_deadline_blocking), to the lane `msg` names. The lane
