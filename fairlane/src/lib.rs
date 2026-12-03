@@ -82,25 +82,30 @@ pub use snapshot::Snapshot;
 /// discriminant; an express lane behind one that is not; two lanes of one name; an unknown word; a
 /// word given twice; `express` given a value; `name` or `crate` given no string, or a string with a
 /// suffix; a `crate` that is not a module's path, that has a path keyword where Rust takes none, or
-/// a keyword of any edition not written raw (`r#async`); a word on a generic parameter, on a
-/// field, or inside a type, a bound or an expression; any attribute inside the where clause, which
-/// the derive copies onto its impl; a name beginning with `__fairlane`, wherever the enum carries
-/// one.
+/// a keyword of any edition not written raw (`r#async`); a word on a generic parameter or on a
+/// field; an attribute inside the where clause, which the derive copies onto its impl; a name
+/// beginning with `__fairlane` where the derive declares a name from the enum.
 ///
 /// It reports, in one pass, a refusal for every word it can read. A refused word may hide the
 /// checks that depend on it: those across the variants, of a variant with a refused word; the
-/// limit of 256 lanes, beside another refusal; and the words on an item that is not an enum. A
-/// macro's arguments and an attribute's are opaque: it reads no word in them, and refuses no name
-/// there. An input that syn's derive parser cannot read, such as edition 2015's `enum Job<async>`,
-/// is refused by syn's own error, outside this contract.
+/// limit of 256 lanes, beside another refusal; and the words on an item that is not an enum. It
+/// reads words in its own attributes alone, on the enum, its variants, fields and parameters: none
+/// inside a type, an expression, a macro or another attribute. An input that syn's derive parser
+/// cannot read is refused by syn's own error, outside this contract. The derives support editions
+/// 2018 and later.
 ///
 /// Identifiers beginning with `__fairlane` are reserved for fairlane's derives: every private name
-/// a derive binds or writes begins with `__fairlane_`. The enum may not take one or name one
-/// anywhere, and an item of yours beside a derived enum must not take one either. In public, this
-/// derive writes only the enum's `Lane` impl. The code it writes reaches `core` by its absolute
-/// path, `::core`: a crate that renames `core` in its extern prelude is outside the derives'
-/// contract. It overrides no lint, so a crate's `forbid` holds over it, and its impl takes the
-/// enum's lint levels, `expect` as `allow`.
+/// a derive binds or writes begins with `__fairlane_`. The enum, its parameters, variants and
+/// fields, and the segments of `crate = "…"`, where the derive declares a name from the input, may
+/// not take one; one anywhere else in the enum is outside the contract, and not read. An item of
+/// yours beside a derived enum must not take one either. In public, this derive writes only the
+/// enum's `Lane` impl. The code it writes reaches `core` by its absolute path, `::core`, and
+/// calls the built-in attributes it writes by their names: `inline`, `automatically_derived` and
+/// the lint levels. A crate that renames `core` in its extern prelude, or shadows a built-in
+/// attribute the derives write, `derive`, `inline`, `doc`, `automatically_derived`, `allow`,
+/// `warn`, `deny`, `forbid` or `expect`, is outside the derives' contract. It overrides no lint,
+/// so a crate's `forbid` holds over it, and its impl takes the enum's lint levels, `expect` as
+/// `allow`.
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use fairlane_derive::Lane;
@@ -145,7 +150,8 @@ pub use fairlane_derive::Lane;
 /// - takes `#[non_exhaustive]` and `#[doc(hidden)]` from the message, and its lint levels, and no
 ///   other attribute. Its names, and the impl's parameters, keep the caller's spans and so the
 ///   caller's edition; every item the derive writes takes the message's `allow`, `warn`, `deny`,
-///   `forbid` and `expect` (as `allow`), so an allowance on the message covers them.
+///   `forbid` and `expect` (as `allow`), each lane its variant's, and each of the impl's parameters
+///   its own, so a declaration's allowance covers what the derive writes from it.
 ///
 /// A lane's index is its variant's place in the declaration, whatever the variant's discriminant.
 /// A variant whose `cfg` is false is not in the message, so it has no lane: each lane after it
@@ -168,19 +174,20 @@ pub use fairlane_derive::Lane;
 /// one that is not; two lanes of one name; an unknown word; a word given twice; `express` given a
 /// value; `name` or `crate` given no string; a string with a suffix, for any word; a `crate` that
 /// is not a module's path, that has a path keyword where Rust takes none, or a keyword of any
-/// edition not written raw (`r#async`); a word on a field, on a generic parameter, or inside a
-/// type, a bound or an expression; any attribute inside the generics, which the derive copies onto
-/// its impl, where a derive helper's attribute would be out of scope; a name beginning with
-/// `__fairlane`, wherever the message carries one; a type parameter named like the message; a
-/// const parameter named like the lane enum.
+/// edition not written raw (`r#async`); a word on a field or on a generic parameter; an attribute
+/// inside a bound or the where clause, which the derive copies onto its impl, where a derive
+/// helper's attribute would be out of scope (an expression there is copied as written, and not
+/// read); a name beginning with `__fairlane` where the derive declares a name from the message; a
+/// type parameter named like the message; a const parameter named like the lane enum.
 ///
 /// It reports, in one pass, a refusal for every word it can read. A refused word may hide the
 /// checks that depend on it: the value of a `lane` or `type` given twice, against the message's
 /// name; those across the variants, of a variant with a refused word; the limit of 256 lanes,
-/// beside another refusal; and the words on an item that is not an enum. A macro's arguments and an
-/// attribute's are opaque: it reads no word in them, and refuses no name there. An input that syn's
-/// derive parser cannot read, such as edition 2015's `enum Job<async>`, is refused by syn's own
-/// error, outside this contract.
+/// beside another refusal; and the words on an item that is not an enum. It reads words in its own
+/// attributes alone, on the message, its variants, fields and parameters: none inside a type, an
+/// expression, a macro or another attribute. An input that syn's derive parser cannot read is
+/// refused by syn's own error, outside this contract. The derives support editions 2018 and later:
+/// in edition 2015, a `crate = "…"` that names a module's local alias is outside the contract.
 ///
 /// The impl names every lifetime of the message as written, bounds and all, and elides none, so a
 /// bound may name one through a macro.
@@ -190,38 +197,48 @@ pub use fairlane_derive::Lane;
 /// - identifiers beginning with `__fairlane` are reserved for fairlane's derives: every private
 ///   name a derive binds or writes begins with `__fairlane_`. The public names this derive writes
 ///   are the lane enum, named by `lane = "…"` or `<Message>Lane`, with its variants, and the trait
-///   impls: `Routed` for the message, and for the lane enum `Lane` and the six it derives. The
-///   message, its generic parameters, its variants, their fields and the lane enum may not take a
-///   name beginning with `__fairlane`, nor may the message name one anywhere, and an item of yours
-///   beside a derived message must not take one either;
+///   impls: `Routed` for the message, and for the lane enum `Lane` and the six it derives. Where
+///   the derive declares a name from the input, the message, its generic parameters, variants and
+///   fields, `lane`, `type` and the segments of `crate = "…"`, none may begin with `__fairlane`. A
+///   reserved name anywhere else in the message, in a type, an expression, an attribute or a macro,
+///   is outside the contract, and not read. An item of yours beside a derived message must not
+///   take one either;
 /// - a type parameter of the message may not take the message's own name: the impl's header names
 ///   the message inside the message's generics, where the parameter would hide it. Everything else
 ///   the impl reaches, the trait and the lane enum, is bound outside those generics, so a type
 ///   parameter may take the lane enum's name, or that of a `crate = "…"` path's first segment;
 /// - a const parameter of the message may not take the lane enum's name: written beside the
 ///   message, the lane enum would be read in its place wherever a type argument names it bare, as
-///   in `Slot<JobLane>`. Rename the parameter, or name the lane enum with `lane = "…"`.
+///   in `Slot<JobLane>`, and change what the message's own types mean. The derive does not read
+///   those types, so it refuses the name even where each use reads the const, as in
+///   `[u8; JobLane]`. Rename the parameter, or name the lane enum with `lane = "…"`.
 ///
 /// The code it writes reaches `core` by its absolute path, `::core`, and calls the built-in
-/// `derive` attribute by its name: a crate that renames `core` in its extern prelude, or shadows
-/// `derive`, is outside the derives' contract. It overrides no lint, so a crate's `forbid` holds
-/// over it.
+/// attributes it writes by their names: `derive`, `inline`, `doc`, `automatically_derived` and the
+/// lint levels, `allow`, `warn`, `deny`, `forbid` and `expect`. A crate that renames `core` in its
+/// extern prelude, or shadows one of those attributes, is outside the derives' contract. It
+/// overrides no lint, so a crate's `forbid` holds over it.
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use fairlane_derive::Routed;
 
 /// The names `#[derive(Routed)]` writes keep the message's spans, and so its edition: in edition
-/// 2021, `gen` is no keyword, and a lane can take a variant's name `gen`.
+/// 2021, `gen` is no keyword, and a lane can take a variant's name `gen`. The test writes its own
+/// `main`, which rustdoc cannot write for it: it reads the test in the crate's edition, where `gen`
+/// is a keyword.
 ///
 /// ```edition2021
+/// use fairlane::Routed as _;
+///
 /// #[allow(non_camel_case_types)]
 /// #[derive(fairlane::Routed)]
 /// enum Job {
 ///   gen,
 /// }
 ///
-/// use fairlane::Routed as _;
-/// assert_eq!(Job::gen.lane(), JobLane::gen);
+/// fn main() {
+///   assert_eq!(Job::gen.lane(), JobLane::gen);
+/// }
 /// ```
 #[cfg(all(doctest, feature = "derive"))]
 pub struct CallerEdition;

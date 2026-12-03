@@ -7,9 +7,14 @@ use syn::{Ident, Path, WhereClause};
 use crate::read::LaneVariant;
 
 /// The `impl Lane` of the enum `ident`, whose variants are `lanes` in their order, and the const
-/// assertions that check it at compile time: each variant's discriminant is its index, and there
-/// are no more lanes than the crate's limit. `too_many` is the text of the last, which each derive
-/// words its own way.
+/// assertion that there are no more lanes than the crate's limit, whose text, `too_many`, each
+/// derive words its own way. The assertion names no type, so a where clause that holds only inside
+/// the impl does not reach it.
+///
+/// A variant's discriminant is its index by construction: the lane derive refuses an explicit
+/// discriminant and a variant with fields, and the lane enum the routed derive writes has unit
+/// variants alone, in the message's order, with no discriminant, `repr` or `cfg`. `index` casts
+/// `self` on that ground.
 ///
 /// Every name it binds begins with `__fairlane_`, a namespace the input may not use: a caller's
 /// constant beside the enum cannot turn a binding into a pattern. Both items take `lints`, the
@@ -27,11 +32,6 @@ pub(crate) fn lane_impl(
   let variants: Vec<&Ident> = lanes.iter().map(|lane| lane.ident).collect();
   let names: Vec<&str> = lanes.iter().map(|lane| lane.name.as_str()).collect();
   let express: Vec<bool> = lanes.iter().map(|lane| lane.express.is_some()).collect();
-  let messages: Vec<String> = lanes
-    .iter()
-    .enumerate()
-    .map(|(index, lane)| format!("`{ident}::{}` must have discriminant {index}", lane.ident))
-    .collect();
 
   quote! {
     #( #lints )*
@@ -69,7 +69,6 @@ pub(crate) fn lane_impl(
 
     #( #lints )*
     const _: () = {
-      #( ::core::assert!(#ident::#variants as ::core::primitive::usize == #indices, #messages); )*
       ::core::assert!(#count <= #krate::__private::MAX_LANES, #too_many);
     };
   }

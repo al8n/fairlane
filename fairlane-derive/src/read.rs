@@ -8,16 +8,16 @@
 
 use core::{fmt::Display, mem};
 
-use proc_macro2::{Delimiter, Group, Punct, Span, TokenStream, TokenTree};
-use quote::ToTokens;
+use proc_macro2::{Group, Span, TokenStream, TokenTree};
 use syn::{
-  Attribute, Fields, GenericParam, Generics, Ident, LitStr, MacroDelimiter, Meta, Path,
+  Attribute, Expr, Fields, GenericParam, Generics, Ident, LitStr, MacroDelimiter, Meta, Path,
   PathSegment, Token, Variant,
   ext::IdentExt,
   parse::{ParseStream, Parser},
   punctuated::Punctuated,
   spanned::Spanned,
   token,
+  visit::Visit,
 };
 
 /// The refusal of a `crate` that is not a path in a string.
@@ -38,9 +38,14 @@ const LONG: &str = "`lane(type = \"…\")` names the lane enum this derive write
 /// The refusal of a `lane(…)` with no `type`.
 const LANE_LIST: &str = "`lane(…)` takes `type = \"…\"`";
 
-/// The refusal of an identifier in the derives' reserved namespace.
-const RESERVED: &str =
-  "identifiers beginning with `__fairlane` are reserved for fairlane's derives";
+/// The refusal of `ident`, in the derives' reserved namespace, by its name.
+fn reserved_name(ident: &Ident) -> String {
+  format!(
+    "`{}` begins with `__fairlane`: identifiers beginning with `__fairlane` are reserved for \
+     fairlane's derives",
+    ident.unraw()
+  )
+}
 
 /// Every keyword of Rust, strict or reserved, in any edition: those strict in every edition; those
 /// strict from 2018, `async` to `dyn`; those reserved in every edition, `abstract` to `yield`; and
@@ -65,7 +70,7 @@ fn reserved(ident: &Ident) -> bool {
 /// Refuses `ident` where it is in the derives' reserved namespace.
 pub(crate) fn not_reserved(ident: &Ident, errors: &mut Errors) {
   if reserved(ident) {
-    errors.push(syn::Error::new(ident.span(), RESERVED));
+    errors.push(syn::Error::new(ident.span(), reserved_name(ident)));
   }
 }
 
@@ -278,7 +283,7 @@ fn one_identifier(name: &LitStr, refusal: &str) -> syn::Result<Ident> {
     return Err(syn::Error::new(name.span(), refusal));
   }
   if reserved(&ident) {
-    return Err(syn::Error::new(name.span(), RESERVED));
+    return Err(syn::Error::new(name.span(), reserved_name(&ident)));
   }
   Ok(ident)
 }
@@ -327,7 +332,9 @@ fn crate_path(value: &LitStr) -> syn::Result<Path> {
            `r#{text}`"
         ),
       )),
-      _ if reserved(&segment.ident) => errors.push(syn::Error::new(value.span(), RESERVED)),
+      _ if reserved(&segment.ident) => {
+        errors.push(syn::Error::new(value.span(), reserved_name(&segment.ident)))
+      }
       _ => {}
     }
     leading = leading && matches!(text.as_str(), "self" | "super");
@@ -521,10 +528,6 @@ fn variant<'a>(
     if let Some(ident) = &field.ident {
       not_reserved(ident, errors);
     }
-    scan(field.ty.to_token_stream(), Scan::Kept, errors);
-  }
-  if let Some((_, discriminant)) = &variant.discriminant {
-    scan(discriminant.to_token_stream(), Scan::Kept, errors);
   }
 
   // A variant with a refused word has no lane: a lane read from its other words would only add
@@ -599,8 +602,6 @@ fn variant<'a>(
 enum Place {
   Field,
   Parameter,
-  /// Inside a type, a bound or an expression: on a parameter of a function pointer's type.
-  Inside,
 }
 
 impl Place {
@@ -614,9 +615,6 @@ impl Place {
       Self::Parameter => {
         format!("`{word}` on a generic parameter: a generic parameter takes no word")
       }
-      Self::Inside => format!(
-        "`{word}` inside a type, a bound or an expression: a word goes on the enum or on a variant"
-      ),
     }
   }
 
@@ -625,10 +623,6 @@ impl Place {
     match self {
       Self::Field => "a field takes no word: `express` and `name = \"…\"` go on the variant",
       Self::Parameter => "a generic parameter takes no word",
-      Self::Inside => {
-        "a `#[fairlane]` inside a type, a bound or an expression takes no word: words go on the \
-         enum or on a variant"
-      }
     }
   }
 }
@@ -653,9 +647,9 @@ fn misplaced(attrs: &[Attribute], place: Place, errors: &mut Errors) {
 }
 
 /// An enum's generic parameters take no word: one written there would be inert, so each is
-/// refused by its name. Nor may a parameter take a name of the reserved namespace. What each
-/// carries, its bounds, its default and a const's type, and the where clause are scanned as a
-/// derive copies them onto its impl: see [`Scan::Copied`].
+/// refused by its name. Nor may a parameter take a name of the reserved namespace. What a derive
+/// copies of them onto its impl is read for attributes by [`Copied`]; a parameter itself is not,
+/// as its own attributes are its lint levels and the words checked here.
 pub(crate) fn generics(generics: &Generics, errors: &mut Errors) {
   for param in &generics.params {
     let (attrs, ident) = match param {
@@ -666,98 +660,45 @@ pub(crate) fn generics(generics: &Generics, errors: &mut Errors) {
     misplaced(attrs, Place::Parameter, errors);
     not_reserved(ident, errors);
     match param {
-      GenericParam::Lifetime(param) => scan(param.bounds.to_token_stream(), Scan::Copied, errors),
+      GenericParam::Lifetime(_) => {}
       GenericParam::Type(param) => {
-        scan(param.bounds.to_token_stream(), Scan::Copied, errors);
-        scan(param.default.to_token_stream(), Scan::Copied, errors);
+        let mut copied = Copied(&mut *errors);
+        for bound in &param.bounds {
+          copied.visit_type_param_bound(bound);
+        }
       }
-      GenericParam::Const(param) => {
-        scan(param.ty.to_token_stream(), Scan::Copied, errors);
-        scan(param.default.to_token_stream(), Scan::Copied, errors);
-      }
+      GenericParam::Const(param) => Copied(&mut *errors).visit_type(&param.ty),
     }
   }
   if let Some(clause) = &generics.where_clause {
-    scan(clause.predicates.to_token_stream(), Scan::Copied, errors);
-  }
-}
-
-/// Where a scan runs, which decides what an attribute met there means.
-#[derive(Clone, Copy)]
-enum Scan {
-  /// A field's type or a discriminant, which stay in the caller's declaration: a `#[fairlane(…)]`
-  /// there, as on a parameter of a function pointer's type, is refused word by word, and any other
-  /// attribute is the caller's own.
-  Kept,
-  /// The generics, which a derive copies onto its impl: any attribute there is refused by name, as
-  /// it would stand outside the item it is written on, where a derive helper's is out of scope.
-  Copied,
-}
-
-/// Scans what a derive keeps or copies of the declaration without reading a word from it: for an
-/// attribute, which [`Scan`] says what to do with by where the scan runs, and for an identifier of
-/// the reserved namespace, refused by name: the namespace is the derives' alone, and a name a
-/// derive binds beside the impl could capture it.
-///
-/// An attribute's arguments and a macro's are opaque: they belong to the attribute and to the
-/// macro, so no word is read in them and no name refused there. A macro's own name is read.
-fn scan(tokens: TokenStream, kind: Scan, errors: &mut Errors) {
-  let trees: Vec<TokenTree> = tokens.into_iter().collect();
-  let mut at = 0;
-  while at < trees.len() {
-    match &trees[at] {
-      TokenTree::Punct(punct) if punct.as_char() == '#' => match trees.get(at + 1) {
-        Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Bracket => {
-          attribute(punct, group, kind, errors);
-          at += 2;
-          continue;
-        }
-        _ => {}
-      },
-      TokenTree::Ident(ident) => {
-        not_reserved(ident, errors);
-        // A macro's call: its name, `!`, then its arguments in a group.
-        let bang =
-          matches!(trees.get(at + 1), Some(TokenTree::Punct(next)) if next.as_char() == '!');
-        let called = bang && matches!(trees.get(at + 2), Some(TokenTree::Group(_)));
-        if called {
-          at += 3;
-          continue;
-        }
-      }
-      TokenTree::Group(group) => scan(group.stream(), kind, errors),
-      TokenTree::Punct(_) | TokenTree::Literal(_) => {}
-    }
-    at += 1;
-  }
-}
-
-/// One attribute that a scan meets, `#` and its brackets: see [`Scan`].
-fn attribute(pound: &Punct, brackets: &Group, kind: Scan, errors: &mut Errors) {
-  let tokens: TokenStream = [
-    TokenTree::Punct(pound.clone()),
-    TokenTree::Group(brackets.clone()),
-  ]
-  .into_iter()
-  .collect();
-  let Ok(attrs) = Attribute::parse_outer.parse2(tokens) else {
-    return;
-  };
-  match kind {
-    Scan::Kept => misplaced(&attrs, Place::Inside, errors),
-    Scan::Copied => {
-      for attr in &attrs {
-        errors.push(syn::Error::new_spanned(
-          attr,
-          format!(
-            "`#[{}]` inside the generics: a derive copies them onto its impl, where an attribute \
-             would stand outside the item it is written on; remove it",
-            path_text(attr.path())
-          ),
-        ));
-      }
+    let mut copied = Copied(errors);
+    for predicate in &clause.predicates {
+      copied.visit_where_predicate(predicate);
     }
   }
+}
+
+/// Reads what a derive copies of the generics onto its impl, a type parameter's bounds, a const
+/// parameter's type and the where clause, for attributes. Each is refused by its name: on the
+/// impl, outside the item it is written on, a derive helper's attribute is out of scope. syn's
+/// visitor reaches every attribute of that syntax, on a parameter of a function pointer's type or
+/// of a `for<…>`, and in a binding's arguments. An expression there is copied verbatim and not
+/// read, and a macro's arguments are the macro's own.
+struct Copied<'e>(&'e mut Errors);
+
+impl<'ast> Visit<'ast> for Copied<'_> {
+  fn visit_attribute(&mut self, attr: &'ast Attribute) {
+    self.0.push(syn::Error::new_spanned(
+      attr,
+      format!(
+        "`#[{}]` inside the generics: a derive copies them onto its impl, where an attribute \
+         would stand outside the item it is written on; remove it",
+        path_text(attr.path())
+      ),
+    ));
+  }
+
+  fn visit_expr(&mut self, _: &'ast Expr) {}
 }
 
 /// Refuses a type parameter named like the message: the impl's header names the message inside the
@@ -815,13 +756,19 @@ pub(crate) fn is_ident(path: &Path, name: &str) -> bool {
   path.get_ident().is_some_and(|ident| ident.unraw() == name)
 }
 
+/// A path as a refusal quotes it: each segment unraw, and a leading `::` kept.
 fn path_text(path: &Path) -> String {
-  path
+  let segments = path
     .segments
     .iter()
     .map(|segment| segment.ident.unraw().to_string())
     .collect::<Vec<_>>()
-    .join("::")
+    .join("::");
+  if path.leading_colon.is_some() {
+    format!("::{segments}")
+  } else {
+    segments
+  }
 }
 
 /// `HttpServer` and `HTTPServer` read `http_server`; `V2Lane` reads `v2_lane`.
