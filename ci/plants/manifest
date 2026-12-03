@@ -6,3 +6,11 @@ cut-reads-its-lanes-in-one-pass.patch choice::tests::a_cut_reads_again_a_lane_re
 cut-reads-its-lanes-in-one-pass.patch choice::tests::a_cut_is_one_instant_under_every_schedule
 cut-stops-after-its-second-pass.patch choice::tests::a_cut_is_one_instant_under_every_schedule
 cut-reads-again-after-any-lane-it-found.patch choice::tests::a_cut_reads_each_lane_once_where_no_reading_is_torn
+closed-is-answered-from-the-seal.patch channel::tests::close::a_reserve_that_reads_closed_has_closed_its_lane
+a-waiting-reserve-answers-from-the-seal.patch channel::tests::close::a_waiting_reserve_that_reads_closed_has_closed_its_lane
+the-ring-marks-itself-when-spent.patch channel::tests::close::a_spent_lane_is_open_until_its_room_is_sealed
+the-ring-marks-itself-when-spent.patch ring::tests::ring_refuses_a_push_past_its_last_position
+is-closed-reads-the-flag-alone.patch channel::tests::close::a_channel_reads_closed_once_every_lane_is_marked
+a-closed-future-in-line-waits-for-its-notice.patch channel::tests::close::a_channel_reads_closed_once_every_lane_is_marked
+the-last-lane-closing-alone-finishes-nothing.patch channel::tests::close::a_channel_whose_lanes_all_close_alone_wakes_its_closed_futures
+close-claims-a-channel-its-lanes-closed.patch channel::tests::close::a_channel_whose_lanes_all_close_alone_wakes_its_closed_futures

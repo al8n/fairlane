@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/ring.rs b/fairlane/src/ring.rs
+index 2257744..f5b0b2c 100644
+--- a/fairlane/src/ring.rs
++++ b/fairlane/src/ring.rs
+@@ -165,6 +165,9 @@ impl<T, S: Copy> Ring<T, S> {
+     let mut tail = self.tail.load(Ordering::Relaxed);
+     // One comparison covers both refusals: a marked tail is above every position.
+     if tail > LAST {
++      if tail & !MARK > LAST {
++        self.close(&crate::remaining::Remaining::new(0).seal(0));
++      }
+       return Err(Self::refuse(item, tail));
+     }
+     let stamp = self.stamps.is_some().then(stamp);

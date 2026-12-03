@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+index 07a800f..6a5a939 100644
+--- a/fairlane/src/channel.rs
++++ b/fairlane/src/channel.rs
+@@ -457,7 +457,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+     // Read before the swap: a channel whose lanes have all closed alone is closed already, and no
+     // call closes it. One that reads it open and wins the swap closes it, whoever marks its last
+     // lane: every lane is marked before this call returns.
+-    let first = !self.is_closed() && !self.closing.swap(true, Ordering::SeqCst);
++    let first = !self.closing.swap(true, Ordering::SeqCst);
+     for state in self.lanes.iter() {
+       state.close();
+     }
