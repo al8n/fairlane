@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index cde3b36..b22b411 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -987,7 +987,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
+   ) -> Result<Received<T, L>, RecvTimeoutError> {
+     // A zero timeout is the `try_` door alone, and reads no clock: some targets have none.
+     if timeout.is_zero() {
+-      return self.try_recv()?.ok_or(RecvTimeoutError::Timeout);
++      return self.try_recv()?.ok_or(RecvTimeoutError::Ended);
+     }
+     match Instant::now().checked_add(timeout) {
+       Some(deadline) => self.recv_parked(&deadline),

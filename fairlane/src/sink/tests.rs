@@ -84,13 +84,14 @@ impl Routed for Msg<'_> {
   }
 }
 
-/// A policy whose `stamp` panics while armed.
+/// A policy whose `stamp` panics while armed. It is a policy of three lanes: a channel of one lane
+/// keeps no stamp, since its policy never sees that lane, and calls no `stamp`.
 #[derive(Default)]
 struct Stamping {
   armed: AtomicBool,
 }
 
-impl Policy<Single> for Stamping {
+impl Policy<Three> for Stamping {
   type Stamp = u64;
 
   fn stamp(&self) -> u64 {
@@ -100,7 +101,7 @@ impl Policy<Single> for Stamping {
     0
   }
 
-  fn owed(&self, _: &LaneView<Single, u64>) -> Option<Single> {
+  fn owed(&self, _: &LaneView<Three, u64>) -> Option<Three> {
     None
   }
 }
@@ -335,14 +336,15 @@ fn a_dropped_routed_sink_leaves_its_line() {
   ));
 }
 
-/// S-11: a sink gives its unit back exactly once. A lane sink holds a unit, and `start_send` runs
-/// a `stamp` that panics: afterwards the lane's room reads its capacity, not one more; the sink
-/// still holds its sender; and a later `poll_ready` reserves afresh.
+/// S-11: a sink gives its unit back exactly once. A lane sink holds a unit of lane B, on a channel
+/// of three lanes whose policy stamps, and `start_send` runs a `stamp` that panics: afterwards the
+/// lane's room reads its capacity, not one more; the sink still holds its sender; and a later
+/// `poll_ready` reserves afresh.
 #[test]
 fn a_sink_gives_its_unit_back_exactly_once() {
   let options = Options::from_fn(|_| LaneOptions::new(cap(1)));
-  let (tx, _rx) = channel_with::<u32, Single, _>(options, Stamping::default()).unwrap();
-  let mut sink = tx.clone().into_sink(Single);
+  let (tx, _rx) = channel_with::<u32, Three, _>(options, Stamping::default()).unwrap();
+  let mut sink = tx.clone().into_sink(Three::B);
   let (_, waker) = Probe::new();
   assert!(matches!(ready(&mut sink, &waker), Poll::Ready(Ok(()))));
   tx.policy().armed.store(true, SeqCst);
@@ -350,19 +352,19 @@ fn a_sink_gives_its_unit_back_exactly_once() {
   tx.policy().armed.store(false, SeqCst);
   assert!(sent.is_err(), "the stamp panicked");
   assert_eq!(
-    tx.snapshot().remaining(Single),
+    tx.snapshot().remaining(Three::B),
     1,
     "the unit went back once"
   );
   assert!(sink.get_ref().is_some(), "the sink still holds its sender");
   assert!(matches!(ready(&mut sink, &waker), Poll::Ready(Ok(()))));
   assert_eq!(
-    tx.snapshot().remaining(Single),
+    tx.snapshot().remaining(Three::B),
     0,
     "a later `poll_ready` reserves afresh"
   );
   drop(sink);
-  assert_eq!(tx.snapshot().remaining(Single), 1);
+  assert_eq!(tx.snapshot().remaining(Three::B), 1);
 }
 
 /// S-12: `poll_close` settles what the sink holds, and `get_ref` says so. A sink granted in line
@@ -417,8 +419,11 @@ fn poll_close_settles_what_the_sink_holds() {
 
 /// S-13: a sink that unwinds while it is granted holds nothing. A waiting `poll_ready` stores one
 /// waker; a second `poll_ready`, with another waker, is granted while it clones that waker, and
-/// the clone's drop then panics. Afterwards the lane's room reads its capacity, and a later
-/// `poll_ready` reserves.
+/// the clone's drop then panics. Afterwards the channel is open, the lane's room reads its
+/// capacity, and a later `poll_ready` reserves.
+///
+/// The clone's receive goes through a clone of the receiver: the hook is dropped once it has run,
+/// and a receiver it owned alone would close the channel with its drop.
 #[test]
 fn a_sink_that_unwinds_while_granted_holds_nothing() {
   let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
@@ -430,8 +435,9 @@ fn a_sink_that_unwinds_while_granted_holds_nothing() {
     "the sink waits in line"
   );
   let second = Arc::new(Faults::default());
+  let receiver = rx.clone();
   *second.on_clone.lock().unwrap() = Some(Box::new(move || {
-    drop(rx.try_recv());
+    drop(receiver.try_recv());
   }));
   let waker = second.waker();
   second.drop_panics.store(true, SeqCst);
@@ -444,6 +450,7 @@ fn a_sink_that_unwinds_while_granted_holds_nothing() {
     0,
     "the clone's receive took the item"
   );
+  assert!(!tx.is_closed(), "the channel is open");
   assert_eq!(
     tx.snapshot().remaining(Single),
     1,

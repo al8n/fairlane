@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index cde3b36..b875046 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -719,7 +719,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
+     }
+     if timeout.is_zero() {
+       return NonZeroUsize::new(self.try_recv_many(into, &quota)?)
+-        .ok_or(RecvManyTimeoutError::Timeout);
++        .ok_or(RecvManyTimeoutError::Ended);
+     }
+     match Instant::now().checked_add(timeout) {
+       Some(deadline) => self.recv_many_parked(into, quota, &deadline),

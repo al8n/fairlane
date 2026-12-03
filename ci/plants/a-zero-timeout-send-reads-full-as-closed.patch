@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+index a5dedbf..7432243 100644
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -510,7 +510,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
+     // As `reserve_timeout_blocking`'s: a zero timeout reads no clock.
+     if timeout.is_zero() {
+       return self.try_send(lane, item).map_err(|error| match error {
+-        TrySendError::Full(item) => SendTimeoutError::Timeout(item),
++        TrySendError::Full(item) => SendTimeoutError::Closed(item),
+         TrySendError::Closed(item) => SendTimeoutError::Closed(item),
+       });
+     }

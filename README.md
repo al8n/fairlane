@@ -37,7 +37,8 @@ class with its own queue and its own bound, so a full lane never holds a sender 
 - **Batched receives.** `recv_many` takes up to a limit in one call, choosing lane by lane for
   each item, with an optional limit per lane and a range of lanes it admits.
 - **Every wait has three forms:** awaited (`send`, `reserve`, `recv`, `recv_many`), blocking
-  (`send_blocking`, …), and one that never waits (`try_send`, …). Any runtime will do, or none.
+  (`send_blocking`, …), and one that never waits for room or an item (`try_send`, …). Any
+  runtime will do, or none.
 - **A wait can end at a limit:** awaited, until a future you give completes
   (`send_until`, …); blocking, at a timeout or a deadline (`send_timeout_blocking`, …). A send
   that gives up hands its item back.
@@ -165,11 +166,13 @@ Five doors that wait have a form with a limit, in both shapes:
 | `recv` | `recv_until(limit)` | `recv_timeout_blocking`, `recv_deadline_blocking` | `RecvTimeoutError` |
 | `recv_many` | `recv_many_until(into, quota, limit)` | `recv_many_timeout_blocking`, `recv_many_deadline_blocking` | `RecvManyTimeoutError` |
 
-Each answers what its door answers, or `Timeout`, and a send's `Timeout` carries its item back. The
-wait is looked at before the limit, so a grant, an item or a close that comes with the limit wins;
-a wait that gives up leaves its line as a dropped one does, and no unit or notice is lost. A limit
-that has come already, or a zero timeout, makes the door its `try_` form, answering `Timeout` where
-that finds no room or no item; a timeout too large to add to now is no limit.
+Each answers what its door answers, or `Timeout`, and a send's `Timeout` carries its item back.
+Each poll looks at the wait before the limit, and answers `Timeout` only where the limit is then
+complete. A grant, an item or a close that came before that look at the wait wins; one that comes
+after it goes on as it does after a dropped wait: a grant passes to the next in line, and an item
+or a notice stays. No unit or notice is lost. A limit that has come already, or a zero timeout,
+makes the door its `try_` form, answering `Timeout` where that finds no room or no item; a zero
+timeout reads no clock, and a timeout too large to add to now is no limit.
 
 The limit of an awaited door is any future, so the clock is your runtime's, and fairlane names
 none:
@@ -179,8 +182,8 @@ use core::future::Future;
 
 use fairlane::{SendTimeoutError, Single};
 
-/// Sends `job`, or hands it back where the lane is closed or `limit` completes first. With tokio,
-/// `limit` is `pin!(tokio::time::sleep(d))`: `Sleep` is not `Unpin`.
+/// Sends `job`, or hands it back where the lane is closed or the send gives up at `limit`. With
+/// tokio, `limit` is `pin!(tokio::time::sleep(d))`: `Sleep` is not `Unpin`.
 async fn send_or_shed(
   tx: &fairlane::Sender<String>,
   job: String,
@@ -193,8 +196,12 @@ async fn send_or_shed(
 }
 ```
 
-A limit that has not completed can bound the next door too, given by `limit.as_mut()`; one given
-to a second door after it completed must answer `Ready` again, as tokio's `Sleep` does.
+A limit that has not completed can bound the next door too, given by `limit.as_mut()`. fairlane
+cannot tell that a limit completed in an earlier door, and timers do not promise to answer `Ready`
+again once they have: tokio's `Sleep` may answer `Pending` for a turn where its task's budget is
+spent, futures-timer's `Delay` throws under wasm-bindgen, and async-io's `Timer` never answers
+again. To share one deadline across doors, give each door its own timer to that deadline, as
+tokio's `sleep_until(deadline)` or async-io's `Timer::at(deadline)`.
 
 ## Handles
 
@@ -273,10 +280,11 @@ off.
 - **A routed message's `lane` must not block, and must not call into fairlane.** It runs once at a
   routed door's entry, and inside a permit's `route`, while that permit holds its unit.
 - **A limit must not block, and must not call into the channel it limits.** The future given to an
-  `_until` door is polled inside that door's poll, while its wait holds a place in line. A limit
-  that panics unwinds out of the poll, and the door's future leaves its line when it is dropped.
-  Given to a second door after it has completed, it must answer `Ready` again: fairlane cannot tell
-  that it completed in an earlier door.
+  `_until` door is polled inside that door's poll: at the first poll before its wait joins a line,
+  and after that while the wait holds its place. A limit that panics, in its poll or in its
+  output's drop, unwinds out of the poll; the door's future leaves its line when it is dropped,
+  and never polls a limit that has completed. Given to a second door after it has completed, a
+  limit must answer `Ready` again: fairlane cannot tell that it completed in an earlier door.
 - **An item's `Drop` must not block on anyone who waits on the same channel.** A disconnect drops
   the items it lets go, and a refund can run beside an item's drop; a destructor that waits for a
   sender or a receiver of the channel may deadlock. A close runs the wakes it resolves before the

@@ -87,7 +87,8 @@ impl<'a, T, L: Lane, Y: Policy<L>> Permit<'a, T, L, Y> {
 /// A permit's routed door: on a channel whose item is a [`Routed`] message among the channel's own
 /// lanes.
 impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Permit<'_, T, L, Y> {
-  /// Commits `msg` where it names the permit's lane. It never waits.
+  /// Commits `msg` where it names the permit's lane. It never waits for capacity, and may spin,
+  /// then yield, for a cell that a receiver is still freeing, as [`send`](Self::send) does.
   ///
   /// `msg`'s lane is read once, and its index is compared with the index the room was reserved
   /// at, before anything is committed:
