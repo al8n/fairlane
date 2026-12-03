@@ -129,36 +129,41 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   }
 
   /// [`reserve`](Self::reserve), until the future `limit` completes: a [`Permit`], or
-  /// [`Timeout`](ReserveTimeoutError::Timeout) where the limit comes first.
+  /// [`Timeout`](ReserveTimeoutError::Timeout) once the limit has completed.
   ///
   /// It tries once, then looks at the limit, and only then joins the line: with room it answers at
   /// once, and with a limit that has come already it answers `Timeout` and joins no line. Once in
-  /// line, each poll looks at the wait before the limit, so a grant or a close that comes in the
-  /// same poll as the limit wins. Where the limit comes first, the wait leaves its line, and a
-  /// grant that came after its last poll goes to the next reserve.
+  /// line, each poll looks at the wait before the limit, and answers `Timeout` only where the limit
+  /// is then complete. A grant or a close that came before that look at the wait wins; one that
+  /// comes after it does not change the answer. The wait then leaves its line as a dropped wait
+  /// does, and such a grant goes to the next reserve.
   ///
   /// # Errors
   ///
-  /// [`ReserveTimeoutError::Timeout`] where the limit completes first, and
-  /// [`ReserveTimeoutError::Closed`] once the lane is closed.
+  /// [`ReserveTimeoutError::Timeout`] where the limit is seen complete after the wait, looked at
+  /// first, was not granted; and [`ReserveTimeoutError::Closed`] once the lane is closed.
   ///
   /// # The limit
   ///
   /// `limit` is any future: this door waits until the future `limit` completes, and no longer. Its
   /// output is dropped. It must be `Unpin`; pin a timer that is not, as in `pin!(sleep(d))`.
   ///
-  /// The door polls `limit` only until it completes, and never after the door has answered. A
-  /// limit that has not completed can be given to the next door, by `limit.as_mut()` or
-  /// `&mut limit`.
+  /// The door polls `limit` until it completes, and never after that, nor after the door has
+  /// answered. A limit that has not completed can be given to the next door, by `limit.as_mut()`
+  /// or `&mut limit`.
   ///
-  /// **A limit that is given to a second door after it has completed must answer `Ready` again.**
-  /// tokio's `Sleep` and futures-timer's `Delay` do. async-io's `Timer` does not: once it has fired
-  /// it answers `Pending` for ever and registers no waker, so the second door would wait with no
-  /// limit at all. Give each door its own `Timer::at(deadline)` there. `core::future::ready`
-  /// panics at a second poll, and a `fuse()`d future answers `Pending` for ever.
+  /// **fairlane cannot tell that a limit completed in an earlier door.** One given to a second door
+  /// after it has completed must answer `Ready` again, and timers do not promise that: tokio's
+  /// `Sleep` may answer `Pending` for a turn where its task's budget is spent; futures-timer's
+  /// `Delay`, under wasm-bindgen, throws when it is polled after it completed; async-io's `Timer`
+  /// never answers again; `core::future::ready` panics at a second poll; and a `fuse()`d future
+  /// answers `Pending` for ever. To share one deadline across doors, give each door its own timer
+  /// to that deadline, as tokio's `sleep_until(deadline)` or async-io's `Timer::at(deadline)`.
   ///
-  /// The limit is polled inside this door's poll, while the wait holds its place in line. It must
-  /// not block, and must not call into the channel it limits.
+  /// The limit is polled inside this door's poll: at the first poll before the wait joins the line,
+  /// and after that while the wait holds its place in it. It is polled through a context of its
+  /// own, made from the caller's waker. It must not block, and must not call into the channel it
+  /// limits.
   ///
   /// # Cancel safety
   ///
@@ -169,7 +174,9 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// # Panics
   ///
   /// A limit that panics unwinds out of the poll. The door's future still holds its wait, and
-  /// leaves its line when it is dropped.
+  /// leaves its line when it is dropped. So does a limit's output whose drop panics, after the door
+  /// has recorded that the limit completed: the limit is never polled again, and the next poll
+  /// answers the permit where the wait, looked at first, has been granted, or `Timeout`.
   #[inline]
   pub fn reserve_until<F: Future + Unpin>(
     &self,
@@ -189,21 +196,35 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// [`Permit`], or [`Timeout`](ReserveTimeoutError::Timeout).
   ///
   /// It tries once, and then parks against its deadline, polling its wait each time it is woken.
-  /// It looks at the clock only after a poll that found nothing, so a grant or a close that comes
-  /// with the deadline wins. Where the deadline passes first, the wait leaves its line, and a
-  /// grant that came after its last poll goes to the next reserve. A zero timeout makes it
-  /// [`try_reserve`](Self::try_reserve), answering `Timeout` where that answers `Full`; a timeout
-  /// too large to add to now is no limit, and it waits as `reserve_blocking` does.
+  /// It looks at the clock only after a poll of the wait that found no grant, and answers
+  /// `Timeout` only where the deadline has then passed. A grant or a close that came before that
+  /// poll wins; one that comes after it does not change the answer. The wait then leaves its line
+  /// as a dropped wait does, and such a grant goes to the next reserve. A zero timeout makes it
+  /// [`try_reserve`](Self::try_reserve), answering `Timeout` where that answers `Full`, and reads
+  /// no clock; a timeout too large to add to now is no limit, and it waits as `reserve_blocking`
+  /// does.
   ///
   /// # Errors
   ///
-  /// [`ReserveTimeoutError::Timeout`] where the timeout passes first, and
-  /// [`ReserveTimeoutError::Closed`] once the lane is closed.
+  /// [`ReserveTimeoutError::Timeout`] where the deadline is seen passed after the wait, looked at
+  /// first, was not granted; and [`ReserveTimeoutError::Closed`] once the lane is closed.
+  ///
+  /// # Panics
+  ///
+  /// Where std has no clock, as on `wasm32-unknown-unknown`, a nonzero timeout panics in
+  /// `Instant::now`, before the door tries.
   pub fn reserve_timeout_blocking(
     &self,
     lane: L,
     timeout: Duration,
   ) -> Result<Permit<'_, T, L, Y>, ReserveTimeoutError> {
+    // A zero timeout is the `try_` door alone, and reads no clock: some targets have none.
+    if timeout.is_zero() {
+      return self.try_reserve(lane).map_err(|error| match error {
+        TryReserveError::Full => ReserveTimeoutError::Timeout,
+        TryReserveError::Closed => ReserveTimeoutError::Closed,
+      });
+    }
     match Instant::now().checked_add(timeout) {
       Some(deadline) => self.reserve_parked(lane, &deadline),
       None => self
@@ -219,8 +240,9 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///
   /// # Errors
   ///
-  /// [`ReserveTimeoutError::Timeout`] where the deadline passes first, and
-  /// [`ReserveTimeoutError::Closed`] once the lane is closed.
+  /// As [`reserve_timeout_blocking`](Self::reserve_timeout_blocking):
+  /// [`ReserveTimeoutError::Timeout`] where the deadline is seen passed after the wait, looked at
+  /// first, was not granted; and [`ReserveTimeoutError::Closed`] once the lane is closed.
   pub fn reserve_deadline_blocking(
     &self,
     lane: L,
@@ -248,7 +270,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
     let mut reserve = self.reserve_at(index, lane);
     match park_on_until(&mut reserve, deadline) {
       Some(verdict) => verdict.map_err(ReserveTimeoutError::from),
-      // The deadline came first: the wait's drop, at the end of this call, leaves the line.
+      // The deadline was seen passed: the wait's drop, at the end of this call, leaves the line.
       None => Err(ReserveTimeoutError::Timeout),
     }
   }
@@ -340,11 +362,11 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   }
 
   /// [`send`](Self::send), until the future `limit` completes: the item is committed, or handed
-  /// back in [`Timeout`](SendTimeoutError::Timeout) where the limit comes first.
+  /// back in [`Timeout`](SendTimeoutError::Timeout) once the limit has completed.
   ///
   /// It waits as [`reserve_until`](Self::reserve_until) does, then sends through the permit, and
-  /// keeps the item in its future meanwhile: where the limit comes first, it takes the item out of
-  /// its wait before it drops the wait, and the error carries the item.
+  /// keeps the item in its future meanwhile: where it gives up, it takes the item out of its wait
+  /// before it drops the wait, and the error carries the item.
   ///
   /// On a channel of routed messages, the lane given is used as it is: the message's own lane is
   /// not read.
@@ -379,8 +401,9 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///
   /// use fairlane::Single;
   ///
-  /// /// Sends `job`, or hands it back once `limit` completes. With tokio:
-  /// /// `send_or_shed(&tx, job, pin!(tokio::time::sleep(d)))`, as `Sleep` is not `Unpin`.
+  /// /// Sends `job`, or hands it back where the lane is closed or the send gives up at `limit`.
+  /// /// With tokio: `send_or_shed(&tx, job, pin!(tokio::time::sleep(d)))`, as `Sleep` is not
+  /// /// `Unpin`.
   /// async fn send_or_shed<F: Future + Unpin>(
   ///   tx: &fairlane::Sender<String>,
   ///   job: String,
@@ -395,26 +418,31 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///
   /// # Errors
   ///
-  /// [`SendTimeoutError::Timeout`] where the limit completes first, and
-  /// [`SendTimeoutError::Closed`] once the lane is closed: each with the item.
+  /// [`SendTimeoutError::Timeout`] where the limit is seen complete after the wait, looked at
+  /// first, was not granted; and [`SendTimeoutError::Closed`] once the lane is closed: each with
+  /// the item.
   ///
   /// # The limit
   ///
   /// `limit` is any future: this door waits until the future `limit` completes, and no longer. Its
   /// output is dropped. It must be `Unpin`; pin a timer that is not, as in `pin!(sleep(d))`.
   ///
-  /// The door polls `limit` only until it completes, and never after the door has answered. A
-  /// limit that has not completed can be given to the next door, by `limit.as_mut()` or
-  /// `&mut limit`.
+  /// The door polls `limit` until it completes, and never after that, nor after the door has
+  /// answered. A limit that has not completed can be given to the next door, by `limit.as_mut()`
+  /// or `&mut limit`.
   ///
-  /// **A limit that is given to a second door after it has completed must answer `Ready` again.**
-  /// tokio's `Sleep` and futures-timer's `Delay` do. async-io's `Timer` does not: once it has fired
-  /// it answers `Pending` for ever and registers no waker, so the second door would wait with no
-  /// limit at all. Give each door its own `Timer::at(deadline)` there. `core::future::ready`
-  /// panics at a second poll, and a `fuse()`d future answers `Pending` for ever.
+  /// **fairlane cannot tell that a limit completed in an earlier door.** One given to a second door
+  /// after it has completed must answer `Ready` again, and timers do not promise that: tokio's
+  /// `Sleep` may answer `Pending` for a turn where its task's budget is spent; futures-timer's
+  /// `Delay`, under wasm-bindgen, throws when it is polled after it completed; async-io's `Timer`
+  /// never answers again; `core::future::ready` panics at a second poll; and a `fuse()`d future
+  /// answers `Pending` for ever. To share one deadline across doors, give each door its own timer
+  /// to that deadline, as tokio's `sleep_until(deadline)` or async-io's `Timer::at(deadline)`.
   ///
-  /// The limit is polled inside this door's poll, while the wait holds its place in line. It must
-  /// not block, and must not call into the channel it limits.
+  /// The limit is polled inside this door's poll: at the first poll before the wait joins the line,
+  /// and after that while the wait holds its place in it. It is polled through a context of its
+  /// own, made from the caller's waker. It must not block, and must not call into the channel it
+  /// limits.
   ///
   /// # Cancel safety
   ///
@@ -427,9 +455,11 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// # Panics
   ///
   /// As [`send`](Self::send). A limit that panics unwinds out of the poll; the item stays in the
-  /// door's future, which leaves its line when it is dropped. Where the limit comes first and a
-  /// waker that the wait's drop runs panics, the panic unwinds out of the poll, and the item goes
-  /// with it.
+  /// door's future, which leaves its line when it is dropped. So does a limit's output whose drop
+  /// panics, after the door has recorded that the limit completed: the limit is never polled again,
+  /// and the next poll commits the item where the wait, looked at first, has been granted, or
+  /// hands it back in `Timeout`. Where the door gives up and a waker that the wait's drop runs
+  /// panics, the panic unwinds out of the poll, and the item goes with it.
   #[inline]
   pub fn send_until<F: Future + Unpin>(
     &self,
@@ -451,9 +481,9 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///
   /// It tries once, and then parks against its deadline, as
   /// [`reserve_timeout_blocking`](Self::reserve_timeout_blocking) does, with the item in its wait.
-  /// Where the deadline passes first, it takes the item out of the wait before it drops the wait,
-  /// and the error carries the item. A zero timeout makes it [`try_send`](Self::try_send),
-  /// answering `Timeout` where that answers `Full`; a timeout too large to add to now is no limit,
+  /// Where it gives up, it takes the item out of the wait before it drops the wait, and the error
+  /// carries the item. A zero timeout makes it [`try_send`](Self::try_send), answering `Timeout`
+  /// where that answers `Full`, and reads no clock; a timeout too large to add to now is no limit,
   /// and it waits as `send_blocking` does.
   ///
   /// On a channel of routed messages, the lane given is used as it is: the message's own lane is
@@ -461,19 +491,29 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///
   /// # Errors
   ///
-  /// [`SendTimeoutError::Timeout`] where the timeout passes first, and
-  /// [`SendTimeoutError::Closed`] once the lane is closed: each with the item.
+  /// [`SendTimeoutError::Timeout`] where the deadline is seen passed after the wait, looked at
+  /// first, was not granted; and [`SendTimeoutError::Closed`] once the lane is closed: each with
+  /// the item.
   ///
   /// # Panics
   ///
-  /// As [`send_blocking`](Self::send_blocking). Where the deadline passes first and a waker that
-  /// the wait's drop runs panics, the panic unwinds out of this call, and the item goes with it.
+  /// As [`send_blocking`](Self::send_blocking). Where the door gives up and a waker that the
+  /// wait's drop runs panics, the panic unwinds out of this call, and the item goes with it. Where
+  /// std has no clock, as on `wasm32-unknown-unknown`, a nonzero timeout panics in
+  /// `Instant::now`, before the door tries, and the item goes with the unwind.
   pub fn send_timeout_blocking(
     &self,
     lane: L,
     item: T,
     timeout: Duration,
   ) -> Result<(), SendTimeoutError<T>> {
+    // As `reserve_timeout_blocking`'s: a zero timeout reads no clock.
+    if timeout.is_zero() {
+      return self.try_send(lane, item).map_err(|error| match error {
+        TrySendError::Full(item) => SendTimeoutError::Timeout(item),
+        TrySendError::Closed(item) => SendTimeoutError::Closed(item),
+      });
+    }
     match Instant::now().checked_add(timeout) {
       Some(deadline) => self.send_parked(lane, item, &deadline),
       None => self
@@ -505,12 +545,14 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///
   /// # Errors
   ///
-  /// [`SendTimeoutError::Timeout`] where the deadline passes first, and
+  /// As [`send_timeout_blocking`](Self::send_timeout_blocking): [`SendTimeoutError::Timeout`] where
+  /// the deadline is seen passed after the wait, looked at first, was not granted; and
   /// [`SendTimeoutError::Closed`] once the lane is closed: each with the item.
   ///
   /// # Panics
   ///
-  /// As [`send_timeout_blocking`](Self::send_timeout_blocking).
+  /// As [`send_blocking`](Self::send_blocking). Where the door gives up and a waker that the
+  /// wait's drop runs panics, the panic unwinds out of this call, and the item goes with it.
   pub fn send_deadline_blocking(
     &self,
     lane: L,
@@ -522,7 +564,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
 
   /// The blocking send with a deadline: the `try_` door once; then, where the deadline has not
   /// passed, the send's own wait, holding the item, parked against the deadline. Where the
-  /// deadline passes first, the item is taken out of the wait, and only then is the wait dropped.
+  /// deadline is seen passed, the item is taken out of the wait, and only then is the wait dropped.
   pub(crate) fn send_parked(
     &self,
     lane: L,
@@ -784,7 +826,7 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// # Cancel safety
   ///
   /// As [`send`](Self::send)'s: the wait leaves its line, and **the message is dropped with the
-  /// future**. [`route_until`](Self::route_until) hands it back where its limit comes first.
+  /// future**. [`route_until`](Self::route_until) hands it back where it gives up at its limit.
   #[inline]
   pub fn route(&self, msg: T) -> Sending<'_, T, L, Y> {
     let lane = <T as Routed>::lane(&msg);
@@ -822,27 +864,31 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///
   /// # Errors
   ///
-  /// As [`send_until`](Self::send_until): [`SendTimeoutError::Timeout`] where the limit completes
-  /// first, and [`SendTimeoutError::Closed`] once the message's lane is closed, each with the
-  /// message.
+  /// As [`send_until`](Self::send_until): [`SendTimeoutError::Timeout`] where the limit is seen
+  /// complete after the wait, looked at first, was not granted; and [`SendTimeoutError::Closed`]
+  /// once the message's lane is closed: each with the message.
   ///
   /// # The limit
   ///
   /// `limit` is any future: this door waits until the future `limit` completes, and no longer. Its
   /// output is dropped. It must be `Unpin`; pin a timer that is not, as in `pin!(sleep(d))`.
   ///
-  /// The door polls `limit` only until it completes, and never after the door has answered. A
-  /// limit that has not completed can be given to the next door, by `limit.as_mut()` or
-  /// `&mut limit`.
+  /// The door polls `limit` until it completes, and never after that, nor after the door has
+  /// answered. A limit that has not completed can be given to the next door, by `limit.as_mut()`
+  /// or `&mut limit`.
   ///
-  /// **A limit that is given to a second door after it has completed must answer `Ready` again.**
-  /// tokio's `Sleep` and futures-timer's `Delay` do. async-io's `Timer` does not: once it has fired
-  /// it answers `Pending` for ever and registers no waker, so the second door would wait with no
-  /// limit at all. Give each door its own `Timer::at(deadline)` there. `core::future::ready`
-  /// panics at a second poll, and a `fuse()`d future answers `Pending` for ever.
+  /// **fairlane cannot tell that a limit completed in an earlier door.** One given to a second door
+  /// after it has completed must answer `Ready` again, and timers do not promise that: tokio's
+  /// `Sleep` may answer `Pending` for a turn where its task's budget is spent; futures-timer's
+  /// `Delay`, under wasm-bindgen, throws when it is polled after it completed; async-io's `Timer`
+  /// never answers again; `core::future::ready` panics at a second poll; and a `fuse()`d future
+  /// answers `Pending` for ever. To share one deadline across doors, give each door its own timer
+  /// to that deadline, as tokio's `sleep_until(deadline)` or async-io's `Timer::at(deadline)`.
   ///
-  /// The limit is polled inside this door's poll, while the wait holds its place in line. It must
-  /// not block, and must not call into the channel it limits.
+  /// The limit is polled inside this door's poll: at the first poll before the wait joins the line,
+  /// and after that while the wait holds its place in it. It is polled through a context of its
+  /// own, made from the caller's waker. It must not block, and must not call into the channel it
+  /// limits.
   ///
   /// # Cancel safety
   ///
@@ -866,8 +912,8 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// # Errors
   ///
   /// As [`send_timeout_blocking`](Self::send_timeout_blocking): [`SendTimeoutError::Timeout`]
-  /// where the timeout passes first, and [`SendTimeoutError::Closed`] once the message's lane is
-  /// closed, each with the message.
+  /// where the deadline is seen passed after the wait, looked at first, was not granted; and
+  /// [`SendTimeoutError::Closed`] once the message's lane is closed: each with the message.
   ///
   /// # Panics
   ///
@@ -879,10 +925,8 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
     msg: T,
     timeout: Duration,
   ) -> Result<(), SendTimeoutError<T>> {
-    match Instant::now().checked_add(timeout) {
-      Some(deadline) => self.route_parked(msg, &deadline),
-      None => self.route_blocking(msg).map_err(SendTimeoutError::from),
-    }
+    let lane = <T as Routed>::lane(&msg);
+    self.send_timeout_blocking(lane, msg, timeout)
   }
 
   /// [`send_deadline_blocking`](Self::send_deadline_blocking), to the lane `msg` names. The lane
@@ -1216,7 +1260,7 @@ impl<T, L: Lane, Y: Policy<L>> Future for Sending<'_, T, L, Y> {
 
 impl<T, L: Lane, Y: Policy<L>> Sending<'_, T, L, Y> {
   /// The item, out of a send that is about to be dropped unsent: the drop would drop it.
-  /// [`SendingUntil`] takes it so where its limit comes first. `None` once sent.
+  /// [`SendingUntil`] takes it so where it gives up at its limit. `None` once sent.
   #[inline]
   pub(crate) fn take_item(&mut self) -> Option<T> {
     self.item.take()
@@ -1365,8 +1409,8 @@ impl<'a, T, L: Lane, Y: Policy<L>, F> ReserveUntil<'a, T, L, Y, F> {
     }
   }
 
-  /// The limit came first: the wait is dropped, which leaves its line and passes on a grant that
-  /// came after its last poll.
+  /// The limit was seen complete: the wait is dropped, which leaves its line and passes on a grant
+  /// that came after its last poll.
   fn give_up(&mut self) -> Poll<Result<Permit<'a, T, L, Y>, ReserveTimeoutError>> {
     self.stage = Stage::Answered;
     Poll::Ready(Err(ReserveTimeoutError::Timeout))
@@ -1458,8 +1502,8 @@ impl<T, L: Lane, Y: Policy<L>, F> SendingUntil<'_, T, L, Y, F> {
     }
   }
 
-  /// The limit came first: the item is taken out of the wait, and only then is the wait dropped,
-  /// which leaves its line and passes on a grant that came after its last poll.
+  /// The limit was seen complete: the item is taken out of the wait, and only then is the wait
+  /// dropped, which leaves its line and passes on a grant that came after its last poll.
   fn give_up(&mut self) -> Poll<Result<(), SendTimeoutError<T>>> {
     let Stage::Waiting(mut sending) = mem::replace(&mut self.stage, Stage::Answered) else {
       return Poll::Pending;

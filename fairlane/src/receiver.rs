@@ -612,7 +612,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   }
 
   /// [`recv_many`](Self::recv_many), until the future `limit` completes: how many it appended to
-  /// `into`, or [`Timeout`](RecvManyTimeoutError::Timeout) where the limit comes first.
+  /// `into`, or [`Timeout`](RecvManyTimeoutError::Timeout) once the limit has completed.
   ///
   /// A quota that admits no lane is refused at once, before any wait and before the limit is
   /// looked at. Otherwise it waits as [`recv_until`](Self::recv_until) does, and appends only in
@@ -620,7 +620,8 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   ///
   /// # Errors
   ///
-  /// [`RecvManyTimeoutError::Timeout`] where the limit completes first, with nothing appended;
+  /// [`RecvManyTimeoutError::Timeout`] where the limit is seen complete after the wait, looked at
+  /// first, found no item the quota admits, with nothing appended;
   /// [`RecvManyTimeoutError::Ended`] once every lane the quota admits is closed and empty; and
   /// [`RecvManyTimeoutError::EmptyQuota`] at once for a quota that admits no lane.
   ///
@@ -629,18 +630,22 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   /// `limit` is any future: this door waits until the future `limit` completes, and no longer. Its
   /// output is dropped. It must be `Unpin`; pin a timer that is not, as in `pin!(sleep(d))`.
   ///
-  /// The door polls `limit` only until it completes, and never after the door has answered. A
-  /// limit that has not completed can be given to the next door, by `limit.as_mut()` or
-  /// `&mut limit`.
+  /// The door polls `limit` until it completes, and never after that, nor after the door has
+  /// answered. A limit that has not completed can be given to the next door, by `limit.as_mut()`
+  /// or `&mut limit`.
   ///
-  /// **A limit that is given to a second door after it has completed must answer `Ready` again.**
-  /// tokio's `Sleep` and futures-timer's `Delay` do. async-io's `Timer` does not: once it has fired
-  /// it answers `Pending` for ever and registers no waker, so the second door would wait with no
-  /// limit at all. Give each door its own `Timer::at(deadline)` there. `core::future::ready`
-  /// panics at a second poll, and a `fuse()`d future answers `Pending` for ever.
+  /// **fairlane cannot tell that a limit completed in an earlier door.** One given to a second door
+  /// after it has completed must answer `Ready` again, and timers do not promise that: tokio's
+  /// `Sleep` may answer `Pending` for a turn where its task's budget is spent; futures-timer's
+  /// `Delay`, under wasm-bindgen, throws when it is polled after it completed; async-io's `Timer`
+  /// never answers again; `core::future::ready` panics at a second poll; and a `fuse()`d future
+  /// answers `Pending` for ever. To share one deadline across doors, give each door its own timer
+  /// to that deadline, as tokio's `sleep_until(deadline)` or async-io's `Timer::at(deadline)`.
   ///
-  /// The limit is polled inside this door's poll, while the wait holds its places in the lines.
-  /// It must not block, and must not call into the channel it limits.
+  /// The limit is polled inside this door's poll: at the first poll before the wait joins its
+  /// lines, and after that while the wait holds its places in them. It is polled through a context
+  /// of its own, made from the caller's waker. It must not block, and must not call into the
+  /// channel it limits.
   ///
   /// # Polling when woken
   ///
@@ -658,7 +663,9 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   ///
   /// As [`recv_many`](Self::recv_many): the items taken before a panic stay in `into`. A limit
   /// that panics unwinds out of the poll; the door's future still holds its wait, and leaves its
-  /// lines when it is dropped.
+  /// lines when it is dropped. So does a limit's output whose drop panics, after the door has
+  /// recorded that the limit completed: the limit is never polled again, and the next poll
+  /// appends the items the wait, looked at first, finds, or answers `Timeout`.
   #[inline]
   pub fn recv_many_until<'a, F: Future + Unpin>(
     &'a self,
@@ -683,26 +690,39 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   /// looked at. Otherwise it tries once, and then parks against its deadline, as
   /// [`recv_timeout_blocking`](Self::recv_timeout_blocking) does, and appends only where it
   /// answers with items. A zero timeout makes it [`try_recv_many`](Self::try_recv_many),
-  /// answering `Timeout` where that answers `Ok(0)`; a timeout too large to add to now is no
-  /// limit, and it waits as `recv_many_blocking` does.
+  /// answering `Timeout` where that answers `Ok(0)`, and reads no clock; a timeout too large to add
+  /// to now is no limit, and it waits as `recv_many_blocking` does.
   ///
   /// # Errors
   ///
-  /// [`RecvManyTimeoutError::Timeout`] where the timeout passes first, with nothing appended;
+  /// [`RecvManyTimeoutError::Timeout`] where the deadline is seen passed after the wait, looked at
+  /// first, found no item the quota admits, with nothing appended;
   /// [`RecvManyTimeoutError::Ended`] once every lane the quota admits is closed and empty; and
   /// [`RecvManyTimeoutError::EmptyQuota`] at once for a quota that admits no lane.
   ///
   /// # Panics
   ///
-  /// As [`recv_many`](Self::recv_many): the items taken before a panic stay in `into`.
+  /// As [`recv_many`](Self::recv_many): the items taken before a panic stay in `into`. Where std
+  /// has no clock, as on `wasm32-unknown-unknown`, a nonzero timeout panics in `Instant::now`,
+  /// before the door tries; a quota that admits no lane is refused before that.
   pub fn recv_many_timeout_blocking(
     &self,
     into: &mut Vec<Received<T, L>>,
     quota: impl Into<Quota<L>>,
     timeout: Duration,
   ) -> Result<NonZeroUsize, RecvManyTimeoutError> {
+    // A quota that admits no lane is refused, and a zero timeout is the `try_` door alone, before
+    // the clock is read: some targets have none.
+    let quota = quota.into();
+    if !quota.admits_any() {
+      return Err(RecvManyTimeoutError::EmptyQuota);
+    }
+    if timeout.is_zero() {
+      return NonZeroUsize::new(self.try_recv_many(into, &quota)?)
+        .ok_or(RecvManyTimeoutError::Timeout);
+    }
     match Instant::now().checked_add(timeout) {
-      Some(deadline) => self.recv_many_parked(into, quota.into(), &deadline),
+      Some(deadline) => self.recv_many_parked(into, quota, &deadline),
       None => self
         .recv_many_blocking(into, quota)
         .map_err(RecvManyTimeoutError::from),
@@ -748,8 +768,8 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
     let mut recv_many = self.recv_many(into, quota);
     match park_on_until(&mut recv_many, deadline) {
       Some(verdict) => verdict.map_err(RecvManyTimeoutError::from),
-      // The deadline came first: the wait's drop, at the end of this call, leaves the lines and
-      // gives again a notice it held.
+      // The deadline was seen passed: the wait's drop, at the end of this call, leaves the lines
+      // and gives again a notice it held.
       None => Err(RecvManyTimeoutError::Timeout),
     }
   }
@@ -834,13 +854,15 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   }
 
   /// [`recv`](Self::recv), until the future `limit` completes: one item, or
-  /// [`Timeout`](RecvTimeoutError::Timeout) where the limit comes first.
+  /// [`Timeout`](RecvTimeoutError::Timeout) once the limit has completed.
   ///
   /// It tries once, then looks at the limit, and only then joins its lines: with an item queued it
   /// answers at once, and with a limit that has come already it answers `Timeout` and joins no
-  /// line. Once in its lines, each poll looks at the wait before the limit, so an item or a close
-  /// that comes in the same poll as the limit wins. Where the limit comes first, the wait leaves
-  /// its lines, and a notice it held is given again in its lane.
+  /// line. Once in its lines, each poll looks at the wait before the limit, and answers `Timeout`
+  /// only where the limit is then complete. An item or a close that came before that look at the
+  /// wait wins; one that comes after it does not change the answer. The wait then leaves its lines
+  /// as a dropped wait does: such an item stays in the channel, and a notice the wait held is given
+  /// again in its lane.
   ///
   /// The limit here is complete already, as no timer is, and the door is polled once by hand:
   ///
@@ -865,26 +887,30 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   ///
   /// # Errors
   ///
-  /// [`RecvTimeoutError::Timeout`] where the limit completes first, and
-  /// [`RecvTimeoutError::Ended`] once every lane is closed and empty.
+  /// [`RecvTimeoutError::Timeout`] where the limit is seen complete after the wait, looked at
+  /// first, found no item; and [`RecvTimeoutError::Ended`] once every lane is closed and empty.
   ///
   /// # The limit
   ///
   /// `limit` is any future: this door waits until the future `limit` completes, and no longer. Its
   /// output is dropped. It must be `Unpin`; pin a timer that is not, as in `pin!(sleep(d))`.
   ///
-  /// The door polls `limit` only until it completes, and never after the door has answered. A
-  /// limit that has not completed can be given to the next door, by `limit.as_mut()` or
-  /// `&mut limit`.
+  /// The door polls `limit` until it completes, and never after that, nor after the door has
+  /// answered. A limit that has not completed can be given to the next door, by `limit.as_mut()`
+  /// or `&mut limit`.
   ///
-  /// **A limit that is given to a second door after it has completed must answer `Ready` again.**
-  /// tokio's `Sleep` and futures-timer's `Delay` do. async-io's `Timer` does not: once it has fired
-  /// it answers `Pending` for ever and registers no waker, so the second door would wait with no
-  /// limit at all. Give each door its own `Timer::at(deadline)` there. `core::future::ready`
-  /// panics at a second poll, and a `fuse()`d future answers `Pending` for ever.
+  /// **fairlane cannot tell that a limit completed in an earlier door.** One given to a second door
+  /// after it has completed must answer `Ready` again, and timers do not promise that: tokio's
+  /// `Sleep` may answer `Pending` for a turn where its task's budget is spent; futures-timer's
+  /// `Delay`, under wasm-bindgen, throws when it is polled after it completed; async-io's `Timer`
+  /// never answers again; `core::future::ready` panics at a second poll; and a `fuse()`d future
+  /// answers `Pending` for ever. To share one deadline across doors, give each door its own timer
+  /// to that deadline, as tokio's `sleep_until(deadline)` or async-io's `Timer::at(deadline)`.
   ///
-  /// The limit is polled inside this door's poll, while the wait holds its places in the lines.
-  /// It must not block, and must not call into the channel it limits.
+  /// The limit is polled inside this door's poll: at the first poll before the wait joins its
+  /// lines, and after that while the wait holds its places in them. It is polled through a context
+  /// of its own, made from the caller's waker. It must not block, and must not call into the
+  /// channel it limits.
   ///
   /// # Polling when woken
   ///
@@ -901,7 +927,9 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   /// # Panics
   ///
   /// As [`recv`](Self::recv). A limit that panics unwinds out of the poll; the door's future
-  /// still holds its wait, and leaves its lines when it is dropped.
+  /// still holds its wait, and leaves its lines when it is dropped. So does a limit's output whose
+  /// drop panics, after the door has recorded that the limit completed: the limit is never polled
+  /// again, and the next poll answers the item the wait, looked at first, finds, or `Timeout`.
   #[inline]
   pub fn recv_until<F: Future + Unpin>(&self, limit: F) -> RecvUntil<'_, T, L, Y, F> {
     RecvUntil {
@@ -916,11 +944,13 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   ///
   /// It tries once, and then parks against its deadline. It polls as soon as it is woken, and
   /// drops its wait at its deadline, so it keeps the receive's contract by itself. It looks at the
-  /// clock only after a poll that found nothing, so an item or a close that comes with the
-  /// deadline wins. Where the deadline passes first, the wait leaves its lines, and a notice it
-  /// held is given again in its lane. A zero timeout makes it [`try_recv`](Self::try_recv),
-  /// answering `Timeout` where that answers `Ok(None)`; a timeout too large to add to now is no
-  /// limit, and it waits as `recv_blocking` does.
+  /// clock only after a poll of the wait that found no item, and answers `Timeout` only where the
+  /// deadline has then passed. An item or a close that came before that poll wins; one that comes
+  /// after it does not change the answer. The wait then leaves its lines as a dropped wait does:
+  /// such an item stays in the channel, and a notice the wait held is given again in its lane. A
+  /// zero timeout makes it [`try_recv`](Self::try_recv), answering `Timeout` where that answers
+  /// `Ok(None)`, and reads no clock; a timeout too large to add to now is no limit, and it waits as
+  /// `recv_blocking` does.
   ///
   /// ```
   /// use core::{num::NonZeroUsize, time::Duration};
@@ -944,16 +974,21 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   ///
   /// # Errors
   ///
-  /// [`RecvTimeoutError::Timeout`] where the timeout passes first, and
-  /// [`RecvTimeoutError::Ended`] once every lane is closed and empty.
+  /// [`RecvTimeoutError::Timeout`] where the deadline is seen passed after the wait, looked at
+  /// first, found no item; and [`RecvTimeoutError::Ended`] once every lane is closed and empty.
   ///
   /// # Panics
   ///
-  /// As [`recv`](Self::recv).
+  /// As [`recv`](Self::recv). Where std has no clock, as on `wasm32-unknown-unknown`, a nonzero
+  /// timeout panics in `Instant::now`, before the door tries.
   pub fn recv_timeout_blocking(
     &self,
     timeout: Duration,
   ) -> Result<Received<T, L>, RecvTimeoutError> {
+    // A zero timeout is the `try_` door alone, and reads no clock: some targets have none.
+    if timeout.is_zero() {
+      return self.try_recv()?.ok_or(RecvTimeoutError::Timeout);
+    }
     match Instant::now().checked_add(timeout) {
       Some(deadline) => self.recv_parked(&deadline),
       None => self.recv_blocking().map_err(RecvTimeoutError::from),
@@ -994,8 +1029,8 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
     let mut recv = self.recv();
     match park_on_until(&mut recv, deadline) {
       Some(verdict) => verdict.map_err(RecvTimeoutError::from),
-      // The deadline came first: the wait's drop, at the end of this call, leaves the lines and
-      // gives again a notice it held.
+      // The deadline was seen passed: the wait's drop, at the end of this call, leaves the lines
+      // and gives again a notice it held.
       None => Err(RecvTimeoutError::Timeout),
     }
   }
@@ -1428,8 +1463,8 @@ impl<T, L: Lane, Y: Policy<L>, F> RecvManyUntil<'_, T, L, Y, F> {
     }
   }
 
-  /// The limit came first: the wait is dropped, which leaves its lines and gives again a notice it
-  /// held. Nothing was appended.
+  /// The limit was seen complete: the wait is dropped, which leaves its lines and gives again a
+  /// notice it held. Nothing was appended.
   fn give_up(&mut self) -> Poll<Result<NonZeroUsize, RecvManyTimeoutError>> {
     self.stage = Stage::Answered;
     Poll::Ready(Err(RecvManyTimeoutError::Timeout))
@@ -1514,8 +1549,8 @@ impl<T, L: Lane, Y: Policy<L>, F> RecvUntil<'_, T, L, Y, F> {
     }
   }
 
-  /// The limit came first: the wait is dropped, which leaves its lines and gives again a notice it
-  /// held.
+  /// The limit was seen complete: the wait is dropped, which leaves its lines and gives again a
+  /// notice it held.
   fn give_up(&mut self) -> Poll<Result<Received<T, L>, RecvTimeoutError>> {
     self.stage = Stage::Answered;
     Poll::Ready(Err(RecvTimeoutError::Timeout))

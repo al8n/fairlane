@@ -1184,6 +1184,98 @@ fn the_batched_door_with_a_deadline_blocking() {
   assert_eq!(into.len(), 3);
 }
 
+/// T-17, blocking: a zero timeout is the `try_` door. With room, or an item, each door answers at
+/// once; on a full lane the reserve answers `Timeout`, and each send `Timeout` with its item; on an
+/// empty channel each receive answers `Timeout`, and the batched one appends nothing; once closed,
+/// each answers `Closed`, with the item, or `Ended`. The batched door refuses a quota that admits
+/// no lane, whatever its timeout. That a zero timeout reads no clock is not seen here: every native
+/// target has one.
+#[test]
+fn a_zero_timeout_is_the_try_door_blocking() {
+  let counts = Counts::default();
+  let (tx, rx) = bounded::<Job<'_>>(cap(1)).unwrap();
+  let zero = Duration::ZERO;
+
+  assert!(
+    tx.send_timeout_blocking(Single, Job::new(0, &counts), zero)
+      .is_ok(),
+    "with room, the send commits"
+  );
+  assert_eq!(
+    tx.reserve_timeout_blocking(Single, zero).err(),
+    Some(ReserveTimeoutError::Timeout),
+    "a full lane: the reserve times out"
+  );
+  assert!(
+    matches!(
+      tx.send_timeout_blocking(Single, Job::new(1, &counts), zero),
+      Err(SendTimeoutError::Timeout(ref job)) if job.serial == 1
+    ),
+    "a full lane: the send hands its item back"
+  );
+  assert!(
+    matches!(
+      tx.route_timeout_blocking(Job::new(2, &counts), zero),
+      Err(SendTimeoutError::Timeout(ref job)) if job.serial == 2
+    ),
+    "a full lane: the route hands its message back"
+  );
+
+  assert!(
+    matches!(
+      rx.recv_timeout_blocking(zero),
+      Ok(ref received) if received.item().serial == 0
+    ),
+    "with an item, the receive takes it"
+  );
+  assert!(
+    matches!(
+      rx.recv_timeout_blocking(zero),
+      Err(RecvTimeoutError::Timeout)
+    ),
+    "an empty channel: the receive times out"
+  );
+  let mut into = Vec::new();
+  assert_eq!(
+    rx.recv_many_timeout_blocking(&mut into, 4, zero),
+    Err(RecvManyTimeoutError::Timeout),
+    "an empty channel: the batched receive times out"
+  );
+  assert!(into.is_empty(), "nothing was appended");
+  assert_eq!(
+    rx.recv_many_timeout_blocking(&mut into, Quota::up_to(0), Duration::from_secs(1)),
+    Err(RecvManyTimeoutError::EmptyQuota),
+    "a quota that admits no lane is refused"
+  );
+
+  assert!(tx.close());
+  assert_eq!(
+    tx.reserve_timeout_blocking(Single, zero).err(),
+    Some(ReserveTimeoutError::Closed)
+  );
+  assert!(matches!(
+    tx.send_timeout_blocking(Single, Job::new(3, &counts), zero),
+    Err(SendTimeoutError::Closed(ref job)) if job.serial == 3
+  ));
+  assert!(matches!(
+    tx.route_timeout_blocking(Job::new(4, &counts), zero),
+    Err(SendTimeoutError::Closed(ref job)) if job.serial == 4
+  ));
+  assert!(matches!(
+    rx.recv_timeout_blocking(zero),
+    Err(RecvTimeoutError::Ended)
+  ));
+  assert_eq!(
+    rx.recv_many_timeout_blocking(&mut into, 4, zero),
+    Err(RecvManyTimeoutError::Ended)
+  );
+  assert_eq!(
+    counts.lanes.get(),
+    2,
+    "each route read its message's lane once"
+  );
+}
+
 /// T-8: a timeout too large to add to now is no limit. A receive of `Duration::MAX` answers the
 /// item queued; a reserve of `Duration::MAX` on a closed channel reads `Closed`, through the
 /// conversion of the error of the door without a limit.

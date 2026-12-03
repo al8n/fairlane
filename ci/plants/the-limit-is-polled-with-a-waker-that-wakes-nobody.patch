@@ -1,20 +1,13 @@
 diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
-index d11cb7b..6eb329b 100644
+index a5dedbf..4b3d3ee 100644
 --- a/fairlane/src/sender.rs
 +++ b/fairlane/src/sender.rs
-@@ -1242,11 +1242,14 @@ impl<T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for SendingUntil<'_, T,
-       // As `ReserveUntil`'s: the `try_` door, the limit, then the wait.
-       Stage::Start(_) => {
-         if let Some(answer) = this.try_once() {
-           return Poll::Ready(answer);
-         }
--        if Pin::new(&mut this.limit).poll(cx).is_ready() {
-+        if Pin::new(&mut this.limit)
-+          .poll(&mut Context::from_waker(core::task::Waker::noop()))
-+          .is_ready()
-+        {
-           return this.give_up();
-         }
-         this.wait(cx)
-       }
-       Stage::Waiting(_) => {
+@@ -1317,7 +1317,7 @@ impl<F: Future + Unpin> Limit<F> {
+     if self.done {
+       return true;
+     }
+-    let mut own = Context::from_waker(cx.waker());
++    let mut own = Context::from_waker(core::task::Waker::noop());
+     match Pin::new(&mut self.future).poll(&mut own) {
+       Poll::Pending => false,
+       Poll::Ready(output) => {

@@ -1,16 +1,16 @@
 diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
-index d11cb7b..b5a1f19 100644
+index a5dedbf..975b0c5 100644
 --- a/fairlane/src/sender.rs
 +++ b/fairlane/src/sender.rs
-@@ -1159,11 +1159,14 @@ impl<'a, T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for ReserveUntil<'a
-         if polled.is_pending() && Pin::new(&mut this.limit).poll(cx).is_ready() {
+@@ -1366,11 +1366,14 @@ impl<'a, T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for ReserveUntil<'a
+         if polled.is_pending() && this.limit.poll_done(cx) {
            return this.give_up();
          }
          polled
        }
 -      Stage::Answered => Poll::Pending,
 +      Stage::Answered => {
-+        let _ = Pin::new(&mut this.limit).poll(cx);
++        let _ = this.limit.poll_done(cx);
 +        Poll::Pending
 +      }
      }

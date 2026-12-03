@@ -53,6 +53,15 @@ the-deadline-is-looked-at-before-the-wait.patch channel::tests::limit::a_close_t
 the-parked-batched-door-looks-before-it-tries.patch channel::tests::limit::the_batched_door_with_a_deadline_blocking
 a-timeout-is-added-to-now-unchecked.patch channel::tests::limit::a_timeout_too_large_to_add_is_no_limit
 the-parked-door-answers-without-parking.patch channel::tests::limit::a_blocking_receive_waits_out_its_timeout
+the-limit-is-polled-in-the-callers-context.patch channel::tests::limit::the_reserve_registers_its_own_waker_whatever_its_limit_does
+the-limit-is-polled-in-the-callers-context.patch channel::tests::limit::the_send_registers_its_own_waker_whatever_its_limit_does
+the-limit-is-polled-in-the-callers-context.patch channel::tests::limit::the_receive_registers_its_own_waker_whatever_its_limit_does
+the-limit-is-polled-in-the-callers-context.patch channel::tests::limit::the_batched_receive_registers_its_own_waker_whatever_its_limit_does
+a-limit-is-marked-done-after-its-output-drops.patch channel::tests::limit::a_limit_whose_output_panics_as_it_drops_is_not_polled_again
+a-zero-timeout-reserve-reads-full-as-closed.patch channel::tests::limit::a_zero_timeout_is_the_try_door_blocking
+a-zero-timeout-send-reads-full-as-closed.patch channel::tests::limit::a_zero_timeout_is_the_try_door_blocking
+a-zero-timeout-receive-reads-empty-as-ended.patch channel::tests::limit::a_zero_timeout_is_the_try_door_blocking
+a-zero-timeout-batch-reads-empty-as-ended.patch channel::tests::limit::a_zero_timeout_is_the_try_door_blocking
 the-stream-ends-where-the-channel-is-only-empty.patch stream::tests::a_stream_is_recv_again_and_again
 the-stream-never-joins-a-line.patch stream::tests::a_pending_stream_is_in_line
 the-stream-has-no-drop-of-its-own.patch stream::tests::a_dropped_stream_gives_its_notice_again

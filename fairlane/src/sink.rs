@@ -312,10 +312,12 @@ where
 /// [`Sender::into_sink`](crate::Sender::into_sink). It is `reserve`, then the permit's `send`.
 ///
 /// `poll_ready` waits for one unit of room in the sink's lane, and holds it; a second `poll_ready`
-/// takes no more. `start_send` commits through the unit held, and never waits: the item is in the
-/// channel when it returns, or it comes back in the error. Nothing is buffered, so dropping the
-/// sink loses no item, and `poll_flush` is always ready. `start_send` with no unit held is refused
-/// by name, [`SinkError::NotReady`].
+/// takes no more. `start_send` commits through the unit held, as
+/// [`Permit::send`](crate::Permit::send) does: it never waits for capacity, but where its position
+/// wraps onto a cell that a receiver has claimed and is still freeing, it spins, then yields its
+/// thread, until that receiver runs again. The item is in the channel when it returns, or it comes
+/// back in the error. Nothing is buffered, so dropping the sink loses no item, and `poll_flush` is
+/// always ready. `start_send` with no unit held is refused by name, [`SinkError::NotReady`].
 ///
 /// A sink that waits and is then granted holds that grant until it is polled again or dropped,
 /// as any reserve does.
@@ -389,11 +391,13 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for LaneSink<T, L, Y> {
 /// [`Sender::into_routed_sink`](crate::Sender::into_routed_sink). It is `route`, one message at a
 /// time.
 ///
-/// `start_send` reads the message's lane once. Where the lane has room it commits there and then;
-/// where it has none, the sink keeps the message, and its next `poll_ready`, `poll_flush` or
-/// `poll_close` waits for room in that lane and commits it. The sink holds one message at most,
-/// and reserves in no other lane, so a full lane holds back this sink's later messages and no other
-/// sender. `start_send` while a message is held is refused by name, [`SinkError::NotReady`].
+/// `start_send` reads the message's lane once. Where the lane has room it commits there and then,
+/// as [`Permit::send`](crate::Permit::send) does: it never waits for capacity, and may spin, then
+/// yield, for a cell that a receiver is still freeing. Where the lane has no room, the sink keeps
+/// the message, and its next `poll_ready`, `poll_flush` or `poll_close` waits for room in that
+/// lane and commits it. The sink holds one message at most, and reserves in no other lane, so a
+/// full lane holds back this sink's later messages and no other sender. `start_send` while a
+/// message is held is refused by name, [`SinkError::NotReady`].
 ///
 /// `poll_close` commits the message the sink holds, waiting for room as `poll_flush` does, and then
 /// lets go of its sender. It does not close the channel. After it, [`get_ref`](Self::get_ref)
@@ -402,8 +406,10 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for LaneSink<T, L, Y> {
 ///
 /// # Cancel safety
 ///
-/// A message that `start_send` took stays in the sink when a `flush` future is dropped; dropping
-/// the sink drops it, after its wait has left its line and passed on a grant it was given.
+/// A message the sink holds, one that `start_send` found no room for, stays in the sink when a
+/// `flush` future is dropped; dropping the sink drops it, after its wait has left its line and
+/// passed on a grant it was given. A message that `start_send` committed is in the channel
+/// already.
 ///
 /// # Panics
 ///

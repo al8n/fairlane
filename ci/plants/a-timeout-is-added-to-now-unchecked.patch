@@ -1,11 +1,11 @@
 diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
-index 1009c1d..836c854 100644
+index cde3b36..456187f 100644
 --- a/fairlane/src/receiver.rs
 +++ b/fairlane/src/receiver.rs
-@@ -942,7 +942,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
-     &self,
-     timeout: Duration,
-   ) -> Result<Received<T, L>, RecvTimeoutError> {
+@@ -989,7 +989,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
+     if timeout.is_zero() {
+       return self.try_recv()?.ok_or(RecvTimeoutError::Timeout);
+     }
 -    match Instant::now().checked_add(timeout) {
 +    match Some(Instant::now() + timeout) {
        Some(deadline) => self.recv_parked(&deadline),

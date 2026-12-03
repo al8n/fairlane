@@ -76,7 +76,7 @@ impl fmt::Display for TryReserveError {
 
 impl core::error::Error for TryReserveError {}
 
-/// Why a send that never waits committed nothing, with the item.
+/// Why a send that never waits for room committed nothing, with the item.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrySendError<T> {
   /// The lane has no room now, or an earlier reserve is waiting for it.
@@ -143,9 +143,10 @@ impl<T> core::error::Error for RouteError<T> {}
 /// [`reserve_deadline_blocking`](crate::Sender::reserve_deadline_blocking).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReserveTimeoutError {
-  /// The limit came before room was granted. It says how the wait ended, not that the lane is
-  /// full: room may have come back within the limit and gone to reserves that had waited longer.
-  /// The wait has left its line.
+  /// The limit was seen complete after the wait, looked at first, had not been granted. It says
+  /// how the wait ended, not that the lane is full: room may have come back within the limit and
+  /// gone to reserves that had waited longer. The wait has left its line as a dropped wait does: a
+  /// grant that came after that look has passed to the next reserve in line.
   Timeout,
   /// The door's lane is closed, as [`Closed`] says.
   Closed,
@@ -174,8 +175,8 @@ impl core::error::Error for ReserveTimeoutError {}
 /// of the `_timeout_blocking` and `_deadline_blocking` forms of `send` and `route`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SendTimeoutError<T> {
-  /// The limit came before room was granted, as [`ReserveTimeoutError::Timeout`]. The wait has
-  /// left its line, and the item is here.
+  /// As [`ReserveTimeoutError::Timeout`]: the limit was seen complete after the wait, looked at
+  /// first, had not been granted. The wait has left its line, and the item is here.
   Timeout(T),
   /// The door's lane is closed, as [`Closed`] says.
   Closed(T),
@@ -224,8 +225,9 @@ impl<T> core::error::Error for SendTimeoutError<T> {}
 /// [`recv_deadline_blocking`](crate::Receiver::recv_deadline_blocking).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecvTimeoutError {
-  /// The limit came before an item did. The wait has left its lines, and a notice it held was
-  /// given again in its lane.
+  /// The limit was seen complete after the wait, looked at first, had found no item. The wait has
+  /// left its lines as a dropped wait does: an item committed after that look stays in the
+  /// channel, and a notice the wait held was given again in its lane.
   Timeout,
   /// Every lane is closed and empty, as [`Ended`] says.
   Ended,
@@ -255,8 +257,10 @@ impl core::error::Error for RecvTimeoutError {}
 /// [`recv_many_deadline_blocking`](crate::Receiver::recv_many_deadline_blocking).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecvManyTimeoutError {
-  /// The limit came before an item the quota admits did. Nothing was appended, and a notice the
-  /// wait held was given again in its lane.
+  /// The limit was seen complete after the wait, looked at first, had found no item the quota
+  /// admits. Nothing was appended. The wait has left its lines as a dropped wait does: an item
+  /// committed after that look stays in the channel, and a notice the wait held was given again in
+  /// its lane.
   Timeout,
   /// Every lane the quota admits is closed and empty, as [`Ended`] says.
   Ended,

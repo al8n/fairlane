@@ -1,0 +1,19 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+index a5dedbf..b17ef6f 100644
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -1313,12 +1313,11 @@ impl<F: Future + Unpin> Limit<F> {
+   /// The limit is polled through a context of its own, made from the caller's waker. The door's
+   /// wait registers through the caller's context alone, so a limit that puts another context in
+   /// place of its own changes nothing the door registers.
+-  pub(crate) fn poll_done(&mut self, cx: &Context<'_>) -> bool {
++  pub(crate) fn poll_done(&mut self, cx: &mut Context<'_>) -> bool {
+     if self.done {
+       return true;
+     }
+-    let mut own = Context::from_waker(cx.waker());
+-    match Pin::new(&mut self.future).poll(&mut own) {
++    match Pin::new(&mut self.future).poll(cx) {
+       Poll::Pending => false,
+       Poll::Ready(output) => {
+         self.done = true;
