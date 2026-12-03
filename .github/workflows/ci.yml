@@ -11,13 +11,14 @@ name: CI
 #   macos.yml, windows.yml    the `macos-latest` and `windows-latest` legs of clippy, build and test
 #   miri-tb.yml, miri-sb.yml  Miri under Tree Borrows and under Stacked Borrows
 #   loom.yml                  the loom models of the ring and the channel's waits
+#   plants.yml                each named law's plant, applied alone: on a label or by hand
 #   perf.yml                  the criterion benches, run once as a smoke check
 #   coverage.yml              cargo-llvm-cov, uploaded to codecov; never a required check
 #
 # Each can be paused alone (Actions > the workflow > ... > Disable workflow) while you work, and
 # turned back on before a release. Adding a `runs-on:` other than `ubuntu-latest` to this file, or
-# a Miri, perf or coverage job, gives the contract up. No job has a `needs:`, so no failure delays
-# another job's verdict.
+# a Miri, plants, perf or coverage job, gives the contract up. No job has a `needs:`, so no failure
+# delays another job's verdict.
 
 on:
   push:

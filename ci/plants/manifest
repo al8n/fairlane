@@ -1,0 +1,8 @@
+# One plant per line: a patch of this directory, and the full path of the one unit test it must
+# turn red. `ci/plants.sh` applies each patch alone to a clean tree, runs that one test with every
+# feature but `loom`, and takes the patch back out. A plant that must turn two laws red stands on
+# two lines.
+cut-reads-its-lanes-in-one-pass.patch choice::tests::a_cut_reads_again_a_lane_read_empty_before_one_found_holding
+cut-reads-its-lanes-in-one-pass.patch choice::tests::a_cut_is_one_instant_under_every_schedule
+cut-stops-after-its-second-pass.patch choice::tests::a_cut_is_one_instant_under_every_schedule
+cut-reads-again-after-any-lane-it-found.patch choice::tests::a_cut_reads_each_lane_once_where_no_reading_is_torn

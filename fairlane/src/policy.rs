@@ -41,8 +41,9 @@ pub const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(2);
 /// What a receive had taken is the caller's; the item a send was given by value may be dropped by
 /// the unwind, after its room is given back.
 ///
-/// The lanes of one view are read at different instants, one after another, so a view is not one
-/// atomic reading of the channel.
+/// The lanes of one view are those that waited at one instant of the choice. A lane's
+/// [`queued`](LaneView::queued) is read after that instant: it may count an item committed since,
+/// and is never below what the lane held then.
 pub trait Policy<L: Lane>: Send + Sync + 'static {
   /// What is recorded with each item at its commit. `()` records nothing and costs nothing.
   ///
@@ -56,6 +57,9 @@ pub trait Policy<L: Lane>: Send + Sync + 'static {
 
   /// The lane that is owed service, or `None` to serve in priority order. A lane that is not in
   /// the view is ignored.
+  ///
+  /// A policy's own live settings, such as a limit or a wait that can be set while the channel
+  /// runs, are read when it is asked: after the view's instant.
   fn owed(&self, view: &LaneView<L, Self::Stamp>) -> Option<L>;
 }
 
@@ -129,6 +133,10 @@ impl<L: Lane, S: Copy> LaneView<L, S> {
   }
 
   /// How many items `lane` holds; 0 for a lane not in the view.
+  ///
+  /// In a channel's view it is read after the view's instant (see [`Policy`]). Under concurrent
+  /// sends the depths of two lanes may then be ones that no instant held together, so a policy
+  /// whose choice depends on them is not one instant's choice.
   #[inline]
   pub fn queued(&self, lane: L) -> usize {
     self.reading(lane).map_or(0, |reading| reading.queued)
@@ -252,7 +260,9 @@ impl<L: Lane> Policy<L> for Strict {
 /// limit, compared in full, so a lane at a limit of `u32::MAX` passed over once more is owed
 /// longer than a lane just at its own limit. A tie goes to the higher lane.
 ///
-/// The limits are live: [`set_limit`](Self::set_limit) takes effect at the next choice.
+/// The limits are live. They are read when the policy is asked, one lane at a time, after the
+/// view's instant: a choice made while limits change may combine limits read at different
+/// instants. Each [`set_limit`](Self::set_limit) takes effect from the next choice that reads it.
 pub struct PassLimit<L: Lane> {
   /// One limit per lane; 0 is no limit.
   limits: PerLane<AtomicU32, L>,

@@ -1,6 +1,7 @@
 //! Linearizability: concurrent histories on real threads, each checked for an order of the model's
 //! steps that keeps real time and gives every operation its answer. `Strict` and `PassLimit` only:
-//! their choice reads no stamp, so a lane read at a different instant changes nothing.
+//! their choice reads no stamp. A choice reads its lanes as one instant (`choice::Cut`), so each
+//! choice is one step of the model.
 
 use std::sync::{
   Barrier,
