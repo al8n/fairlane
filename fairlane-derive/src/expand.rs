@@ -102,6 +102,9 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
   };
   if let Some(lane_enum) = &known {
     read::named_like_the_lane_enum(&input.generics, lane_enum, &mut errors);
+    if let Some(krate) = &words.krate {
+      read::crate_named_like_the_lane_enum(krate, lane_enum, &mut errors);
+    }
   }
   errors.finish()?;
 
@@ -183,17 +186,18 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
 
     #lane_impl
 
-    // What the impl reaches from the caller's crate, the trait and the lane enum, is bound here,
-    // outside the message's generics, which could otherwise hide it; each under a name of the
-    // reserved namespace, which the input cannot take.
+    // What the impl reaches from the caller's crate, fairlane's private module and the lane enum,
+    // is bound here, outside the message's generics, which could otherwise hide it, each under a
+    // name of the reserved namespace. The module is bound, never a trait: an imported trait would
+    // bring its methods into scope over the where clause the impl copies.
     #( #lints )*
     const _: () = {
-      use #krate::__private::Routed as __fairlane_Routed;
+      use #krate::__private as __fairlane_private;
 
       type __fairlane_Lane = #lane_enum;
 
       #[automatically_derived]
-      impl #params __fairlane_Routed for #ident #arguments #where_clause {
+      impl #params __fairlane_private::Routed for #ident #arguments #where_clause {
         type Lane = __fairlane_Lane;
 
         #[inline]

@@ -336,15 +336,15 @@ fn routes_each_variant_to_the_lane_of_its_name() {
   });
   assert!(
     out.contains(
-      "const _ : () = { use :: fairlane :: __private :: Routed as __fairlane_Routed ; type \
+      "const _ : () = { use :: fairlane :: __private as __fairlane_private ; type \
        __fairlane_Lane = JobLane ;"
     ),
     "{out}"
   );
   assert!(
     out.contains(
-      "impl < 'a , T : Clone , const N : usize > __fairlane_Routed for Job < 'a , T , { N } > \
-       where T : Send , 'a : 'a {"
+      "impl < 'a , T : Clone , const N : usize > __fairlane_private :: Routed for Job < 'a , T , \
+       { N } > where T : Send , 'a : 'a {"
     ),
     "{out}"
   );
@@ -370,7 +370,7 @@ fn passes_a_const_parameter_as_a_const() {
     enum Job<const Width: usize> { Work([u8; Width]) }
   });
   assert!(
-    out.contains("__fairlane_Routed for Job < { Width } > {"),
+    out.contains("__fairlane_private :: Routed for Job < { Width } > {"),
     "{out}"
   );
 }
@@ -383,7 +383,7 @@ fn passes_a_const_parameter_as_a_const() {
 fn names_every_lifetime_as_written_and_overrides_no_lint() {
   let out = routed_expansion(parse_quote! { enum Job<'a> { Text(&'a str) } });
   assert!(
-    out.contains("impl < 'a > __fairlane_Routed for Job < 'a > where 'a : 'a {"),
+    out.contains("impl < 'a > __fairlane_private :: Routed for Job < 'a > where 'a : 'a {"),
     "{out}"
   );
   let out = routed_expansion(parse_quote! {
@@ -391,13 +391,16 @@ fn names_every_lifetime_as_written_and_overrides_no_lint() {
   });
   assert!(
     out.contains(
-      "impl < 'a : 'b , 'b , 'c , T : 'c > __fairlane_Routed for Job < 'a , 'b , 'c , T > where \
-       T : Send , 'a : 'a , 'b : 'b , 'c : 'c {"
+      "impl < 'a : 'b , 'b , 'c , T : 'c > __fairlane_private :: Routed for Job < 'a , 'b , 'c , \
+       T > where T : Send , 'a : 'a , 'b : 'b , 'c : 'c {"
     ),
     "{out}"
   );
   let out = routed_expansion(parse_quote! { enum Job { Work } });
-  assert!(out.contains("impl __fairlane_Routed for Job {"), "{out}");
+  assert!(
+    out.contains("impl __fairlane_private :: Routed for Job {"),
+    "{out}"
+  );
   assert!(!out.contains("allow"), "{out}");
   let out = expansion(parse_quote! { enum Urgency { One } });
   assert!(!out.contains("allow"), "{out}");
@@ -409,7 +412,7 @@ fn names_every_lifetime_as_written_and_overrides_no_lint() {
 fn emits_a_raw_crate_segment_raw() {
   let out = routed_expansion(parse_quote! { #[fairlane(crate = "r#async")] enum Job { One } });
   assert!(
-    out.contains("use r#async :: __private :: Routed as __fairlane_Routed ;"),
+    out.contains("use r#async :: __private as __fairlane_private ;"),
     "{out}"
   );
   let out = expansion(parse_quote! { #[fairlane(crate = "r#async")] enum Urgency { One } });
@@ -474,17 +477,42 @@ fn copies_each_declarations_lint_levels() {
   assert!(
     out.contains(
       "impl < # [allow (non_camel_case_types)] t , # [allow (non_upper_case_globals)] const n : \
-       usize > __fairlane_Routed for Job < t , { n } >"
+       usize > __fairlane_private :: Routed for Job < t , { n } >"
     ),
     "{out}"
   );
   assert!(
     out.contains(
-      "# [allow (dead_code)] const _ : () = { use :: fairlane :: __private :: Routed as \
-       __fairlane_Routed ; type __fairlane_Lane = JobLane ; # [automatically_derived] impl"
+      "# [allow (dead_code)] const _ : () = { use :: fairlane :: __private as __fairlane_private \
+       ; type __fairlane_Lane = JobLane ; # [automatically_derived] impl"
     ),
     "{out}"
   );
+}
+
+/// The block that holds the routed impl imports fairlane's private module and nothing else: never a
+/// trait, whose methods would enter scope over the where clause the impl copies. The impl names the
+/// trait through the module.
+#[test]
+fn imports_no_trait_into_the_block() {
+  for (out, module) in [
+    (
+      routed_expansion(parse_quote! { enum Job where u8: Copy { One } }),
+      "use :: fairlane :: __private as __fairlane_private ;",
+    ),
+    (
+      routed_expansion(parse_quote! { #[fairlane(crate = "api")] enum Job<api> { One(api) } }),
+      "use api :: __private as __fairlane_private ;",
+    ),
+  ] {
+    assert_eq!(out.matches("use ").count(), 1, "{out}");
+    assert!(out.contains(module), "{out}");
+    assert!(!out.contains("Routed as"), "{out}");
+    assert!(
+      out.contains("__fairlane_private :: Routed for Job"),
+      "{out}"
+    );
+  }
 }
 
 /// The routed impl takes no attribute from the message's parameters: each is the message's, and a
@@ -519,7 +547,7 @@ fn names_every_path_through_private() {
     ),
   ] {
     let paths = out.matches(&format!("{root} ::")).count();
-    let private = out.matches(&format!("{root} :: __private ::")).count();
+    let private = out.matches(&format!("{root} :: __private")).count();
     assert!(paths > 0 && paths == private, "{out}");
   }
 }
@@ -980,6 +1008,13 @@ fn raw_segment(keyword: &str) -> String {
   )
 }
 
+fn crate_like_the_lane_enum(path: &str, lane: &str) -> String {
+  format!(
+    "`crate = \"{path}\"` begins with `{lane}`, the name of the lane enum this derive writes, \
+     which would be read in its place: write `crate = \"::{path}\"`"
+  )
+}
+
 fn named_like_the_lane_enum(name: &str) -> String {
   format!(
     "a const parameter cannot take the lane enum's name `{name}`: beside the message, the lane \
@@ -1040,10 +1075,10 @@ fn lane_row(input: DeriveInput, expected: &[&str]) -> Row {
 /// of a wrong value; a word given twice, its first value valid or not, and its second still read;
 /// every word inside `lane(…)`; every word of a misplaced attribute, by its name; a list that is
 /// not one; a name of the reserved namespace, wherever a derive declares a name; and a type
-/// parameter named like the message, while one named like the lane enum or a relative path's first
-/// segment is accepted. A word or helper attribute written raw reads as its word; a string with a
-/// suffix is refused, and so is a keyword as the lane enum's name, while its raw form is accepted.
-/// Codex's counterexamples of rounds A1 to A6 are rows.
+/// parameter named like the message, while one named like the lane enum or a relative crate path's
+/// first segment is accepted. A word or helper attribute written raw reads as its word; a
+/// string with a suffix is refused, and so is a keyword as the lane enum's name, while its raw form
+/// is accepted. Codex's counterexamples of rounds A1 to A8 are rows.
 #[test]
 fn every_refusal_is_reported_word_by_word() {
   let rows: Vec<Row> = vec![
@@ -1202,6 +1237,33 @@ fn every_refusal_is_reported_word_by_word() {
     routed_row(
       parse_quote! { #[fairlane(crate = "api::__fairlane::fairlane")] enum Job { One } },
       &[&reserved("__fairlane")],
+    ),
+    // Codex A8: a relative path that begins with the lane enum's name, by default or by `lane`,
+    // would read the lane enum in its place; from the crate root, `::JobLane`, it is accepted.
+    routed_row(
+      parse_quote! { #[fairlane(crate = "JobLane")] enum Job { A } },
+      &[&crate_like_the_lane_enum("JobLane", "JobLane")],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(crate = "JobLane::fairlane")] enum Job { A } },
+      &[&crate_like_the_lane_enum("JobLane::fairlane", "JobLane")],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane = "Tier", crate = "Tier")] enum Job { A } },
+      &[&crate_like_the_lane_enum("Tier", "Tier")],
+    ),
+    // Codex A9: the suggestion keeps a raw segment raw, so that it parses.
+    routed_row(
+      parse_quote! { #[fairlane(crate = "JobLane::r#type")] enum Job { A } },
+      &[&crate_like_the_lane_enum("JobLane::r#type", "JobLane")],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(crate = "::JobLane")] enum Job { A } },
+      &[],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane = "Tier", crate = "JobLane")] enum Job { A } },
+      &[],
     ),
     // Codex A7: each reserved segment is refused by its own name.
     routed_row(
@@ -1490,8 +1552,8 @@ fn every_refusal_is_reported_word_by_word() {
       &[&hides_the_message("Job")],
     ),
     // Codex A2: a parameter named like the lane enum, or like a relative path's first segment, is
-    // accepted: the impl reaches the lane enum and the trait through names bound outside the
-    // message's generics.
+    // accepted: the impl reaches the lane enum and fairlane's private module through names bound
+    // outside the message's generics.
     routed_row(parse_quote! { enum Job<JobLane> { Work(JobLane) } }, &[]),
     routed_row(
       parse_quote! { #[fairlane(lane = "Tier")] enum Job<Tier> { Work(Tier) } },
@@ -1507,6 +1569,10 @@ fn every_refusal_is_reported_word_by_word() {
     ),
     routed_row(
       parse_quote! { #[fairlane(crate = "::api")] enum Job<api> { Work(api) } },
+      &[],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(crate = "self::api")] enum Job<api> { Work(api) } },
       &[],
     ),
     routed_row(
@@ -1546,6 +1612,16 @@ fn every_refusal_is_reported_word_by_word() {
     routed_row(
       parse_quote! { #[fairlane(lane(r#type = 7))] enum Job { One } },
       &[LONG],
+    ),
+    // Codex A8: a word's path ends where no identifier follows `::`, so a suffix after it is
+    // refused by the word's own name.
+    routed_row(
+      parse_quote! { enum Job { #[fairlane(express::<u8>)] One } },
+      &[NO_VALUE],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(crate::<u8> = "a")] enum Job { One } },
+      &[CRATE],
     ),
     // Codex A6: a refused path keeps its leading `::`, so `::express` is not called `express`.
     routed_row(

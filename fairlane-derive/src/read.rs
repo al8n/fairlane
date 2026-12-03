@@ -217,12 +217,19 @@ fn word(piece: TokenStream) -> syn::Result<Word> {
   }
 }
 
-/// A word's path: identifiers, keywords among them, joined by `::`.
+/// A word's path: identifiers, keywords among them, joined by `::`. A `::` is taken only where an
+/// identifier follows it: in `express::<u8>`, the path is `express`, and the rest is what follows
+/// it, which the word's own check refuses by the word's name.
 fn word_path(input: ParseStream<'_>) -> syn::Result<Path> {
   let leading_colon: Option<Token![::]> = input.parse()?;
   let mut segments = Punctuated::new();
   segments.push_value(PathSegment::from(input.call(Ident::parse_any)?));
   while input.peek(Token![::]) {
+    let ahead = input.fork();
+    ahead.parse::<Token![::]>()?;
+    if !ahead.peek(Ident::peek_any) {
+      break;
+    }
     segments.push_punct(input.parse()?);
     segments.push_value(PathSegment::from(input.call(Ident::parse_any)?));
   }
@@ -741,6 +748,33 @@ pub(crate) fn named_like_the_lane_enum(
         ),
       ));
     }
+  }
+}
+
+/// Refuses a relative `crate = "…"` path that begins with the lane enum's name: written beside the
+/// message, the lane enum would be read in the path's place. The path from the crate root, `::…`,
+/// reaches the crate all the same.
+pub(crate) fn crate_named_like_the_lane_enum(krate: &Path, lane_enum: &Ident, errors: &mut Errors) {
+  let Some(first) = krate.segments.first() else {
+    return;
+  };
+  if krate.leading_colon.is_none() && first.ident.unraw() == lane_enum.unraw() {
+    // The path as the caller can write it again: a raw segment keeps its `r#`, so that the
+    // suggestion parses.
+    let path = krate
+      .segments
+      .iter()
+      .map(|segment| segment.ident.to_string())
+      .collect::<Vec<_>>()
+      .join("::");
+    errors.push(syn::Error::new(
+      first.ident.span(),
+      format!(
+        "`crate = \"{path}\"` begins with `{lane}`, the name of the lane enum this derive writes, \
+         which would be read in its place: write `crate = \"::{path}\"`",
+        lane = lane_enum.unraw()
+      ),
+    ));
   }
 }
 
