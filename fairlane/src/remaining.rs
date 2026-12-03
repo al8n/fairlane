@@ -9,6 +9,10 @@
 //!
 //! The flags change only under the lane's reserve lock. `WAITING` is set only where `free` is 0,
 //! and `free` grows only where `WAITING` is clear, so `WAITING` implies `free == 0`.
+//!
+//! `CLOSED` seals the lane's room: once set it stays set, and nothing is granted from then on. It
+//! is a step of the lane's close, not the close itself, which is the mark on the lane's ring; a
+//! [`Sealed`] is the proof that the step is made, and the mark asks for it.
 
 use crate::sync::{AtomicUsize, Ordering};
 
@@ -126,6 +130,21 @@ pub(crate) const fn word(free: usize, flags: usize) -> usize {
   free << 2 | flags
 }
 
+/// Proof that a lane's room is sealed: its word is `CLOSED`, for good, and no reserve of the lane
+/// is granted from now on.
+///
+/// It is made only here, where the word is read `CLOSED` ([`Remaining::sealed`]) or made so
+/// ([`Remaining::seal`]). A ring's mark asks for one, so no lane is marked before its room is
+/// sealed; and a reserve that holds one answers `Closed` only through its lane, which marks the
+/// ring first.
+///
+/// It names no lane: the type would take the proof of another lane's room as well. The lane's own
+/// state is the one caller of a ring's mark, and it pairs the proof of its room with its own
+/// ring; that pairing is the caller's to keep.
+#[derive(Debug)]
+#[must_use = "a sealed room is followed by its ring's mark"]
+pub(crate) struct Sealed(());
+
 /// The atomic word itself. `capacity` is at most `usize::MAX >> 2`, which `Options::check` holds.
 pub(crate) struct Remaining(AtomicUsize);
 
@@ -195,6 +214,24 @@ impl Remaining {
         Err(seen) => current = seen,
       }
     }
+  }
+
+  /// The proof that the room is sealed, where the word reads `CLOSED`: one read, with no lock. The
+  /// flag is never cleared, so the proof holds from then on.
+  #[inline]
+  pub(crate) fn sealed(&self) -> Option<Sealed> {
+    if self.load() & CLOSED != 0 {
+      Some(Sealed(()))
+    } else {
+      None
+    }
+  }
+
+  /// Seals the room, under the reserve lock: the word becomes [`closed`], the `granted` units not
+  /// taken up settled back.
+  pub(crate) fn seal(&self, granted: usize) -> Sealed {
+    self.update(|current| closed(current, granted));
+    Sealed(())
   }
 }
 

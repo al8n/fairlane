@@ -38,7 +38,9 @@ pub(crate) enum State {
 }
 
 /// A waiter's place. Its one holder gives it back to [`Waiters::remove`]; it is neither `Clone`
-/// nor `Copy`, so a place has one owner and is freed once.
+/// nor `Copy`, so a place has one owner and is freed once. A holder may also drop the key of a
+/// place that a close has closed, in a line that takes no waiter again: the place then stays
+/// until the line goes, as a reserve of a sealed lane leaves it.
 #[derive(Debug)]
 pub(crate) struct Key {
   index: usize,

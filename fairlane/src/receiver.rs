@@ -496,6 +496,13 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
     Self { shared }
   }
 
+  /// The channel's shared state: how a test reaches a lane's state where no sender is left to ask.
+  #[cfg(test)]
+  #[inline]
+  pub(crate) fn shared(&self) -> &Shared<T, L, Y> {
+    &self.shared
+  }
+
   /// Waits for at least one item the quota admits, then appends a batch to `into`: the urgent
   /// lanes first, never waiting to fill it. The answer is how many it appended.
   ///
@@ -673,7 +680,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
     self.shared.close()
   }
 
-  /// Whether the channel is closed.
+  /// Whether the channel is closed: every lane is, by a close or each alone at its last position.
   #[inline]
   pub fn is_closed(&self) -> bool {
     self.shared.is_closed()

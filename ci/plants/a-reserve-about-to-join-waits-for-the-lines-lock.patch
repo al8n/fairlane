@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/reserves.rs b/fairlane/src/reserves.rs
+index a19082e..1a367fd 100644
+--- a/fairlane/src/reserves.rs
++++ b/fairlane/src/reserves.rs
+@@ -108,12 +108,6 @@ impl Reserves {
+     fresh: Waker,
+     spare: &mut Spare,
+   ) -> Poll<Result<(), Sealed>> {
+-    // The seal first: the waker's clone ran since the take was refused, and a close may have
+-    // sealed the room meanwhile.
+-    if let Some(sealed) = remaining.sealed() {
+-      spare.keep(Some(fresh));
+-      return done(wait, Err(sealed));
+-    }
+     let mut line = lock(&self.line);
+     let mut current = remaining.load();
+     loop {

@@ -249,13 +249,13 @@ fn a_reserve_that_does_not_join_the_line_makes_no_room_in_it() {
   let shut = Remaining::new(0);
   shut.update(|current| closed(current, 0));
   let came_back = Remaining::new(1);
-  for (remaining, expected) in [(&shut, Err(Closed)), (&came_back, Ok(()))] {
+  for (remaining, granted) in [(&shut, false), (&came_back, true)] {
     let mut wait = Wait::Start;
     let mut spare = Spare::new();
     let verdict = reserves.begin(remaining, &mut wait, waker.clone(), &mut spare);
     assert!(
-      matches!(verdict, Poll::Ready(answer) if answer == expected),
-      "a closed lane answers `Closed`, and a unit that came back is taken"
+      matches!(verdict, Poll::Ready(answer) if answer.is_ok() == granted),
+      "a sealed room answers with its proof, and a unit that came back is taken"
     );
     assert!(matches!(wait, Wait::Done));
   }
@@ -264,4 +264,44 @@ fn a_reserve_that_does_not_join_the_line_makes_no_room_in_it() {
     0,
     "no place was made for either"
   );
+}
+
+/// A reserve that found no room, and goes to join the line, reads the seal first. Beside a closer
+/// paused inside the line's lock, its seal already set, it answers the proof and takes no lock.
+/// On real threads, under a timeout.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_reserve_about_to_join_reads_the_seal_before_the_lock() {
+  use std::{
+    thread,
+    time::{Duration, Instant},
+  };
+
+  let reserves = Reserves::new();
+  let remaining = Remaining::new(0);
+  let _sealed = reserves.close(&remaining);
+  let (_, waker) = Probe::new();
+  let (told, waited) = thread::scope(|scope| {
+    // This thread is the closer: its seal is set, and it has not let the line's lock go.
+    let held = lock(&reserves.line);
+    let running = scope.spawn(|| {
+      let mut wait = Wait::Start;
+      let mut spare = Spare::new();
+      let verdict = reserves.begin(&remaining, &mut wait, waker.clone(), &mut spare);
+      matches!(verdict, Poll::Ready(Err(_))) && matches!(wait, Wait::Done)
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !running.is_finished() && Instant::now() < deadline {
+      thread::sleep(Duration::from_millis(1));
+    }
+    let waited = !running.is_finished();
+    // Let go, so that a reserve that did wait can end, and the scope can join it.
+    drop(held);
+    (running.join().unwrap(), waited)
+  });
+  assert!(
+    !waited,
+    "a reserve about to join waited for the line's lock"
+  );
+  assert!(told, "it answered the seal's proof, and its wait is over");
 }

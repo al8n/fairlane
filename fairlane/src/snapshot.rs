@@ -6,8 +6,13 @@ use crate::lane::{Lane, PerLane};
 ///
 /// - [`committed`](Self::committed), [`received`](Self::received),
 ///   [`remaining`](Self::remaining), [`senders_waiting`](Self::senders_waiting) and
-///   [`receivers_waiting`](Self::receivers_waiting) are each one reading, exact at the instant it
-///   was taken. `committed` and `received` never go backward from one snapshot to the next.
+///   [`receivers_waiting`](Self::receivers_waiting) are each one reading of its own counter, exact
+///   for that counter at the instant it was read. `committed` and `received` never go backward
+///   from one snapshot to the next.
+/// - A step of the channel can move its counters one after another, and a snapshot taken between
+///   them shows it part done. On a channel of two lanes or more, a receive chooses its item and
+///   only then takes it: `received` counts the take once it is made. Until then the item reads as
+///   queued, though the receive is already ordered before any later send to another lane.
 /// - [`queued`](Self::queued) and [`reserved`](Self::reserved) are derived from several of those
 ///   readings, taken one after another while the lane may move, so each is an estimate: between 0
 ///   and the lane's capacity, and exact while the lane is still.
@@ -49,7 +54,8 @@ impl<L: Lane> Snapshot<L> {
     self.lanes.get(lane).reserved
   }
 
-  /// `lane`'s remaining capacity: what a reserve could take now.
+  /// `lane`'s unused capacity: what a reserve could take now, were the lane open. A closed lane
+  /// keeps its count, though every reserve of it answers `Closed`.
   #[inline]
   pub fn remaining(&self, lane: L) -> usize {
     self.lanes.get(lane).remaining
@@ -79,7 +85,7 @@ impl<L: Lane> Snapshot<L> {
     self.lanes.get(lane).received
   }
 
-  /// Whether the channel is closed: nothing more is taken in.
+  /// Whether the channel is closed, every lane of it: nothing more is taken in.
   #[inline]
   pub fn is_closed(&self) -> bool {
     self.closed

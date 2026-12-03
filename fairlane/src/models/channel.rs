@@ -518,3 +518,136 @@ fn mc7_a_refreshed_when_closed_resolves_at_the_close() {
     drop((tx, closing.join().unwrap(), rx));
   });
 }
+
+/// A close against a reserve that never waits and a permit granted before it. Once the reserve
+/// reads `Closed`, the lane is closed for every door: the permit's item comes back.
+#[test]
+fn mc8_a_reserve_told_closed_stops_a_permit_granted_before() {
+  model(|| {
+    let (tx, rx) = channel(1);
+    let permit = block_on(tx.reserve_owned(Single)).unwrap();
+    let closer = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        tx.close();
+      })
+    };
+    let observer = thread::spawn(move || {
+      if matches!(tx.try_reserve(Single), Err(TryReserveError::Closed)) {
+        assert!(
+          permit.send(7).is_err(),
+          "a reserve read `Closed`, and a permit of its lane then committed"
+        );
+      }
+      tx
+    });
+    closer.join().unwrap();
+    drop((observer.join().unwrap(), rx));
+  });
+}
+
+/// The same close against a reserve and a receive: once the reserve reads `Closed`, the empty
+/// lane reads `Ended`.
+#[test]
+fn mc9_a_reserve_told_closed_ends_the_empty_lane() {
+  model(|| {
+    let (tx, rx) = channel(1);
+    let closer = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        tx.close();
+      })
+    };
+    let observer = thread::spawn(move || {
+      if matches!(tx.try_reserve(Single), Err(TryReserveError::Closed)) {
+        assert!(
+          matches!(rx.try_recv(), Err(Ended)),
+          "a reserve read `Closed`, and its empty lane did not read `Ended`"
+        );
+      }
+      (tx, rx)
+    });
+    closer.join().unwrap();
+    drop(observer.join().unwrap());
+  });
+}
+
+/// A reserve in line, polled twice with no wake between, as an executor may: once it reads
+/// `Closed`, a permit granted before the close no longer commits.
+#[test]
+fn mc10_a_waiting_reserve_told_closed_stops_a_permit_granted_before() {
+  model(|| {
+    let (tx, rx) = channel(1);
+    let permit = block_on(tx.reserve_owned(Single)).unwrap();
+    let closer = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        tx.close();
+      })
+    };
+    let waiter = thread::spawn(move || {
+      let mut reserve = tx.reserve(Single);
+      let closed = (0..2).any(|_| matches!(poll_once(&mut reserve), Poll::Ready(Err(Closed))));
+      if closed {
+        assert!(
+          permit.send(7).is_err(),
+          "a reserve read `Closed`, and a permit of its lane then committed"
+        );
+      }
+      drop(reserve);
+      tx
+    });
+    closer.join().unwrap();
+    drop((waiter.join().unwrap(), rx));
+  });
+}
+
+/// A close against a receive and `is_closed`: once the channel's one lane reads `Ended`, the
+/// channel reads closed.
+#[test]
+fn mc11_a_channel_read_ended_reads_closed() {
+  model(|| {
+    let (tx, rx) = channel(1);
+    let closer = thread::spawn(move || {
+      tx.close();
+      tx
+    });
+    let observer = thread::spawn(move || {
+      if matches!(rx.try_recv(), Err(Ended)) {
+        assert!(
+          rx.is_closed(),
+          "the lane read `Ended`, and the channel did not read closed"
+        );
+      }
+      rx
+    });
+    drop((closer.join().unwrap(), observer.join().unwrap()));
+  });
+}
+
+/// A lane whose positions are spent, a send that finds it so, and a receive beside it: once the
+/// lane reads `Ended`, no reserve of it is granted.
+#[test]
+fn mc12_a_spent_lane_read_ended_grants_no_reserve() {
+  model(|| {
+    let (tx, rx) = channel(2);
+    tx.shared().lane_at(0).ring.skip_to(crate::ring::LAST + 1);
+    let sender = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        assert!(tx.try_send(Single, 1).is_err());
+      })
+    };
+    let observer = thread::spawn(move || {
+      if matches!(rx.try_recv(), Err(Ended)) {
+        assert!(
+          matches!(tx.try_reserve(Single), Err(TryReserveError::Closed)),
+          "the lane read `Ended`, and a reserve of it was granted"
+        );
+      }
+      (tx, rx)
+    });
+    sender.join().unwrap();
+    drop(observer.join().unwrap());
+  });
+}

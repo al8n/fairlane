@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+index 07a800f..65c9e40 100644
+--- a/fairlane/src/channel.rs
++++ b/fairlane/src/channel.rs
+@@ -186,7 +186,7 @@ impl<T, S: Copy> LaneState<T, S> {
+     self
+       .reserves
+       .poll(&self.remaining, wait, waker, spare, channel)
+-      .map_err(|sealed| self.closed(sealed))
++      .map_err(|_sealed| Closed)
+   }
+ 
+   /// Closes the lane: seals its room, then marks its ring. It is the one sequence every close

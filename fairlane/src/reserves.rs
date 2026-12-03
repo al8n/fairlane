@@ -6,15 +6,25 @@
 //!   taken up back into the remaining capacity. A reserve reads its verdict from its own state, so
 //!   a wake carries nothing; a reserve that leaves reads what it holds, and passes a grant on or
 //!   gives up its place.
+//! - **A close seals the room here, and no more.** The lane is closed at its ring's mark, which
+//!   comes after. So a reserve that finds the room sealed does not answer `Closed` itself: it
+//!   answers with the proof, a [`Sealed`], and its lane marks the ring before it says `Closed`.
+//! - **Every path of a reserve reads the seal before it takes the lock:** its first poll, its
+//!   join, a later poll and its drop. Where the seal reads set, the path takes no lock: a reserve
+//!   that reads the seal never waits for the closer that set it, which may be paused before it
+//!   lets the lock go. A reserve in line then leaves its place where it is. The close closed that
+//!   place and settled a grant it held, so nothing of the lane's rests on it; the place, and the
+//!   wake owed in it, are the closer's, in a line that takes no waiter again.
 //! - **The word's flags** change only under the lock, through the line's transitions in
 //!   [`remaining`](crate::remaining): `WAITING` is set exactly while a reserve is in line.
 //! - **No user code runs under the lock.** A waker is cloned before the lock is taken; one taken
 //!   out under it is woken or dropped after it is let go. So even a waker that breaks its contract
 //!   by taking this lock again, through a fairlane call, finds it free.
 //! - **No user code runs while a place or a grant has no owner.** A reserve's [`Key`] stays in its
-//!   future across every waker clone, and leaves it only under the lock, in the step that frees its
-//!   place. Wakers a poll no longer needs go back to the caller in a [`Spare`], to be dropped once
-//!   the caller holds its permit.
+//!   future across every waker clone. It leaves it under the lock, in the step that frees its
+//!   place; or with no lock where the room reads sealed, and the place is then the closer's.
+//!   Wakers a poll no longer needs go back to the caller in a [`Spare`], to be dropped once the
+//!   caller holds its permit.
 
 use core::{
   mem,
@@ -22,9 +32,8 @@ use core::{
 };
 
 use crate::{
-  error::Closed,
   reentry,
-  remaining::{Back, CLOSED, Join, Refusal, Remaining, back, closed, join, left},
+  remaining::{Back, Join, Refusal, Remaining, Sealed, back, join, left},
   sync::{AtomicUsize, Mutex, Ordering, lock},
   waiters::{self, Key, State, Waiters},
   wake::{Spare, Wakes},
@@ -63,8 +72,9 @@ impl Reserves {
     self.parked.load(Ordering::SeqCst)
   }
 
-  /// Polls the reserve at `wait`, of the channel at `channel`, to its verdict. Wakers it no longer
-  /// needs go to `spare`, for the caller to drop once it owns the verdict.
+  /// Polls the reserve at `wait`, of the channel at `channel`, to its verdict: a unit, or the
+  /// proof that the lane's room is sealed. Wakers it no longer needs go to `spare`, for the caller
+  /// to drop once it owns the verdict.
   pub(crate) fn poll(
     &self,
     remaining: &Remaining,
@@ -72,11 +82,11 @@ impl Reserves {
     waker: &Waker,
     spare: &mut Spare,
     channel: usize,
-  ) -> Poll<Result<(), Closed>> {
+  ) -> Poll<Result<(), Sealed>> {
     match wait {
       Wait::Start => match remaining.try_take() {
         Ok(()) => done(wait, Ok(())),
-        Err(Refusal::Closed) => done(wait, Err(Closed)),
+        Err(Refusal::Closed) => done(wait, Err(self.close(remaining).0)),
         Err(Refusal::Busy) => {
           // A reserve that must wait, inside its own channel's choice, would wait for a receive
           // that can never come. Only this slow path pays for the check.
@@ -84,7 +94,7 @@ impl Reserves {
           self.begin(remaining, wait, waker.clone(), spare)
         }
       },
-      Wait::Waiting(_) => self.again(wait, waker, spare, channel),
+      Wait::Waiting(_) => self.again(remaining, wait, waker, spare, channel),
       // Polled after it resolved: the future's contract leaves this open, and it never wakes.
       Wait::Done => Poll::Pending,
     }
@@ -98,7 +108,13 @@ impl Reserves {
     wait: &mut Wait,
     fresh: Waker,
     spare: &mut Spare,
-  ) -> Poll<Result<(), Closed>> {
+  ) -> Poll<Result<(), Sealed>> {
+    // The seal first: the waker's clone ran since the take was refused, and a close may have
+    // sealed the room meanwhile.
+    if let Some(sealed) = remaining.sealed() {
+      spare.keep(Some(fresh));
+      return done(wait, Err(sealed));
+    }
     let mut line = lock(&self.line);
     let mut current = remaining.load();
     loop {
@@ -107,9 +123,10 @@ impl Reserves {
       let step = join(current);
       let next = match step {
         Join::Closed => {
+          let (sealed, _) = Self::seal(&mut line, remaining);
           drop(line);
           spare.keep(Some(fresh));
-          return done(wait, Err(Closed));
+          return done(wait, Err(sealed));
         }
         Join::Take(next) => next,
         Join::Queue(next) => {
@@ -141,14 +158,21 @@ impl Reserves {
   /// choice, is refused by name before it waits again, as one that joins the line is.
   fn again(
     &self,
+    remaining: &Remaining,
     wait: &mut Wait,
     waker: &Waker,
     spare: &mut Spare,
     channel: usize,
-  ) -> Poll<Result<(), Closed>> {
+  ) -> Poll<Result<(), Sealed>> {
     let mut fresh: Option<Waker> = None;
     let mut checked = false;
     loop {
+      // The seal first, before each taking of the lock: where it reads set, the verdict needs no
+      // lock.
+      if let Some(sealed) = self.sealed_in_line(remaining, wait) {
+        spare.keep(fresh);
+        return Poll::Ready(Err(sealed));
+      }
       {
         let mut line = lock(&self.line);
         let Wait::Waiting(key) = &*wait else {
@@ -182,7 +206,8 @@ impl Reserves {
             spare.keep(fresh);
             return Poll::Ready(match state {
               State::Notified => Ok(()),
-              _ => Err(Closed),
+              // Closed by the close that sealed the room, in one hold of this lock.
+              _ => Err(Self::seal(&mut line, remaining).0),
             });
           }
         }
@@ -194,8 +219,13 @@ impl Reserves {
   }
 
   /// A reserve dropped while it waits: it gives up its place, or passes on a grant it holds.
+  /// Where its lane's room reads sealed it holds neither, and takes no lock.
   pub(crate) fn leave(&self, remaining: &Remaining, wait: &mut Wait) {
     if !matches!(wait, Wait::Waiting(_)) {
+      return;
+    }
+    // The seal first: where it reads set, the close has settled what this place held.
+    if self.sealed_in_line(remaining, wait).is_some() {
       return;
     }
     let (stored, granted) = {
@@ -220,6 +250,25 @@ impl Reserves {
     wakes.discard(stored);
     wakes.wake(granted);
     wakes.finish();
+  }
+
+  /// Ends the wait of a reserve in line whose lane's room reads sealed, with no lock, and answers
+  /// the proof; `None` where the room is not sealed.
+  ///
+  /// The close that set the seal closed every place in the line first, this one among them, and
+  /// settled a grant it held: the seal is the last change that close makes under the lock. So the
+  /// verdict is `Closed`, and nothing of the lane's rests on the place. The place stays in the
+  /// line, with the wake that close left owed in it: both are the closer's, so neither this call
+  /// nor the future's drop after it waits for this line's lock, which that closer may still hold.
+  fn sealed_in_line(&self, remaining: &Remaining, wait: &mut Wait) -> Option<Sealed> {
+    debug_assert!(
+      matches!(wait, Wait::Waiting(_)),
+      "the reserve is in the line"
+    );
+    let sealed = remaining.sealed()?;
+    *wait = Wait::Done;
+    self.parked.fetch_sub(1, Ordering::SeqCst);
+    Some(sealed)
   }
 
   /// One unit back: free again where nobody is in line, else granted to the oldest reserve in
@@ -250,26 +299,52 @@ impl Reserves {
     }
   }
 
-  /// Closes the lane's room: `CLOSED` set, every grant not taken up settled back, and every
-  /// reserve in line closed, its wake owed, for [`dispatch`](Self::dispatch) once every state
-  /// change of the close is done. A second close changes nothing.
-  pub(crate) fn close(&self, remaining: &Remaining) {
-    let mut line = lock(&self.line);
-    if remaining.load() & CLOSED != 0 {
-      return;
+  /// Seals the lane's room, and answers the proof, with whether THIS call sealed it: `CLOSED` set,
+  /// every grant not taken up settled back, and every reserve in line closed, its wake owed. A
+  /// second call changes nothing, and answers the same proof with `false`.
+  ///
+  /// **The call that seals owes the line's wakes,** and delivers them with
+  /// [`dispatch`](Self::dispatch) once every state change of its close is done. A call that finds
+  /// the room sealed owes none: another call sealed it, and delivers.
+  ///
+  /// A room sealed already answers its proof with no lock. A reserve that read the seal comes
+  /// here for it, and must not wait for the closer that set the seal, which may be paused before
+  /// it lets the lock go. For a reserve the answer is always `false`: the seal it read is never
+  /// taken back. The seal is the last change a closer makes under the lock, so every reserve in
+  /// line is closed by the time the seal reads set.
+  pub(crate) fn close(&self, remaining: &Remaining) -> (Sealed, bool) {
+    if let Some(sealed) = remaining.sealed() {
+      return (sealed, false);
     }
-    let granted = line.close_all();
-    remaining.update(|current| closed(current, granted));
+    let mut line = lock(&self.line);
+    Self::seal(&mut line, remaining)
   }
 
-  /// Wakes the reserves a close left owed, a chunk at a time, each chunk after the lock.
+  /// Under the lock: the proof that the room is sealed, and whether this call sealed it.
+  fn seal(line: &mut Waiters, remaining: &Remaining) -> (Sealed, bool) {
+    if let Some(sealed) = remaining.sealed() {
+      return (sealed, false);
+    }
+    let granted = line.close_all();
+    (remaining.seal(granted), true)
+  }
+
+  /// Wakes the reserves a close left owed, a chunk at a time, each chunk after the lock. It is the
+  /// sealing call's to run: only that call left a wake owed here.
   pub(crate) fn dispatch(&self, wakes: &mut Wakes) {
     waiters::dispatch(&self.line, wakes);
+  }
+
+  /// Holds the line's lock, as a close paused inside it does: how a test stands a reserve beside
+  /// a closer that has not let the lock go.
+  #[cfg(test)]
+  pub(crate) fn hold(&self) -> crate::sync::MutexGuard<'_, Waiters> {
+    lock(&self.line)
   }
 }
 
 #[inline]
-fn done(wait: &mut Wait, verdict: Result<(), Closed>) -> Poll<Result<(), Closed>> {
+fn done(wait: &mut Wait, verdict: Result<(), Sealed>) -> Poll<Result<(), Sealed>> {
   *wait = Wait::Done;
   Poll::Ready(verdict)
 }

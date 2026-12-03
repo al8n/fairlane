@@ -7,6 +7,12 @@ use std::{
 };
 
 use super::*;
+use crate::remaining::Remaining;
+
+/// A proof that a lane's room is sealed, as a ring's mark asks for: here, of a room made for it.
+fn sealed() -> Sealed {
+  Remaining::new(1).seal(0)
+}
 
 /// Counts its drops, so a test sees every item dropped exactly once.
 struct Counted(Arc<AtomicUsize>);
@@ -79,8 +85,8 @@ fn ring_close_hands_a_later_push_its_item() {
   let ring = Ring::<String, ()>::new(2, false).unwrap();
   ring.push("kept".to_owned(), || ()).unwrap();
   assert!(!ring.is_closed());
-  assert!(ring.close());
-  assert!(!ring.close());
+  assert!(ring.close(&sealed()));
+  assert!(!ring.close(&sealed()));
   assert!(ring.is_closed());
   assert_eq!(
     ring.push("late".to_owned(), || ()),
@@ -97,7 +103,7 @@ fn ring_close_hands_a_later_push_its_item() {
 fn ring_is_ended_only_when_closed_and_empty() {
   let ring = Ring::<u8, ()>::new(2, false).unwrap();
   assert!(!ring.is_ended());
-  ring.close();
+  ring.close(&sealed());
   assert!(ring.is_ended());
 }
 
@@ -276,10 +282,11 @@ fn ring_takes_a_stamp_only_where_it_keeps_one() {
   assert_eq!(stamped.pop().unwrap().stamp, Some(9));
 }
 
-/// A ring takes pushes up to its last position; the next push claims none, closes the ring, and
-/// gets its item back without a stamp. Every item committed is still popped, with its ordinal.
+/// A ring takes pushes up to its last position; the next push claims none and gets its item back
+/// without a stamp. It marks nothing: the ring is closed by its lane, which seals its room first.
+/// Every item committed is still popped, with its ordinal.
 #[test]
-fn ring_closes_at_its_last_position() {
+fn ring_refuses_a_push_past_its_last_position() {
   let ring = Ring::<u32, u64>::new(2, true).unwrap();
   ring.skip_to(LAST - 1);
   assert_eq!(ring.push(1, || 0), Ok(LAST - 1));
@@ -290,11 +297,13 @@ fn ring_closes_at_its_last_position() {
     )),
     Err(Refused::Exhausted(3))
   );
-  assert!(ring.is_closed());
+  assert!(!ring.is_closed(), "the push marks nothing");
   assert_eq!(ring.committed(), LAST + 1);
   assert_eq!(ring.pop().unwrap().ordinal, LAST - 1);
   assert_eq!(ring.pop().unwrap().ordinal, LAST);
   assert!(ring.pop().is_none());
+  assert!(!ring.is_ended());
+  ring.close(&sealed());
   assert!(ring.is_ended());
   assert_eq!(ring.push(4, || 0), Err(Refused::Exhausted(4)));
 }

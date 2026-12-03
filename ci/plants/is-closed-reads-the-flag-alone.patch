@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+index 07a800f..1d8cc5c 100644
+--- a/fairlane/src/channel.rs
++++ b/fairlane/src/channel.rs
+@@ -498,7 +498,6 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+   #[inline]
+   pub(crate) fn is_closed(&self) -> bool {
+     self.closed.load(Ordering::Acquire)
+-      || self.lanes.iter().rev().all(|state| state.ring.is_closed())
+   }
+ 
+   /// Polls a `closed()` future, whose place in the closers' line is `key`: ready once the channel
