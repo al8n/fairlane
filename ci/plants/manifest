@@ -19,3 +19,5 @@ a-sealed-rooms-proof-waits-for-the-lines-lock.patch channel::tests::close::a_res
 a-reserve-in-line-waits-for-the-lines-lock.patch channel::tests::close::a_reserve_in_line_told_closed_does_not_wait_for_a_paused_closer
 a-dropped-reserve-waits-for-the-lines-lock.patch channel::tests::close::a_reserve_dropped_in_line_does_not_wait_for_a_paused_closer
 a-reserve-about-to-join-waits-for-the-lines-lock.patch reserves::tests::a_reserve_about_to_join_reads_the_seal_before_the_lock
+a-close-wakes-a-line-it-did-not-seal.patch channel::tests::close::the_last_senders_close_does_not_wait_for_the_closer_that_sealed
+a-sealed-rooms-proof-waits-for-the-lines-lock.patch channel::tests::close::the_last_senders_close_does_not_wait_for_the_closer_that_sealed

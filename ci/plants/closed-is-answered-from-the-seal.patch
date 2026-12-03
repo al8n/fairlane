@@ -1,12 +1,12 @@
 diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
-index 07a800f..c421a22 100644
+index c1ab39e..9e90ccf 100644
 --- a/fairlane/src/channel.rs
 +++ b/fairlane/src/channel.rs
-@@ -168,7 +168,6 @@ impl<T, S: Copy> LaneState<T, S> {
+@@ -169,7 +169,6 @@ impl<T, S: Copy> LaneState<T, S> {
        Err(Refusal::Closed) => {
          // The word was read sealed, and the lane is closed only at its ring's mark: the answer
          // comes from the lane, which makes the mark first.
--        let _: Closed = self.closed(self.reserves.close(&self.remaining));
+-        let _: Closed = self.closed(self.reserves.close(&self.remaining).0);
          Err(TryReserveError::Closed)
        }
      }

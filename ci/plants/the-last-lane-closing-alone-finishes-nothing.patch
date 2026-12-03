@@ -1,10 +1,10 @@
 diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
-index 07a800f..877221d 100644
+index c1ab39e..cd6b9f1 100644
 --- a/fairlane/src/channel.rs
 +++ b/fairlane/src/channel.rs
-@@ -408,7 +408,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+@@ -412,7 +412,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
      let state = self.lane_at(index);
-     state.close();
+     let sealed = state.close();
      state.arrivals.close();
 -    let last = self.is_closed();
 +    let last = false;
