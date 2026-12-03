@@ -48,7 +48,7 @@ pub use policy::{
 pub use quota::Quota;
 pub use receiver::{Received, Receiver, Recv, RecvMany, RecvManyError};
 pub use routed::Routed;
-pub use sender::{Reserve, ReserveOwned, Sender, Sending, WhenClosed};
+pub use sender::{Reserve, ReserveOwned, Sender, Sending, WeakSender, WhenClosed};
 pub use snapshot::Snapshot;
 
 /// `#[derive(Lane)]` for a fieldless enum: the lanes in declaration order, index 0 first.
@@ -226,8 +226,10 @@ pub use fairlane_derive::Lane;
 /// lint levels, `allow`, `warn`, `deny`, `forbid` and `expect`. A crate that renames `core` in its
 /// extern prelude, or shadows one of those attributes, is outside the derives' contract. It
 /// imports no trait: it binds fairlane's private module under a reserved name and names the trait
-/// through it, so no method enters scope over the code it copies; and it overrides no lint, so a
-/// crate's `forbid` holds over it.
+/// through it, so no trait's methods enter scope over the code it copies but `Routed`'s own, which
+/// Rust counts in scope over any impl of `Routed`. A where clause that names `lane` by the path of
+/// a type that also implements `Routed`, as `Probe::lane`, must therefore name its trait, as
+/// `<Probe as Local>::lane`. And it overrides no lint, so a crate's `forbid` holds over it.
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
 pub use fairlane_derive::Routed;

@@ -6,6 +6,17 @@ cut-reads-its-lanes-in-one-pass.patch choice::tests::a_cut_reads_again_a_lane_re
 cut-reads-its-lanes-in-one-pass.patch choice::tests::a_cut_is_one_instant_under_every_schedule
 cut-stops-after-its-second-pass.patch choice::tests::a_cut_is_one_instant_under_every_schedule
 cut-reads-again-after-any-lane-it-found.patch choice::tests::a_cut_reads_each_lane_once_where_no_reading_is_torn
+sender-count-reads-the-receivers.patch channel::tests::handles::the_counts_follow_the_handles
+same-channel-compares-the-options.patch channel::tests::handles::same_channel_is_identity
+downgrade-keeps-a-sender-inside.patch channel::tests::handles::a_weak_sender_does_not_hold_the_channel_open
+downgrade-keeps-a-sender-inside.patch channel::tests::handles::the_counts_follow_the_handles
+downgrade-keeps-a-sender-inside.patch channel::tests::handles::an_owned_permit_is_a_strong_sender
+upgrade-counts-from-none.patch channel::tests::handles::a_weak_sender_does_not_hold_the_channel_open
+upgrade-does-not-count.patch channel::tests::handles::an_upgrade_gives_a_counted_sender
+owned-reserve-holds-an-uncounted-sender.patch channel::tests::handles::an_owned_permit_is_a_strong_sender
+owned-reserve-holds-an-uncounted-sender.patch channel::tests::handles::the_counts_follow_the_handles
+upgrade-answers-none-once-closed.patch channel::tests::handles::an_upgrade_after_a_close_is_a_sender_of_a_closed_channel
+receiver-same-channel-compares-the-options.patch channel::tests::handles::same_channel_is_identity
 closed-is-answered-from-the-seal.patch channel::tests::close::a_reserve_that_reads_closed_has_closed_its_lane
 a-waiting-reserve-answers-from-the-seal.patch channel::tests::close::a_waiting_reserve_that_reads_closed_has_closed_its_lane
 the-ring-marks-itself-when-spent.patch channel::tests::close::a_spent_lane_is_open_until_its_room_is_sealed

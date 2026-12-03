@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+index 1ae754f..5edee03 100644
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -465,6 +465,9 @@ impl<T, L: Lane, Y: Policy<L>> WeakSender<T, L, Y> {
+   /// ```
+   pub fn upgrade(&self) -> Option<Sender<T, L, Y>> {
+     let shared = self.shared.upgrade()?;
++    if shared.is_closed() {
++      return None;
++    }
+     shared.try_add_sender().then(|| Sender::new(shared))
+   }
+ }

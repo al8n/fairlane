@@ -651,3 +651,42 @@ fn mc12_a_spent_lane_read_ended_grants_no_reserve() {
     drop(observer.join().unwrap());
   });
 }
+
+/// An `upgrade` racing the last sender's drop. Where the upgrade counts its sender first, the
+/// drop closes nothing, and the upgraded sender is one of an open channel: it reads no close, and
+/// its `try_send` lands. Where the drop's decrement lands first, `upgrade` answers `None`. The
+/// receiver holds what the upgraded sender sent, or nothing.
+#[test]
+fn mw1_an_upgrade_racing_the_last_senders_drop() {
+  model(|| {
+    let (tx, rx) = channel(1);
+    let weak = tx.downgrade();
+    let dropper = thread::spawn(move || drop(tx));
+    let upgrader = thread::spawn(move || {
+      let Some(tx) = weak.upgrade() else {
+        return false;
+      };
+      assert!(
+        !tx.is_closed(),
+        "an upgraded sender of a channel that the last sender's drop closed"
+      );
+      tx.try_send(Single, 1).unwrap();
+      true
+    });
+    let receiver = thread::spawn(move || {
+      let mut got = Vec::new();
+      while let Ok(received) = rx.recv_blocking() {
+        got.push(received.into_item());
+      }
+      got
+    });
+    dropper.join().unwrap();
+    let sent = upgrader.join().unwrap();
+    let got = receiver.join().unwrap();
+    if sent {
+      assert_eq!(got, [1]);
+    } else {
+      assert!(got.is_empty());
+    }
+  });
+}

@@ -3,7 +3,7 @@
 
 #[cfg(not(loom))]
 pub(crate) use std::sync::{
-  Arc, Mutex, MutexGuard,
+  Arc, Mutex, MutexGuard, Weak,
   atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -12,6 +12,51 @@ pub(crate) use loom::sync::{
   Arc, Mutex, MutexGuard,
   atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
+
+#[cfg(loom)]
+pub(crate) use weak::Weak;
+
+/// A [`Weak`] of `arc`.
+#[cfg(not(loom))]
+#[inline]
+pub(crate) fn downgrade<T>(arc: &Arc<T>) -> Weak<T> {
+  Arc::downgrade(arc)
+}
+
+#[cfg(loom)]
+pub(crate) use weak::downgrade;
+
+/// loom's `Arc` has no `Weak`. This stand-in, for that build alone, holds a strong `Arc` and
+/// always upgrades, and nothing a model checks is lost by it. std's `upgrade` fails only once the
+/// shared state is dropped, so only once every handle is gone, the last sender among them: by then
+/// the sender count, fairlane's own atomic, which loom models, reads zero, and the upgrade that
+/// follows answers `None` all the same.
+#[cfg(loom)]
+mod weak {
+  use loom::sync::Arc;
+
+  pub(crate) struct Weak<T>(Arc<T>);
+
+  impl<T> Weak<T> {
+    #[inline]
+    pub(crate) fn upgrade(&self) -> Option<Arc<T>> {
+      Some(self.0.clone())
+    }
+  }
+
+  impl<T> Clone for Weak<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+      Self(self.0.clone())
+    }
+  }
+
+  /// A [`Weak`] of `arc`.
+  #[inline]
+  pub(crate) fn downgrade<T>(arc: &Arc<T>) -> Weak<T> {
+    Weak(arc.clone())
+  }
+}
 
 /// Locks `mutex`, reading through a poison: every critical section of the crate leaves its state
 /// whole before it can panic, so the state behind a poisoned lock is sound.
