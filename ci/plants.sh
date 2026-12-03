@@ -21,7 +21,7 @@ set -uo pipefail
 # Every feature of `fairlane` but `loom`, which the test powersets of `ci.yml` leave out too: it
 # builds the crate on loom, and only under `--cfg loom`. A feature added to the crate is added
 # here; a law behind a feature this list lacks never runs, and its line fails.
-features=derive,either,serde,test-util
+features=derive,either,futures-core,serde,test-util
 
 manifest=${1:-ci/plants/manifest}
 if [ ! -s "$manifest" ]; then

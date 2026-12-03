@@ -261,6 +261,9 @@ pub use fairlane_derive::Routed;
 pub struct CallerEdition;
 
 pub mod choice;
+#[cfg(feature = "futures-core")]
+#[cfg_attr(docsrs, doc(cfg(feature = "futures-core")))]
+pub mod stream;
 
 mod arrivals;
 mod channel;

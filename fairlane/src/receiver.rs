@@ -130,9 +130,9 @@ pub(crate) enum Took {
 
 /// Where a receive puts the items it takes.
 ///
-/// An item leaves its lane only into room the sink has made for it, so that putting it there runs
-/// no user code and cannot fail: between the pop and the sink, nothing can drop it.
-pub(crate) trait Sink<T, L: Lane> {
+/// An item leaves its lane only into room the collector has made for it, so that putting it there
+/// runs no user code and cannot fail: between the pop and the collector, nothing can drop it.
+pub(crate) trait Collector<T, L: Lane> {
   /// Makes room for one more item, before it is taken. False where there is none, and the batch
   /// stops there, keeping what it holds: a single receive's slot, once it holds its item. A batch's
   /// `Vec` always makes room, as std grows it.
@@ -144,7 +144,7 @@ pub(crate) trait Sink<T, L: Lane> {
 
 /// A batch's `Vec`, grown one item at a time, as std grows it: reserving a whole quota up front
 /// would reserve for items the batch never takes.
-impl<T, L: Lane> Sink<T, L> for Vec<Received<T, L>> {
+impl<T, L: Lane> Collector<T, L> for Vec<Received<T, L>> {
   fn room(&mut self) -> bool {
     self.reserve(1);
     true
@@ -157,7 +157,7 @@ impl<T, L: Lane> Sink<T, L> for Vec<Received<T, L>> {
 }
 
 /// A single receive's result.
-impl<T, L: Lane> Sink<T, L> for Option<Received<T, L>> {
+impl<T, L: Lane> Collector<T, L> for Option<Received<T, L>> {
   fn room(&mut self) -> bool {
     self.is_none()
   }
@@ -168,8 +168,8 @@ impl<T, L: Lane> Sink<T, L> for Option<Received<T, L>> {
 }
 
 impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
-  /// One receive under `quota`, without waiting: every item it takes goes to `sink` at once, before
-  /// the next choice, so an unwind out of a policy never drops an item that was taken.
+  /// One receive under `quota`, without waiting: every item it takes goes to `collector` at once,
+  /// before the next choice, so an unwind out of a policy never drops an item that was taken.
   ///
   /// The wakers of the reserves its units are granted to go to `granted`, and do not run here: the
   /// caller wakes them once the receive has left its lines and run the chain, so that a granted
@@ -177,12 +177,12 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   pub(crate) fn take(
     &self,
     quota: &Quota<L>,
-    sink: &mut impl Sink<T, L>,
+    collector: &mut impl Collector<T, L>,
     granted: &mut Staged,
   ) -> Took {
     match self.choice() {
-      None => self.take_one_lane(quota, sink, granted),
-      Some(choice) => self.take_lanes(choice, quota, sink, granted),
+      None => self.take_one_lane(quota, collector, granted),
+      Some(choice) => self.take_lanes(choice, quota, collector, granted),
     }
   }
 
@@ -190,7 +190,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   fn take_one_lane(
     &self,
     quota: &Quota<L>,
-    sink: &mut impl Sink<T, L>,
+    collector: &mut impl Collector<T, L>,
     granted: &mut Staged,
   ) -> Took {
     let state = self.lane_at(0);
@@ -203,18 +203,18 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         break;
       }
       // Only the destination's room is made before the item leaves its lane.
-      if !sink.room() {
+      if !collector.room() {
         break;
       }
       let Some(popped) = state.ring.pop() else {
         break;
       };
-      // The room goes back first, then the item to the sink, so that nothing stands between the
-      // pop and the sink. The waker of a reserve the room is granted to is kept after, as std
-      // allocates: the caller's, to run once the receive has left its lines and chained, so a
+      // The room goes back first, then the item to the collector, so that nothing stands between
+      // the pop and the collector. The waker of a reserve the room is granted to is kept after, as
+      // std allocates: the caller's, to run once the receive has left its lines and chained, so a
       // waker that panics, or blocks, costs no item and holds back no room.
       let waker = state.release();
-      sink.put(Received {
+      collector.put(Received {
         item: popped.item,
         lane: self.name(0),
         ordinal: popped.ordinal,
@@ -245,10 +245,11 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// 4. a lane that is not express is counted: its passed-over count to zero, and one more for
   ///    every other lane of the view.
   ///
-  /// From the pop of an item to its delivery to the sink, no user code runs: its room is recorded,
-  /// the counts move by index, and its lane's name comes from the table read at the construction.
+  /// From the pop of an item to its delivery to the collector, no user code runs: its room is
+  /// recorded, the counts move by index, and its lane's name comes from the table read at the
+  /// construction.
   /// The policy and the `Lane` methods it calls run only before the pop, while every item already
-  /// taken is in the sink and every item looked ahead at is in the choice state.
+  /// taken is in the collector and every item looked ahead at is in the choice state.
   ///
   /// A batch that holds as many items as its effective limit stops before it reads the lanes
   /// again: no policy call comes after its last item, so a receive of one item makes none after
@@ -260,7 +261,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     &self,
     choice: &Mutex<Choice<T, L, Y::Stamp>>,
     quota: &Quota<L>,
-    sink: &mut impl Sink<T, L>,
+    collector: &mut impl Collector<T, L>,
     granted: &mut Staged,
   ) -> Took {
     let count = lane_count::<L>();
@@ -346,7 +347,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       // Only the destination's room is made before the item leaves its lane. The waker of a
       // reserve its unit is granted to is kept after the choice lock, as std allocates
       // ([`RoomBack`]).
-      if !fits(held, limit, lane_limit) || !sink.room() {
+      if !fits(held, limit, lane_limit) || !collector.room() {
         break;
       }
       let state = self.lane_at(chosen);
@@ -372,7 +373,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         }
         passed_over[chosen] = 0;
       }
-      sink.put(Received {
+      collector.put(Received {
         item: popped.item,
         lane: self.name(chosen),
         ordinal: popped.ordinal,
@@ -501,8 +502,9 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
     Self { shared }
   }
 
-  /// The channel's shared state: how a test reaches a lane's state where no sender is left to ask.
-  #[cfg(test)]
+  /// The channel's shared state: what a stream's wait polls, and how a test reaches a lane's state
+  /// where no sender is left to ask.
+  #[cfg(any(test, feature = "futures-core"))]
   #[inline]
   pub(crate) fn shared(&self) -> &Shared<T, L, Y> {
     &self.shared
@@ -1034,6 +1036,36 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   pub fn same_channel(&self, other: &Self) -> bool {
     Arc::ptr_eq(&self.shared, &other.shared)
   }
+
+  /// This receiver as a [`Stream`](futures_core::Stream) of what it receives: a
+  /// [`RecvStream`](crate::stream::RecvStream), which is [`recv`](Self::recv) again and again,
+  /// and ends once every lane is closed and empty. The stream owns the receiver, and gives it back
+  /// by reference, [`get_ref`](crate::stream::RecvStream::get_ref); clone the receiver first to
+  /// keep one.
+  ///
+  /// A stream that is woken must be polled promptly, or dropped, as a receive must: its
+  /// documentation says how a `select!` in a loop keeps that.
+  ///
+  /// ```no_run
+  /// use core::{future::poll_fn, pin::Pin};
+  ///
+  /// use futures_core::Stream;
+  ///
+  /// async fn sum(rx: fairlane::Receiver<u64>) -> u64 {
+  ///   let mut stream = rx.into_stream();
+  ///   let mut sum = 0;
+  ///   while let Some(received) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await {
+  ///     sum += received.into_item();
+  ///   }
+  ///   sum
+  /// }
+  /// ```
+  #[cfg(feature = "futures-core")]
+  #[cfg_attr(docsrs, doc(cfg(feature = "futures-core")))]
+  #[inline]
+  pub fn into_stream(self) -> crate::stream::RecvStream<T, L, Y> {
+    crate::stream::RecvStream::new(self)
+  }
 }
 
 impl<T, L: Lane, Y: Policy<L>> Clone for Receiver<T, L, Y> {
@@ -1089,7 +1121,7 @@ pub(crate) struct Arrival<L: Lane> {
 }
 
 impl<L: Lane> Arrival<L> {
-  fn new() -> Self {
+  pub(crate) fn new() -> Self {
     Self {
       keys: PerLane::from_array(Array::from_fn(|_| None)),
       receive: None,
@@ -1163,12 +1195,12 @@ impl<L: Lane> Arrival<L> {
   }
 
   /// Polls one receive to its end.
-  fn poll<T, Y: Policy<L>>(
+  pub(crate) fn poll<T, Y: Policy<L>>(
     &mut self,
     shared: &Shared<T, L, Y>,
     quota: &Quota<L>,
     cx: &mut Context<'_>,
-    sink: &mut impl Sink<T, L>,
+    collector: &mut impl Collector<T, L>,
   ) -> Poll<Result<NonZeroUsize, RecvManyError>> {
     if !quota.admits_any() {
       return Poll::Ready(Err(RecvManyError::EmptyQuota));
@@ -1187,7 +1219,7 @@ impl<L: Lane> Arrival<L> {
       armed: true,
     };
     let polled = loop {
-      let took = shared.take(quota, sink, &mut granted);
+      let took = shared.take(quota, collector, &mut granted);
       unwind.spent = false;
       let arrival = &mut *unwind.arrival;
       match took {
@@ -1221,7 +1253,7 @@ impl<L: Lane> Arrival<L> {
   }
 
   /// The receive is dropped: it leaves every line, passing on what it was notified of.
-  fn drop_wait<T, Y: Policy<L>>(&mut self, shared: &Shared<T, L, Y>) {
+  pub(crate) fn drop_wait<T, Y: Policy<L>>(&mut self, shared: &Shared<T, L, Y>) {
     let mut wakes = Wakes::new();
     self.leave(shared, false, &mut wakes);
     wakes.finish();

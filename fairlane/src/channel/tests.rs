@@ -263,13 +263,13 @@ fn disconnect_drains_both_drains_though_a_destructor_panics() {
   assert_eq!(tx.snapshot().received(Three::C), 2);
 }
 
-/// A sink with room for a set number of items: a batch's `Vec` that cannot grow.
+/// A collector with room for a set number of items: a batch's `Vec` that cannot grow.
 struct Cramped<L: Lane> {
   items: Vec<crate::Received<u32, L>>,
   room: usize,
 }
 
-impl<L: Lane> crate::receiver::Sink<u32, L> for Cramped<L> {
+impl<L: Lane> crate::receiver::Collector<u32, L> for Cramped<L> {
   fn room(&mut self) -> bool {
     self.items.len() < self.room
   }
@@ -279,11 +279,11 @@ impl<L: Lane> crate::receiver::Sink<u32, L> for Cramped<L> {
   }
 }
 
-/// A batch whose sink has no room left stops before it takes another item: every item it took is
-/// the sink's, the rest stay queued, and every room it took is given back, to a waiting reserve
-/// first.
+/// A batch whose collector has no room left stops before it takes another item: every item it took
+/// is the collector's, the rest stay queued, and every room it took is given back, to a waiting
+/// reserve first.
 #[test]
-fn a_batch_stops_where_its_sink_has_no_room() {
+fn a_batch_stops_where_its_collector_has_no_room() {
   use crate::{receiver::Took, testing::Three};
 
   let (tx, _rx) = bounded::<u32>(cap(2)).unwrap();
@@ -292,15 +292,15 @@ fn a_batch_stops_where_its_sink_has_no_room() {
   let (probe, waker) = Probe::new();
   let mut waiting = tx.reserve(Single);
   assert!(poll_with(&mut waiting, &waker).is_pending());
-  let mut sink = Cramped {
+  let mut collector = Cramped {
     items: Vec::new(),
     room: 1,
   };
   assert!(matches!(
-    tx.shared().take(&Quota::up_to(8), &mut sink, &mut Staged::new()),
+    tx.shared().take(&Quota::up_to(8), &mut collector, &mut Staged::new()),
     Took::Items(held) if held.get() == 1
   ));
-  assert_eq!(sink.items.len(), 1);
+  assert_eq!(collector.items.len(), 1);
   assert_eq!(
     tx.snapshot().queued(Single),
     1,
@@ -316,12 +316,12 @@ fn a_batch_stops_where_its_sink_has_no_room() {
   for item in 0..3 {
     tx.try_send(Three::B, item).unwrap();
   }
-  let mut sink = Cramped {
+  let mut collector = Cramped {
     items: Vec::new(),
     room: 2,
   };
   assert!(matches!(
-    tx.shared().take(&Quota::up_to(8), &mut sink, &mut Staged::new()),
+    tx.shared().take(&Quota::up_to(8), &mut collector, &mut Staged::new()),
     Took::Items(held) if held.get() == 2
   ));
   let snapshot = tx.snapshot();
@@ -468,10 +468,10 @@ fn a_batch_wakes_every_reserve_it_grants() {
   }
 }
 
-/// A sink that can make no room at all: it panics when asked, as a `Vec` at its limit does.
+/// A collector that can make no room at all: it panics when asked, as a `Vec` at its limit does.
 struct NoRoom;
 
-impl<L: Lane> crate::receiver::Sink<u32, L> for NoRoom {
+impl<L: Lane> crate::receiver::Collector<u32, L> for NoRoom {
   fn room(&mut self) -> bool {
     panic!("no room");
   }
@@ -481,9 +481,9 @@ impl<L: Lane> crate::receiver::Sink<u32, L> for NoRoom {
   }
 }
 
-/// A receive of an empty or ended lane asks its sink for no room: it answers empty, or ended.
+/// A receive of an empty or ended lane asks its collector for no room: it answers empty, or ended.
 #[test]
-fn an_empty_lane_asks_its_sink_for_no_room() {
+fn an_empty_lane_asks_its_collector_for_no_room() {
   use crate::{receiver::Took, testing::Three};
 
   let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();

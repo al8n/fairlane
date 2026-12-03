@@ -1,0 +1,20 @@
+diff --git a/fairlane/src/stream.rs b/fairlane/src/stream.rs
+index 8b3a2a7..65b4ecb 100644
+--- a/fairlane/src/stream.rs
++++ b/fairlane/src/stream.rs
+@@ -119,15 +119,6 @@ impl<T, L: Lane, Y: Policy<L>> FusedStream for RecvStream<T, L, Y> {
+   }
+ }
+ 
+-impl<T, L: Lane, Y: Policy<L>> Drop for RecvStream<T, L, Y> {
+-  /// A pending stream leaves every line, and gives a notice it held again in its lane, as a
+-  /// dropped `recv` does. Its receiver goes after.
+-  #[inline]
+-  fn drop(&mut self) {
+-    self.wait.drop_wait(self.receiver.shared());
+-  }
+-}
+-
+ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for RecvStream<T, L, Y> {
+   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+     f.debug_struct("RecvStream")

@@ -556,3 +556,17 @@ fn a_lane_that_panics_gives_the_room_back_before_the_message_drops() {
   );
   assert_eq!(tx.snapshot().remaining(Single), 1);
 }
+
+/// A route whose lane is closed reads as a send whose lane is closed: `RouteError::Closed`'s
+/// `Display` is `SendError`'s, which says the lane.
+#[test]
+fn a_closed_route_reads_as_a_closed_send() {
+  assert_eq!(
+    RouteError::Closed(()).to_string(),
+    SendError(()).to_string()
+  );
+  assert_eq!(
+    RouteError::WrongLane(()).to_string(),
+    "the message names another lane than the permit's"
+  );
+}

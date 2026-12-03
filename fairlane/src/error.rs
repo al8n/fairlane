@@ -130,7 +130,7 @@ impl<T> fmt::Display for RouteError<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::WrongLane(_) => f.write_str("the message names another lane than the permit's"),
-      Self::Closed(_) => f.write_str("sending on a closed channel"),
+      Self::Closed(_) => fmt::Display::fmt(&SendError(()), f),
     }
   }
 }
