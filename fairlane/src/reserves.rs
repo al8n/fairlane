@@ -278,6 +278,13 @@ impl Reserves {
   pub(crate) fn dispatch(&self, wakes: &mut Wakes) {
     waiters::dispatch(&self.line, wakes);
   }
+
+  /// Holds the line's lock, as a close paused inside it does: how a test stands a reserve beside
+  /// a closer that has not let the lock go.
+  #[cfg(test)]
+  pub(crate) fn hold(&self) -> crate::sync::MutexGuard<'_, Waiters> {
+    lock(&self.line)
+  }
 }
 
 #[inline]

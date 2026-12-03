@@ -1,5 +1,10 @@
 //! Laws of a lane's close: one instant for every door.
 
+use std::{
+  thread,
+  time::{Duration, Instant},
+};
+
 use super::*;
 use crate::{
   Strict,
@@ -121,4 +126,57 @@ fn a_channel_whose_lanes_all_close_alone_wakes_its_closed_futures() {
   );
   assert_eq!(poll_with(&mut closed, &waker), Poll::Ready(()));
   assert!(!tx.close(), "its lanes closed the channel: no call did");
+}
+
+/// Runs `door` on another thread while this one stands as a closer paused inside the reserve
+/// line's lock, its seal already set. Answers what the door answered, and whether it was still
+/// waiting five seconds on: for the lock, which a reserve that read the seal has no need of.
+fn beside_a_paused_closer(door: fn(&Sender<u32>) -> bool) -> (bool, bool) {
+  let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+  let state = tx.shared().lane_at(0);
+  let _sealed = state.reserves.close(&state.remaining);
+  thread::scope(|scope| {
+    // This thread is the closer: its seal is set, and it has not let the line's lock go.
+    let held = state.reserves.hold();
+    let running = scope.spawn(|| door(&tx));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !running.is_finished() && Instant::now() < deadline {
+      thread::sleep(Duration::from_millis(1));
+    }
+    let waited = !running.is_finished();
+    // Let go, so that a door that did wait can end, and the scope can join it.
+    drop(held);
+    (running.join().unwrap(), waited)
+  })
+}
+
+/// A close paused inside the reserve line's lock, its seal already set. A reserve that never
+/// waits reads the seal, and answers `Closed` with no need of that lock: it does not wait for the
+/// closer. On real threads, under a timeout.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_reserve_told_closed_does_not_wait_for_a_paused_closer() {
+  let (closed, waited) =
+    beside_a_paused_closer(|tx| matches!(tx.try_reserve(Single), Err(TryReserveError::Closed)));
+  assert!(
+    !waited,
+    "a reserve that read the seal waited for the line's lock"
+  );
+  assert!(closed);
+}
+
+/// The same for the first poll of a reserve that would wait.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_reserve_first_polled_closed_does_not_wait_for_a_paused_closer() {
+  let (closed, waited) = beside_a_paused_closer(|tx| {
+    let (_, waker) = Probe::new();
+    let mut waiting = tx.reserve(Single);
+    matches!(poll_with(&mut waiting, &waker), Poll::Ready(Err(Closed)))
+  });
+  assert!(
+    !waited,
+    "a reserve that read the seal waited for the line's lock"
+  );
+  assert!(closed);
 }
