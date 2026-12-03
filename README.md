@@ -38,8 +38,14 @@ class with its own queue and its own bound, so a full lane never holds a sender 
   each item, with an optional limit per lane and a range of lanes it admits.
 - **Every wait has three forms:** awaited (`send`, `reserve`, `recv`, `recv_many`), blocking
   (`send_blocking`, …), and one that never waits (`try_send`, …). Any runtime will do, or none.
+- **A wait can end at a limit:** awaited, until a future you give completes
+  (`send_until`, …); blocking, at a timeout or a deadline (`send_timeout_blocking`, …). A send
+  that gives up hands its item back.
 - **Two steps where they help.** `reserve` waits for room and hands back a permit; the item is
   built and committed only once the room is there.
+- **Handles you can count and weaken:** `sender_count`, `receiver_count`, `same_channel`, and a
+  `WeakSender` that does not hold the channel open.
+- **A `Stream` and two `Sink`s,** behind the `futures-core` and `futures-sink` features.
 
 ## Installation
 
@@ -147,6 +153,81 @@ async fn consume(rx: Receiver<u64>) -> u64 {
 Each received item carries its lane and its ordinal, its place in that lane: 0, 1, 2 and on, with
 no gap.
 
+## Waiting with a limit
+
+Five doors that wait have a form with a limit, in both shapes:
+
+| Door | Awaited, until the future `limit` completes | Blocking, with a time limit | Its error |
+| --- | --- | --- | --- |
+| `reserve` | `reserve_until(lane, limit)` | `reserve_timeout_blocking`, `reserve_deadline_blocking` | `ReserveTimeoutError` |
+| `send` | `send_until(lane, item, limit)` | `send_timeout_blocking`, `send_deadline_blocking` | `SendTimeoutError<T>` |
+| `route` | `route_until(msg, limit)` | `route_timeout_blocking`, `route_deadline_blocking` | `SendTimeoutError<T>` |
+| `recv` | `recv_until(limit)` | `recv_timeout_blocking`, `recv_deadline_blocking` | `RecvTimeoutError` |
+| `recv_many` | `recv_many_until(into, quota, limit)` | `recv_many_timeout_blocking`, `recv_many_deadline_blocking` | `RecvManyTimeoutError` |
+
+Each answers what its door answers, or `Timeout`, and a send's `Timeout` carries its item back. The
+wait is looked at before the limit, so a grant, an item or a close that comes with the limit wins;
+a wait that gives up leaves its line as a dropped one does, and no unit or notice is lost. A limit
+that has come already, or a zero timeout, makes the door its `try_` form, answering `Timeout` where
+that finds no room or no item; a timeout too large to add to now is no limit.
+
+The limit of an awaited door is any future, so the clock is your runtime's, and fairlane names
+none:
+
+```rust
+use core::future::Future;
+
+use fairlane::{SendTimeoutError, Single};
+
+/// Sends `job`, or hands it back where the lane is closed or `limit` completes first. With tokio,
+/// `limit` is `pin!(tokio::time::sleep(d))`: `Sleep` is not `Unpin`.
+async fn send_or_shed(
+  tx: &fairlane::Sender<String>,
+  job: String,
+  limit: impl Future + Unpin,
+) -> Option<String> {
+  match tx.send_until(Single, job, limit).await {
+    Ok(()) => None,
+    Err(SendTimeoutError::Timeout(job) | SendTimeoutError::Closed(job)) => Some(job),
+  }
+}
+```
+
+A limit that has not completed can bound the next door too, given by `limit.as_mut()`; one given
+to a second door after it completed must answer `Ready` again, as tokio's `Sleep` does.
+
+## Handles
+
+- **`sender_count` and `receiver_count`** are one reading each, true at one instant during the
+  call. Never decide liveness by a count: `is_closed`, `closed()` and a send's answer are the doors
+  for that. The senders counted include those held by an `OwnedPermit`, by a pending
+  `reserve_owned`, and by a sink until its `poll_close`.
+- **`same_channel`** tells whether two senders, or two receivers, are of one channel: an identity,
+  true for as long as both live.
+- **`tx.downgrade()`** gives a `WeakSender`, which is not counted as a sender and does not hold the
+  channel open: the channel closes when its last `Sender` goes, whatever weak senders exist.
+  `upgrade()` gives a `Sender` while one is alive, and `None` once the last has gone, for ever
+  after.
+
+## Streams and sinks
+
+Three adapters, each owning its handle and giving it back by reference with `get_ref`:
+
+- **`rx.into_stream()`** (`futures-core`): a `RecvStream`, which is `recv` again and again, and
+  ends once every lane is closed and empty.
+- **`tx.into_sink(lane)`** (`futures-sink`): a `LaneSink`, whose `poll_ready` reserves one unit of
+  room in its lane and whose `start_send` commits through it.
+- **`tx.into_routed_sink()`** (`futures-sink`): a `RoutedSink`, which sends each message to the
+  lane it names, holding one message at most while that lane is full.
+
+A sink's `poll_close` lets go of its own sender. It does not close the channel, which closes where
+that sender was the last.
+
+**Cancel safety.** Every awaited door's documentation says what its future leaves behind when it is
+dropped while it waits, as the loser of a `select!` is: no unit and no notice is lost, and only a
+send's item goes with its future, which you keep by reserving first or by giving the other branch
+to `send_until` as its limit.
+
 ## Policies
 
 | Policy | A lane is owed service |
@@ -162,15 +243,16 @@ a view of the waiting lanes and names the one owed, or none.
 
 ## Wakers, policies and items
 
-A channel runs four kinds of your code while it works: the `Waker`s of the tasks that wait on it,
-its `Policy`, a routed message's `lane`, and the destructors of its items. It has no executor of its
-own, so all of it runs on the thread of the call that set it off.
+A channel runs five kinds of your code while it works: the `Waker`s of the tasks that wait on it,
+its `Policy`, a routed message's `lane`, the limit given to an `_until` door, and the destructors of
+its items. It has no executor of its own, so all of it runs on the thread of the call that set it
+off.
 
 - **A `Waker` must not panic, must not block on the channel or wait for another party's progress
   through it, and must not call a fairlane channel operation,** from `wake`, `wake_by_ref`, `clone`
-  or `drop`: no send, receive or close, and no drop of a fairlane handle or future. A wake should
-  be prompt and only schedule its task, as executors expect. A channel runs every waker outside its
-  locks, once the state changes the wake stands for are made.
+  or `drop`: no send, receive or close, and no drop of a fairlane handle, permit, future, stream or
+  sink. A wake should be prompt and only schedule its task, as executors expect. A channel runs
+  every waker outside its locks, once the state changes the wake stands for are made.
   - Fairlane's own waker, for its blocking calls, is std's `Thread::unpark`. On some targets
     (Windows 7's keyed events, the pthread parker) an unpark waits for the parked thread to reach
     its wait.
@@ -180,7 +262,8 @@ own, so all of it runs on the thread of the call that set it off.
   waiting receive, and a receive holds at most one. One woken and left unpolled keeps its notice,
   so it can hold back other receives of the same lanes until it is polled or dropped. It delays
   them; it never loses an item or a unit of capacity. The blocking calls poll as soon as they are
-  woken, so they keep this by themselves.
+  woken, so they keep this by themselves. A `RecvStream` is a receive that stays, and the same holds
+  of it.
 - **A `Policy` must not block, and must not call any channel operation, on any channel.** Its
   `stamp` and `owed`, and the clock they read, run while a channel holds its choice lock, or while
   a send holds room it has not committed. A call into a channel there may deadlock, as any callback
@@ -189,6 +272,11 @@ own, so all of it runs on the thread of the call that set it off.
   panics with the cause.
 - **A routed message's `lane` must not block, and must not call into fairlane.** It runs once at a
   routed door's entry, and inside a permit's `route`, while that permit holds its unit.
+- **A limit must not block, and must not call into the channel it limits.** The future given to an
+  `_until` door is polled inside that door's poll, while its wait holds a place in line. A limit
+  that panics unwinds out of the poll, and the door's future leaves its line when it is dropped.
+  Given to a second door after it has completed, it must answer `Ready` again: fairlane cannot tell
+  that it completed in an earlier door.
 - **An item's `Drop` must not block on anyone who waits on the same channel.** A disconnect drops
   the items it lets go, and a refund can run beside an item's drop; a destructor that waits for a
   sender or a receiver of the channel may deadlock. A close runs the wakes it resolves before the
@@ -203,9 +291,11 @@ own, so all of it runs on the thread of the call that set it off.
 lost. Others are not promised a prompt wake: a notification or a grant given to a task whose waker
 panicked stays with that task's future until the future is polled or dropped. A panic unwinds out of
 the call that ran the code. The value that call was handing back on that thread may be dropped by
-the unwind: the item of a single receive (`recv`, `try_recv`, `recv_blocking`), or a send's item,
-which it was given by value. A batched receive keeps every item it took in its `Vec`. The panic is
-not swallowed: that would hide a bug in the executor or the policy.
+the unwind: the item of a single receive (`try_recv`, `recv` in each of its forms, and a stream's),
+or a send's item, which it was given by value. A send with a limit joins them: where a waker panics
+as it gives up, the item it was handing back goes with the unwind. A batched receive keeps every
+item it took in its `Vec`. The panic is not swallowed: that would hide a bug in the executor or the
+policy.
 
 **Fairlane allocates as std does.** During a call, an allocation failure aborts the process, as
 `Vec::push` does. At construction, a capacity that cannot be laid out or allocated is refused as
@@ -218,6 +308,8 @@ not swallowed: that would hide a bug in the executor or the policy.
 | `derive` | no | `#[derive(Lane)]` and `#[derive(Routed)]`, each re-exported beside its trait. Identifiers beginning with `__fairlane` are reserved for them, and `#[derive(Routed)]` refuses a type parameter named like the message, and a const parameter named like its lane enum. Each reports, in one pass, a refusal for every word it can read; a refused word may hide the checks that depend on it; they read words in their own attributes alone; and an input that syn cannot parse gets syn's own error. They support editions 2018 and later, and stable Rust's syntax. Their code reaches `core` by its absolute path: a crate that renames `core` in its extern prelude, or shadows a built-in attribute they write (`derive`, `inline`, `doc`, `automatically_derived` or a lint level), is outside their contract. Neither overrides a lint, so a crate's `forbid` holds over their code |
 | `serde` | no | `Serialize` and `Deserialize` for `LaneOptions`, `Options` and `PerLane`: a map keyed by each lane's name, every lane required |
 | `either` | no | `Policy` for `either::Either`: one policy of two, chosen at run time |
+| `futures-core` | no | `Stream` for a receiver: `Receiver::into_stream`, and `fairlane::stream::RecvStream` |
+| `futures-sink` | no | `Sink` for a sender: `Sender::into_sink`, `Sender::into_routed_sink`, and `fairlane::sink` |
 | `test-util` | no | `ManualClock`, a clock a test sets |
 
 The crate needs the standard library: it parks threads. It needs 64-bit atomics. Rust 1.85 is the

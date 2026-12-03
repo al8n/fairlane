@@ -136,5 +136,9 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack
-      - name: cargo hack test --feature-powerset
-        run: cargo hack test --workspace --feature-powerset --exclude-features loom --keep-going
+      # Every set of at most two features: of the six beside `loom`, 22 sets where the powerset has
+      # 64. The step below runs them all together.
+      - name: cargo hack test --feature-powerset --depth 2
+        run: cargo hack test --workspace --feature-powerset --depth 2 --exclude-features loom --keep-going
+      - name: cargo test --all-features
+        run: cargo test --workspace --all-features
