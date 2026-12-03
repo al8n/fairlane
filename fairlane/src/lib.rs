@@ -11,7 +11,8 @@
          it, or call into a channel; a receive that is woken must be polled promptly, or dropped, \
          since one left unpolled keeps its notice and can delay the others, though it loses no \
          item and no unit; a `Policy` must not block or call into any channel; a routed \
-         message's `lane` must not block or call into fairlane; an item's `Drop` must not block \
+         message's `lane` must not block or call into fairlane; the limit given to an `_until` \
+         door must not block or call into the channel it limits; an item's `Drop` must not block \
          on anyone who waits on the same channel. The last receiver drops the queued items as a \
          `Vec` does: if an item's destructor panics, the rest are still dropped and their room \
          given back while it unwinds, and a second panic aborts the process. Fairlane allocates \

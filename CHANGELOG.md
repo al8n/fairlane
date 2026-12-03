@@ -19,3 +19,13 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   - `recv_many` with a `Quota`: a limit, a limit per lane, and a range of lanes.
   - Every wait awaited, blocking, or not at all; permits, borrowed and owned; per-lane ordinals; a
     `Snapshot` of the queues.
+  - A wait with a limit: `reserve`, `send`, `route`, `recv` and `recv_many` each with an `_until`
+    form, which gives up when a future completes, and `_timeout_blocking` and `_deadline_blocking`
+    forms. A send that gives up hands its item back. Their errors are `ReserveTimeoutError`,
+    `SendTimeoutError`, `RecvTimeoutError` and `RecvManyTimeoutError`.
+  - `WeakSender`, from `Sender::downgrade`, and each handle's `sender_count`, `receiver_count` and
+    `same_channel`.
+  - `Receiver::into_stream`, a `Stream`, behind `futures-core`; and `Sender::into_sink` and
+    `Sender::into_routed_sink`, two `Sink`s, behind `futures-sink`.
+  - Each awaited door's documentation says what its future leaves behind when it is dropped while
+    it waits, as the loser of a `select!` is.
