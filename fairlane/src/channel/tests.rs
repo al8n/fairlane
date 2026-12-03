@@ -582,6 +582,7 @@ mod differential;
 mod differential_lanes;
 mod handles;
 mod lanes;
+mod limit;
 mod linearizability;
 mod routed;
 mod stress;

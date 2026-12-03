@@ -1,13 +1,16 @@
 use core::{
   fmt,
   future::Future,
+  mem,
   pin::Pin,
   task::{Context, Poll},
 };
 
 use crate::{
   channel::Shared,
-  error::{Closed, SendError, TryReserveError, TrySendError},
+  error::{
+    Closed, ReserveTimeoutError, SendError, SendTimeoutError, TryReserveError, TrySendError,
+  },
   lane::{Lane, Single},
   park::park_on,
   permit::{OwnedPermit, Permit},
@@ -111,6 +114,63 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
     }
   }
 
+  /// [`reserve`](Self::reserve), until the future `limit` completes: a [`Permit`], or
+  /// [`Timeout`](ReserveTimeoutError::Timeout) where the limit comes first.
+  ///
+  /// It tries once, then looks at the limit, and only then joins the line: with room it answers at
+  /// once, and with a limit that has come already it answers `Timeout` and joins no line. Once in
+  /// line, each poll looks at the wait before the limit, so a grant or a close that comes in the
+  /// same poll as the limit wins. Where the limit comes first, the wait leaves its line, and a
+  /// grant that came after its last poll goes to the next reserve.
+  ///
+  /// # Errors
+  ///
+  /// [`ReserveTimeoutError::Timeout`] where the limit completes first, and
+  /// [`ReserveTimeoutError::Closed`] once the lane is closed.
+  ///
+  /// # The limit
+  ///
+  /// `limit` is any future: this door waits until the future `limit` completes, and no longer. Its
+  /// output is dropped. It must be `Unpin`; pin a timer that is not, as in `pin!(sleep(d))`.
+  ///
+  /// The door polls `limit` only until it completes, and never after the door has answered. A
+  /// limit that has not completed can be given to the next door, by `limit.as_mut()` or
+  /// `&mut limit`.
+  ///
+  /// **A limit that is given to a second door after it has completed must answer `Ready` again.**
+  /// tokio's `Sleep` and futures-timer's `Delay` do. async-io's `Timer` does not: once it has fired
+  /// it answers `Pending` for ever and registers no waker, so the second door would wait with no
+  /// limit at all. Give each door its own `Timer::at(deadline)` there. `core::future::ready`
+  /// panics at a second poll, and a `fuse()`d future answers `Pending` for ever.
+  ///
+  /// The limit is polled inside this door's poll, while the wait holds its place in line. It must
+  /// not block, and must not call into the channel it limits.
+  ///
+  /// # Cancel safety
+  ///
+  /// Dropping the future while it waits leaves its line. A grant it held passes to the next
+  /// reserve in line, so no unit is lost. It loses its place: a reserve made again joins at the
+  /// back.
+  ///
+  /// # Panics
+  ///
+  /// A limit that panics unwinds out of the poll. The door's future still holds its wait, and
+  /// leaves its line when it is dropped.
+  #[inline]
+  pub fn reserve_until<F: Future + Unpin>(
+    &self,
+    lane: L,
+    limit: F,
+  ) -> ReserveUntil<'_, T, L, Y, F> {
+    ReserveUntil {
+      sender: self,
+      index: self.shared.resolve(lane),
+      lane,
+      stage: Stage::Start(()),
+      limit,
+    }
+  }
+
   /// [`reserve`](Self::reserve), for a permit that owns its channel: an [`OwnedPermit`].
   #[inline]
   pub fn reserve_owned(&self, lane: L) -> ReserveOwned<T, L, Y> {
@@ -181,6 +241,113 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
         reserve: self.reserve_at(index, lane),
         item: Some(item),
       }),
+    }
+  }
+
+  /// [`send`](Self::send), until the future `limit` completes: the item is committed, or handed
+  /// back in [`Timeout`](SendTimeoutError::Timeout) where the limit comes first.
+  ///
+  /// It waits as [`reserve_until`](Self::reserve_until) does, then sends through the permit, and
+  /// keeps the item in its future meanwhile: where the limit comes first, it takes the item out of
+  /// its wait before it drops the wait, and the error carries the item.
+  ///
+  /// On a channel of routed messages, the lane given is used as it is: the message's own lane is
+  /// not read.
+  ///
+  /// The limit here is complete already, as no timer is, and the door is polled once by hand. It
+  /// tries, finds the lane full, and hands the item back:
+  ///
+  /// ```
+  /// use core::{
+  ///   future::{Future, ready},
+  ///   num::NonZeroUsize,
+  ///   pin::pin,
+  ///   task::{Context, Poll, Waker},
+  /// };
+  ///
+  /// use fairlane::{SendTimeoutError, Single};
+  ///
+  /// let (tx, _rx) = fairlane::bounded::<&str>(NonZeroUsize::MIN)?;
+  /// tx.try_send(Single, "first").unwrap();
+  /// let sending = pin!(tx.send_until(Single, "second", ready(())));
+  /// assert!(matches!(
+  ///   sending.poll(&mut Context::from_waker(Waker::noop())),
+  ///   Poll::Ready(Err(SendTimeoutError::Timeout("second")))
+  /// ));
+  /// # Ok::<(), fairlane::Malformed>(())
+  /// ```
+  ///
+  /// A runtime's timer is the limit: the door takes the caller's clock, and names no runtime.
+  ///
+  /// ```
+  /// use core::future::Future;
+  ///
+  /// use fairlane::Single;
+  ///
+  /// /// Sends `job`, or hands it back once `limit` completes. With tokio:
+  /// /// `send_or_shed(&tx, job, pin!(tokio::time::sleep(d)))`, as `Sleep` is not `Unpin`.
+  /// async fn send_or_shed<F: Future + Unpin>(
+  ///   tx: &fairlane::Sender<String>,
+  ///   job: String,
+  ///   limit: F,
+  /// ) -> Option<String> {
+  ///   tx.send_until(Single, job, limit)
+  ///     .await
+  ///     .err()
+  ///     .map(|error| error.into_inner())
+  /// }
+  /// ```
+  ///
+  /// # Errors
+  ///
+  /// [`SendTimeoutError::Timeout`] where the limit completes first, and
+  /// [`SendTimeoutError::Closed`] once the lane is closed: each with the item.
+  ///
+  /// # The limit
+  ///
+  /// `limit` is any future: this door waits until the future `limit` completes, and no longer. Its
+  /// output is dropped. It must be `Unpin`; pin a timer that is not, as in `pin!(sleep(d))`.
+  ///
+  /// The door polls `limit` only until it completes, and never after the door has answered. A
+  /// limit that has not completed can be given to the next door, by `limit.as_mut()` or
+  /// `&mut limit`.
+  ///
+  /// **A limit that is given to a second door after it has completed must answer `Ready` again.**
+  /// tokio's `Sleep` and futures-timer's `Delay` do. async-io's `Timer` does not: once it has fired
+  /// it answers `Pending` for ever and registers no waker, so the second door would wait with no
+  /// limit at all. Give each door its own `Timer::at(deadline)` there. `core::future::ready`
+  /// panics at a second poll, and a `fuse()`d future answers `Pending` for ever.
+  ///
+  /// The limit is polled inside this door's poll, while the wait holds its place in line. It must
+  /// not block, and must not call into the channel it limits.
+  ///
+  /// # Cancel safety
+  ///
+  /// Dropping the future while it waits leaves its line, as a dropped reserve does: a grant it
+  /// held passes to the next reserve in line, and it loses its place. **The item is dropped with
+  /// the future.** To keep it in a `select!`, [`reserve`](Self::reserve) first, then send through
+  /// the permit, whose [`send`](Permit::send) never waits for capacity; or give the other branch
+  /// to this door as its limit, which hands the item back.
+  ///
+  /// # Panics
+  ///
+  /// As [`send`](Self::send). A limit that panics unwinds out of the poll; the item stays in the
+  /// door's future, which leaves its line when it is dropped. Where the limit comes first and a
+  /// waker that the wait's drop runs panics, the panic unwinds out of the poll, and the item goes
+  /// with it.
+  #[inline]
+  pub fn send_until<F: Future + Unpin>(
+    &self,
+    lane: L,
+    item: T,
+    limit: F,
+  ) -> SendingUntil<'_, T, L, Y, F> {
+    SendingUntil {
+      sender: self,
+      index: self.shared.resolve(lane),
+      lane,
+      stage: Stage::Start(item),
+      limit,
     }
   }
 
@@ -401,6 +568,50 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   pub fn route_blocking(&self, msg: T) -> Result<(), SendError<T>> {
     let lane = <T as Routed>::lane(&msg);
     self.send_blocking(lane, msg)
+  }
+
+  /// [`send_until`](Self::send_until), to the lane `msg` names, until the future `limit`
+  /// completes. The lane is read once, here, before the first try: a wait after it is for room in
+  /// the same lane.
+  ///
+  /// # Errors
+  ///
+  /// As [`send_until`](Self::send_until): [`SendTimeoutError::Timeout`] where the limit completes
+  /// first, and [`SendTimeoutError::Closed`] once the message's lane is closed, each with the
+  /// message.
+  ///
+  /// # The limit
+  ///
+  /// `limit` is any future: this door waits until the future `limit` completes, and no longer. Its
+  /// output is dropped. It must be `Unpin`; pin a timer that is not, as in `pin!(sleep(d))`.
+  ///
+  /// The door polls `limit` only until it completes, and never after the door has answered. A
+  /// limit that has not completed can be given to the next door, by `limit.as_mut()` or
+  /// `&mut limit`.
+  ///
+  /// **A limit that is given to a second door after it has completed must answer `Ready` again.**
+  /// tokio's `Sleep` and futures-timer's `Delay` do. async-io's `Timer` does not: once it has fired
+  /// it answers `Pending` for ever and registers no waker, so the second door would wait with no
+  /// limit at all. Give each door its own `Timer::at(deadline)` there. `core::future::ready`
+  /// panics at a second poll, and a `fuse()`d future answers `Pending` for ever.
+  ///
+  /// The limit is polled inside this door's poll, while the wait holds its place in line. It must
+  /// not block, and must not call into the channel it limits.
+  ///
+  /// # Cancel safety
+  ///
+  /// As [`send_until`](Self::send_until)'s: the wait leaves its line, and **the message is
+  /// dropped with the future.**
+  ///
+  /// # Panics
+  ///
+  /// Where `msg`'s [`lane`](Routed::lane) panics, the panic unwinds out of this call before any
+  /// room is taken, and the message goes with it. Otherwise as
+  /// [`send_until`](Self::send_until).
+  #[inline]
+  pub fn route_until<F: Future + Unpin>(&self, msg: T, limit: F) -> SendingUntil<'_, T, L, Y, F> {
+    let lane = <T as Routed>::lane(&msg);
+    self.send_until(lane, msg, limit)
   }
 }
 
@@ -648,10 +859,229 @@ impl<T, L: Lane, Y: Policy<L>> Future for Sending<'_, T, L, Y> {
   }
 }
 
+impl<T, L: Lane, Y: Policy<L>> Sending<'_, T, L, Y> {
+  /// The item, out of a send that is about to be dropped unsent: the drop would drop it.
+  /// [`SendingUntil`] takes it so where its limit comes first. `None` once sent.
+  #[inline]
+  pub(crate) fn take_item(&mut self) -> Option<T> {
+    self.item.take()
+  }
+}
+
 impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Sending<'_, T, L, Y> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Sending")
       .field("lane", &self.reserve.lane)
+      .finish_non_exhaustive()
+  }
+}
+
+/// Where a door with a limit is: before its first poll, with what its try takes; waiting, in its
+/// door's own future, which joins nothing until it is polled; or answered, with nothing.
+///
+/// The wait is the door's own future, untouched, so a door with a limit reaches no line but
+/// through it and the `try_` door. Dropping it is the leave that every dropped wait runs.
+pub(crate) enum Stage<S, W> {
+  /// Not polled yet.
+  Start(S),
+  /// The door's own future, made by the first poll.
+  Waiting(W),
+  /// The door has answered: polled again, it answers `Pending`, and polls no limit.
+  Answered,
+}
+
+/// The future of [`Sender::reserve_until`]: a [`Permit`], or why not.
+#[must_use = "a future does nothing unless polled"]
+pub struct ReserveUntil<'a, T, L: Lane, Y: Policy<L>, F> {
+  sender: &'a Sender<T, L, Y>,
+  /// As [`Reserve`]'s: resolved once by the door.
+  index: usize,
+  lane: L,
+  stage: Stage<(), Reserve<'a, T, L, Y>>,
+  limit: F,
+}
+
+/// The wait is `Unpin`, and so is the limit.
+impl<T, L: Lane, Y: Policy<L>, F: Unpin> Unpin for ReserveUntil<'_, T, L, Y, F> {}
+
+impl<'a, T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for ReserveUntil<'a, T, L, Y, F> {
+  type Output = Result<Permit<'a, T, L, Y>, ReserveTimeoutError>;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let this = self.get_mut();
+    match this.stage {
+      // The first poll: the `try_` door, then the limit, and only then the wait, which joins the
+      // line.
+      Stage::Start(_) => {
+        if let Some(answer) = this.try_once() {
+          return Poll::Ready(answer);
+        }
+        if Pin::new(&mut this.limit).poll(cx).is_ready() {
+          return this.give_up();
+        }
+        this.wait(cx)
+      }
+      // Every later poll: the wait, then the limit.
+      Stage::Waiting(_) => {
+        let polled = this.wait(cx);
+        if polled.is_pending() && Pin::new(&mut this.limit).poll(cx).is_ready() {
+          return this.give_up();
+        }
+        polled
+      }
+      Stage::Answered => Poll::Pending,
+    }
+  }
+}
+
+impl<'a, T, L: Lane, Y: Policy<L>, F> ReserveUntil<'a, T, L, Y, F> {
+  /// The `try_` door, once: its answer, or the door's own wait, made and not yet polled.
+  fn try_once(&mut self) -> Option<Result<Permit<'a, T, L, Y>, ReserveTimeoutError>> {
+    match self.sender.try_reserve_at(self.index, self.lane) {
+      Ok(permit) => {
+        self.stage = Stage::Answered;
+        Some(Ok(permit))
+      }
+      Err(TryReserveError::Closed) => {
+        self.stage = Stage::Answered;
+        Some(Err(ReserveTimeoutError::Closed))
+      }
+      Err(TryReserveError::Full) => {
+        self.stage = Stage::Waiting(self.sender.reserve_at(self.index, self.lane));
+        None
+      }
+    }
+  }
+
+  /// Polls the door's own wait, which answers for the door where it ends.
+  fn wait(
+    &mut self,
+    cx: &mut Context<'_>,
+  ) -> Poll<Result<Permit<'a, T, L, Y>, ReserveTimeoutError>> {
+    let Stage::Waiting(reserve) = &mut self.stage else {
+      return Poll::Pending;
+    };
+    match Pin::new(reserve).poll(cx) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(verdict) => {
+        self.stage = Stage::Answered;
+        Poll::Ready(verdict.map_err(ReserveTimeoutError::from))
+      }
+    }
+  }
+
+  /// The limit came first: the wait is dropped, which leaves its line and passes on a grant that
+  /// came after its last poll.
+  fn give_up(&mut self) -> Poll<Result<Permit<'a, T, L, Y>, ReserveTimeoutError>> {
+    self.stage = Stage::Answered;
+    Poll::Ready(Err(ReserveTimeoutError::Timeout))
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>, F> fmt::Debug for ReserveUntil<'_, T, L, Y, F> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ReserveUntil")
+      .field("lane", &self.lane)
+      .finish_non_exhaustive()
+  }
+}
+
+/// The future of [`Sender::send_until`] and [`Sender::route_until`].
+#[must_use = "a future does nothing unless polled"]
+pub struct SendingUntil<'a, T, L: Lane, Y: Policy<L>, F> {
+  sender: &'a Sender<T, L, Y>,
+  /// As [`Reserve`]'s: resolved once by the door.
+  index: usize,
+  lane: L,
+  /// The item is here before the first poll, and in the wait after it.
+  stage: Stage<T, Sending<'a, T, L, Y>>,
+  limit: F,
+}
+
+/// The item is moved, never pinned; the wait is `Unpin`, and so is the limit.
+impl<T, L: Lane, Y: Policy<L>, F: Unpin> Unpin for SendingUntil<'_, T, L, Y, F> {}
+
+impl<T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for SendingUntil<'_, T, L, Y, F> {
+  type Output = Result<(), SendTimeoutError<T>>;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let this = self.get_mut();
+    match this.stage {
+      // As `ReserveUntil`'s: the `try_` door, the limit, then the wait.
+      Stage::Start(_) => {
+        if let Some(answer) = this.try_once() {
+          return Poll::Ready(answer);
+        }
+        if Pin::new(&mut this.limit).poll(cx).is_ready() {
+          return this.give_up();
+        }
+        this.wait(cx)
+      }
+      Stage::Waiting(_) => {
+        let polled = this.wait(cx);
+        if polled.is_pending() && Pin::new(&mut this.limit).poll(cx).is_ready() {
+          return this.give_up();
+        }
+        polled
+      }
+      Stage::Answered => Poll::Pending,
+    }
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>, F> SendingUntil<'_, T, L, Y, F> {
+  /// The `try_` door, once: its answer, or the door's own wait, made and not yet polled, holding
+  /// the item.
+  fn try_once(&mut self) -> Option<Result<(), SendTimeoutError<T>>> {
+    let Stage::Start(item) = mem::replace(&mut self.stage, Stage::Answered) else {
+      return None;
+    };
+    match self.sender.try_send_at(self.index, self.lane, item) {
+      Ok(()) => Some(Ok(())),
+      Err(TrySendError::Closed(item)) => Some(Err(SendTimeoutError::Closed(item))),
+      Err(TrySendError::Full(item)) => {
+        self.stage = Stage::Waiting(Sending {
+          reserve: self.sender.reserve_at(self.index, self.lane),
+          item: Some(item),
+        });
+        None
+      }
+    }
+  }
+
+  /// Polls the door's own wait, which answers for the door where it ends.
+  fn wait(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), SendTimeoutError<T>>> {
+    let Stage::Waiting(sending) = &mut self.stage else {
+      return Poll::Pending;
+    };
+    match Pin::new(sending).poll(cx) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(verdict) => {
+        self.stage = Stage::Answered;
+        Poll::Ready(verdict.map_err(SendTimeoutError::from))
+      }
+    }
+  }
+
+  /// The limit came first: the item is taken out of the wait, and only then is the wait dropped,
+  /// which leaves its line and passes on a grant that came after its last poll.
+  fn give_up(&mut self) -> Poll<Result<(), SendTimeoutError<T>>> {
+    let Stage::Waiting(mut sending) = mem::replace(&mut self.stage, Stage::Answered) else {
+      return Poll::Pending;
+    };
+    let item = sending.take_item();
+    drop(sending);
+    match item {
+      Some(item) => Poll::Ready(Err(SendTimeoutError::Timeout(item))),
+      None => Poll::Pending,
+    }
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>, F> fmt::Debug for SendingUntil<'_, T, L, Y, F> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("SendingUntil")
+      .field("lane", &self.lane)
       .finish_non_exhaustive()
   }
 }

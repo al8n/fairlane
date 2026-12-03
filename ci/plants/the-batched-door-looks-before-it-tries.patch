@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index d8047ca..e592109 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -1164,6 +1164,9 @@ impl<T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for RecvManyUntil<'_, T
+       // The first poll: the `try_` door, which refuses an empty quota, then the limit, and only
+       // then the wait, which joins the lines.
+       Stage::Start(_) => {
++        if Pin::new(&mut this.limit).poll(cx).is_ready() {
++          return this.give_up();
++        }
+         if let Some(answer) = this.try_once() {
+           return Poll::Ready(answer);
+         }

@@ -1,0 +1,16 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+index e215eba..aec816c 100644
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -929,7 +929,10 @@ impl<'a, T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for ReserveUntil<'a
+         }
+         polled
+       }
+-      Stage::Answered => Poll::Pending,
++      Stage::Answered => {
++        let _ = Pin::new(&mut this.limit).poll(cx);
++        Poll::Pending
++      }
+     }
+   }
+ }

@@ -3,7 +3,7 @@
 use core::{
   num::NonZeroUsize,
   pin::Pin,
-  task::{Context, Poll},
+  task::{Context, Poll, Waker},
 };
 
 use loom::{
@@ -15,8 +15,11 @@ use loom::{
   thread,
 };
 
-use super::{model, model_with_branches};
-use crate::{Ended, Receiver, SendError, Sender, Single, TryReserveError, bounded, error::Closed};
+use super::{Fuse, model, model_with_branches};
+use crate::{
+  Ended, Receiver, RecvTimeoutError, ReserveTimeoutError, SendError, Sender, Single,
+  TryReserveError, bounded, error::Closed,
+};
 
 fn channel(capacity: usize) -> (Sender<u8>, Receiver<u8>) {
   bounded(NonZeroUsize::new(capacity).unwrap()).unwrap()
@@ -688,5 +691,172 @@ fn mw1_an_upgrade_racing_the_last_senders_drop() {
     } else {
       assert!(got.is_empty());
     }
+  });
+}
+
+/// A reserve with a limit racing its grant keeps the room. Capacity 1, one item queued: W waits
+/// with a fuse as its limit, and drops a permit it gets; R receives the item, which grants W; F
+/// fires the fuse. Wherever the firing lands, before W's first poll, between a poll and the sleep,
+/// or between the grant and the poll that would take it, the room comes back and no reserve is
+/// left in line.
+///
+/// Its executions run past loom's default of 1000 branches, as `ma3`'s do: three actors, the
+/// fuse's lock, and a wait that joins its line and leaves it.
+#[test]
+fn md1_a_reserve_with_a_limit_racing_its_grant_keeps_the_room() {
+  model_with_branches(20_000, || {
+    let (tx, rx) = channel(1);
+    tx.try_send(Single, 0).unwrap();
+    let fuse = Fuse::new();
+    let waiter = {
+      let (tx, limit) = (tx.clone(), fuse.clone());
+      thread::spawn(move || match block_on(tx.reserve_until(Single, limit)) {
+        Ok(permit) => drop(permit),
+        Err(error) => assert_eq!(error, ReserveTimeoutError::Timeout),
+      })
+    };
+    let receiver = thread::spawn(move || {
+      rx.recv_blocking().unwrap();
+      rx
+    });
+    let firer = thread::spawn(move || fuse.fire());
+    waiter.join().unwrap();
+    firer.join().unwrap();
+    let rx = receiver.join().unwrap();
+    assert!(tx.try_reserve(Single).is_ok(), "the room was lost");
+    assert_eq!(
+      tx.snapshot().senders_waiting(Single),
+      0,
+      "a reserve is left in line"
+    );
+    drop(rx);
+  });
+}
+
+/// A reserve that gave up passes its grant to a later waiter. Capacity 1, full: W waits with a
+/// fuse as its limit; L waits with no limit, and drops the permit it gets; R receives the item,
+/// then fires the fuse. L always returns: where W was granted and then gave up, its grant passed
+/// on to L.
+#[test]
+fn md2_a_reserve_that_gave_up_passes_its_grant_on() {
+  md2(false);
+}
+
+/// `md2`, with the fuse fired before the receive.
+#[test]
+fn md2_the_same_with_the_limit_fired_first() {
+  md2(true);
+}
+
+/// `md2`'s model: R fires the fuse before its receive where `fire_first` is set, after it else.
+/// Its branches as `md1`'s.
+fn md2(fire_first: bool) {
+  model_with_branches(20_000, move || {
+    let (tx, rx) = channel(1);
+    tx.try_send(Single, 0).unwrap();
+    let fuse = Fuse::new();
+    let waiter = {
+      let (tx, limit) = (tx.clone(), fuse.clone());
+      thread::spawn(move || {
+        if let Ok(permit) = block_on(tx.reserve_until(Single, limit)) {
+          drop(permit);
+        }
+      })
+    };
+    let later = {
+      let tx = tx.clone();
+      thread::spawn(move || drop(tx.reserve_blocking(Single).unwrap()))
+    };
+    let receiver = thread::spawn(move || {
+      if fire_first {
+        fuse.fire();
+      }
+      rx.recv_blocking().unwrap();
+      if !fire_first {
+        fuse.fire();
+      }
+      rx
+    });
+    waiter.join().unwrap();
+    later.join().unwrap();
+    drop((receiver.join().unwrap(), tx));
+  });
+}
+
+/// A waker that sets a flag: whether anyone told the receive that holds it.
+struct Flag(AtomicBool);
+
+impl std::task::Wake for Flag {
+  fn wake(self: std::sync::Arc<Self>) {
+    self.0.store(true, SeqCst);
+  }
+
+  fn wake_by_ref(self: &std::sync::Arc<Self>) {
+    self.0.store(true, SeqCst);
+  }
+}
+
+/// A receive that gave up gives its notice to the other receiver. A waits with a fuse as its
+/// limit; B is a receive polled once, with a waker that sets a flag; S commits one item, then fires
+/// the fuse. Once A and S are done, A took the item, or B took it at its one poll, or B's flag is
+/// set: no item rests beside a receive that nobody told. B is then polled to its end where the item
+/// is still queued, and the item is received exactly once.
+///
+/// Its branches as `md1`'s, with B's wait for the other two.
+#[test]
+fn md3_a_receive_that_gave_up_gives_its_notice_to_the_other() {
+  model_with_branches(20_000, || {
+    let (tx, rx) = channel(1);
+    let fuse = Fuse::new();
+    let a_took = Arc::new(AtomicBool::new(false));
+    let settled = Arc::new(AtomicBool::new(false));
+    let a = {
+      let (rx, limit, a_took) = (rx.clone(), fuse.clone(), a_took.clone());
+      thread::spawn(move || match block_on(rx.recv_until(limit)) {
+        Ok(_) => a_took.store(true, SeqCst),
+        Err(error) => assert_eq!(error, RecvTimeoutError::Timeout),
+      })
+    };
+    let b = {
+      let (rx, a_took, settled) = (rx.clone(), a_took.clone(), settled.clone());
+      thread::spawn(move || {
+        let flag = std::sync::Arc::new(Flag(AtomicBool::new(false)));
+        let waker = Waker::from(flag.clone());
+        let mut recv = rx.recv();
+        if let Poll::Ready(received) = Pin::new(&mut recv).poll(&mut Context::from_waker(&waker)) {
+          received.unwrap();
+          return 1_usize;
+        }
+        while !settled.load(SeqCst) {
+          thread::yield_now();
+        }
+        if a_took.load(SeqCst) {
+          return 0;
+        }
+        assert!(
+          flag.0.load(SeqCst),
+          "an item rests beside a receive that nobody told"
+        );
+        block_on(recv).unwrap();
+        1
+      })
+    };
+    let sender = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        tx.try_send(Single, 1).unwrap();
+        fuse.fire();
+      })
+    };
+    a.join().unwrap();
+    sender.join().unwrap();
+    settled.store(true, SeqCst);
+    let b_took = b.join().unwrap();
+    assert_eq!(
+      usize::from(a_took.load(SeqCst)) + b_took,
+      1,
+      "the item was not received exactly once"
+    );
+    drop((tx, rx));
   });
 }
