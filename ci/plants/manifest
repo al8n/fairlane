@@ -16,3 +16,6 @@ the-last-lane-closing-alone-finishes-nothing.patch channel::tests::close::a_chan
 close-claims-a-channel-its-lanes-closed.patch channel::tests::close::a_channel_whose_lanes_all_close_alone_wakes_its_closed_futures
 a-sealed-rooms-proof-waits-for-the-lines-lock.patch channel::tests::close::a_reserve_told_closed_does_not_wait_for_a_paused_closer
 a-sealed-rooms-proof-waits-for-the-lines-lock.patch channel::tests::close::a_reserve_first_polled_closed_does_not_wait_for_a_paused_closer
+a-reserve-in-line-waits-for-the-lines-lock.patch channel::tests::close::a_reserve_in_line_told_closed_does_not_wait_for_a_paused_closer
+a-dropped-reserve-waits-for-the-lines-lock.patch channel::tests::close::a_reserve_dropped_in_line_does_not_wait_for_a_paused_closer
+a-reserve-about-to-join-waits-for-the-lines-lock.patch reserves::tests::a_reserve_about_to_join_reads_the_seal_before_the_lock
