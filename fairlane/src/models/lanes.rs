@@ -1,6 +1,9 @@
 //! The waits and the choice of a channel of several lanes.
 
-use core::{future::Future, num::NonZeroUsize};
+use core::{
+  future::Future,
+  num::{NonZeroU32, NonZeroUsize},
+};
 
 use loom::{
   sync::{
@@ -11,7 +14,9 @@ use loom::{
 };
 
 use super::model;
-use crate::{LaneOptions, Options, Quota, Receiver, Sender, Strict, channel_with, testing::Three};
+use crate::{
+  LaneOptions, Options, PassLimit, Quota, Receiver, Sender, Strict, channel_with, testing::Three,
+};
 
 /// Three lanes of capacity 1; lane A express where `express`.
 fn lanes(express: bool) -> (Sender<u8, Three, Strict>, Receiver<u8, Three, Strict>) {
@@ -244,6 +249,91 @@ fn mt3_a_later_commit_to_a_lower_lane_is_not_taken_first() {
     let tx = b.join().unwrap();
     let (first, rx) = receiver.join().unwrap();
     assert_eq!(first, 1, "B's item was taken while A's was queued");
+    drop((tx, rx));
+  });
+}
+
+/// One thread commits to lane C, returns, and commits to lane A; a receiver beside it takes one
+/// item. Where it took A's, lane C held its item at that choice, since C's commit returned before
+/// A's began: C was passed over once, and under a limit of one pass it is owed at the next choice.
+#[test]
+fn mt4_a_pass_counts_a_lane_committed_before_the_chosen_item() {
+  model(|| {
+    let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
+    let policy = PassLimit::<Three>::new(NonZeroU32::MIN);
+    let (tx, rx) = channel_with::<u8, Three, _>(options, policy).unwrap();
+    let sender = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        tx.try_send(Three::C, 1).unwrap();
+        tx.try_send(Three::A, 2).unwrap();
+      })
+    };
+    let receiver = thread::spawn(move || {
+      let first = rx.try_recv().unwrap().map(|received| received.into_item());
+      (first, rx)
+    });
+    sender.join().unwrap();
+    let (first, rx) = receiver.join().unwrap();
+    if first == Some(2) {
+      tx.try_send(Three::A, 3).unwrap();
+      let second = rx.try_recv().unwrap().map(|received| received.into_item());
+      assert_eq!(
+        second,
+        Some(1),
+        "C held its item when A's was taken: one pass, so it is owed"
+      );
+    }
+    drop((tx, rx));
+  });
+}
+
+/// Seed 198 of `x2_histories_are_linearizable`, as a model. Lane B holds an item; one thread
+/// commits to C, returns, and commits to A; a receiver beside it takes a batch of two. Where the
+/// batch is A's item and then B's, C held its item at both choices: it was passed over twice, and
+/// under a limit of two the next choice between B and C takes C's.
+#[test]
+fn mt5_a_batch_counts_a_lane_committed_before_its_first_item() {
+  model(|| {
+    let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
+    let policy = PassLimit::<Three>::new(NonZeroU32::new(2).unwrap());
+    let (tx, rx) = channel_with::<u8, Three, _>(options, policy).unwrap();
+    tx.try_send(Three::B, 21).unwrap();
+    let sender = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        tx.try_send(Three::C, 11).unwrap();
+        tx.try_send(Three::A, 12).unwrap();
+      })
+    };
+    let receiver = thread::spawn(move || {
+      let mut batch = Vec::new();
+      let _ = rx.try_recv_many(&mut batch, 2);
+      (
+        batch
+          .into_iter()
+          .map(|received| received.into_item())
+          .collect::<Vec<u8>>(),
+        rx,
+      )
+    });
+    sender.join().unwrap();
+    let (first, rx) = receiver.join().unwrap();
+    if first == [12, 21] {
+      tx.try_send(Three::B, 23).unwrap();
+      let mut rest = Vec::new();
+      rx.try_recv_many(&mut rest, Quota::up_to(3).limit_with(Three::A, 0))
+        .unwrap();
+      let rest: Vec<u8> = rest
+        .into_iter()
+        .map(|received| received.into_item())
+        .collect();
+      assert_eq!(
+        rest,
+        [11, 23],
+        "C was passed over at both choices, so it comes before B's next item"
+      );
+    }
     drop((tx, rx));
   });
 }
