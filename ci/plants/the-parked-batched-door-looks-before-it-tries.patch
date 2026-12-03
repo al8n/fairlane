@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index 1009c1d..717ea06 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -732,6 +732,9 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
+     quota: Quota<L>,
+     deadline: &impl Deadline,
+   ) -> Result<NonZeroUsize, RecvManyTimeoutError> {
++    if deadline.left().is_none() {
++      return Err(RecvManyTimeoutError::Timeout);
++    }
+     if let Some(held) = NonZeroUsize::new(self.try_recv_many(into, &quota)?) {
+       return Ok(held);
+     }

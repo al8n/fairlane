@@ -1,0 +1,23 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+index b3327b9..d6baaab 100644
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -230,14 +230,14 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
+       Err(TryReserveError::Closed) => return Err(ReserveTimeoutError::Closed),
+       Err(TryReserveError::Full) => {}
+     }
+-    if deadline.left().is_none() {
+-      return Err(ReserveTimeoutError::Timeout);
+-    }
+     let mut reserve = self.reserve_at(index, lane);
+     match park_on_until(&mut reserve, deadline) {
+       Some(verdict) => verdict.map_err(ReserveTimeoutError::from),
+       // The deadline came first: the wait's drop, at the end of this call, leaves the line.
+-      None => Err(ReserveTimeoutError::Timeout),
++      None => {
++        mem::forget(reserve);
++        Err(ReserveTimeoutError::Timeout)
++      }
+     }
+   }
+ 

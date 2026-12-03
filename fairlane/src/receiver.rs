@@ -5,7 +5,9 @@ use core::{
   num::NonZeroUsize,
   pin::Pin,
   task::{Context, Poll, Waker},
+  time::Duration,
 };
+use std::time::Instant;
 
 use hybrid_array::Array;
 
@@ -15,7 +17,7 @@ use crate::{
   choice::{Choice, Cut, choose, fits},
   error::{Ended, RecvManyTimeoutError, RecvTimeoutError},
   lane::{Lane, PerLane, Single, lane_count},
-  park::park_on,
+  park::{Deadline, park_on, park_on_until},
   policy::{DefaultPolicy, LaneView, Policy},
   quota::Quota,
   reentry::{self, Choosing},
@@ -667,6 +669,84 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
     }
   }
 
+  /// [`recv_many_blocking`](Self::recv_many_blocking), giving up once `timeout` has passed: how
+  /// many it appended to `into`, or [`Timeout`](RecvManyTimeoutError::Timeout).
+  ///
+  /// A quota that admits no lane is refused at once, before any wait and before the clock is
+  /// looked at. Otherwise it tries once, and then parks against its deadline, as
+  /// [`recv_timeout_blocking`](Self::recv_timeout_blocking) does, and appends only where it
+  /// answers with items. A zero timeout makes it [`try_recv_many`](Self::try_recv_many),
+  /// answering `Timeout` where that answers `Ok(0)`; a timeout too large to add to now is no
+  /// limit, and it waits as `recv_many_blocking` does.
+  ///
+  /// # Errors
+  ///
+  /// [`RecvManyTimeoutError::Timeout`] where the timeout passes first, with nothing appended;
+  /// [`RecvManyTimeoutError::Ended`] once every lane the quota admits is closed and empty; and
+  /// [`RecvManyTimeoutError::EmptyQuota`] at once for a quota that admits no lane.
+  ///
+  /// # Panics
+  ///
+  /// As [`recv_many`](Self::recv_many): the items taken before a panic stay in `into`.
+  pub fn recv_many_timeout_blocking(
+    &self,
+    into: &mut Vec<Received<T, L>>,
+    quota: impl Into<Quota<L>>,
+    timeout: Duration,
+  ) -> Result<NonZeroUsize, RecvManyTimeoutError> {
+    match Instant::now().checked_add(timeout) {
+      Some(deadline) => self.recv_many_parked(into, quota.into(), &deadline),
+      None => self
+        .recv_many_blocking(into, quota)
+        .map_err(RecvManyTimeoutError::from),
+    }
+  }
+
+  /// [`recv_many_blocking`](Self::recv_many_blocking), giving up at `deadline`: as
+  /// [`recv_many_timeout_blocking`](Self::recv_many_timeout_blocking), with the instant given. A
+  /// deadline that has passed already makes it [`try_recv_many`](Self::try_recv_many), answering
+  /// `Timeout` where that answers `Ok(0)`.
+  ///
+  /// # Errors
+  ///
+  /// As [`recv_many_timeout_blocking`](Self::recv_many_timeout_blocking).
+  ///
+  /// # Panics
+  ///
+  /// As [`recv_many`](Self::recv_many): the items taken before a panic stay in `into`.
+  pub fn recv_many_deadline_blocking(
+    &self,
+    into: &mut Vec<Received<T, L>>,
+    quota: impl Into<Quota<L>>,
+    deadline: Instant,
+  ) -> Result<NonZeroUsize, RecvManyTimeoutError> {
+    self.recv_many_parked(into, quota.into(), &deadline)
+  }
+
+  /// The blocking batched receive with a deadline: the `try_` door once, which refuses an empty
+  /// quota; then, where the deadline has not passed, the receive's own wait, parked against the
+  /// deadline, and dropped where it passes.
+  pub(crate) fn recv_many_parked(
+    &self,
+    into: &mut Vec<Received<T, L>>,
+    quota: Quota<L>,
+    deadline: &impl Deadline,
+  ) -> Result<NonZeroUsize, RecvManyTimeoutError> {
+    if let Some(held) = NonZeroUsize::new(self.try_recv_many(into, &quota)?) {
+      return Ok(held);
+    }
+    if deadline.left().is_none() {
+      return Err(RecvManyTimeoutError::Timeout);
+    }
+    let mut recv_many = self.recv_many(into, quota);
+    match park_on_until(&mut recv_many, deadline) {
+      Some(verdict) => verdict.map_err(RecvManyTimeoutError::from),
+      // The deadline came first: the wait's drop, at the end of this call, leaves the lines and
+      // gives again a notice it held.
+      None => Err(RecvManyTimeoutError::Timeout),
+    }
+  }
+
   /// Waits for one item of any lane.
   ///
   /// ```
@@ -816,6 +896,95 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
       receiver: self,
       stage: Stage::Start(()),
       limit,
+    }
+  }
+
+  /// [`recv_blocking`](Self::recv_blocking), giving up once `timeout` has passed: one item, or
+  /// [`Timeout`](RecvTimeoutError::Timeout).
+  ///
+  /// It tries once, and then parks against its deadline. It polls as soon as it is woken, and
+  /// drops its wait at its deadline, so it keeps the receive's contract by itself. It looks at the
+  /// clock only after a poll that found nothing, so an item or a close that comes with the
+  /// deadline wins. Where the deadline passes first, the wait leaves its lines, and a notice it
+  /// held is given again in its lane. A zero timeout makes it [`try_recv`](Self::try_recv),
+  /// answering `Timeout` where that answers `Ok(None)`; a timeout too large to add to now is no
+  /// limit, and it waits as `recv_blocking` does.
+  ///
+  /// ```
+  /// use core::{num::NonZeroUsize, time::Duration};
+  ///
+  /// use fairlane::{RecvTimeoutError, Single};
+  ///
+  /// let (tx, rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN)?;
+  /// tx.try_send(Single, 1).unwrap();
+  /// drop(tx);
+  /// let timeout = Duration::from_millis(10);
+  /// loop {
+  ///   match rx.recv_timeout_blocking(timeout) {
+  ///     Ok(received) => assert_eq!(received.into_item(), 1),
+  ///     // Nothing came within the timeout: the channel is still open.
+  ///     Err(RecvTimeoutError::Timeout) => continue,
+  ///     Err(RecvTimeoutError::Ended) => break,
+  ///   }
+  /// }
+  /// # Ok::<(), fairlane::Malformed>(())
+  /// ```
+  ///
+  /// # Errors
+  ///
+  /// [`RecvTimeoutError::Timeout`] where the timeout passes first, and
+  /// [`RecvTimeoutError::Ended`] once every lane is closed and empty.
+  ///
+  /// # Panics
+  ///
+  /// As [`recv`](Self::recv).
+  pub fn recv_timeout_blocking(
+    &self,
+    timeout: Duration,
+  ) -> Result<Received<T, L>, RecvTimeoutError> {
+    match Instant::now().checked_add(timeout) {
+      Some(deadline) => self.recv_parked(&deadline),
+      None => self.recv_blocking().map_err(RecvTimeoutError::from),
+    }
+  }
+
+  /// [`recv_blocking`](Self::recv_blocking), giving up at `deadline`: as
+  /// [`recv_timeout_blocking`](Self::recv_timeout_blocking), with the instant given. A deadline
+  /// that has passed already makes it [`try_recv`](Self::try_recv), answering `Timeout` where that
+  /// answers `Ok(None)`.
+  ///
+  /// # Errors
+  ///
+  /// As [`recv_timeout_blocking`](Self::recv_timeout_blocking).
+  ///
+  /// # Panics
+  ///
+  /// As [`recv`](Self::recv).
+  pub fn recv_deadline_blocking(
+    &self,
+    deadline: Instant,
+  ) -> Result<Received<T, L>, RecvTimeoutError> {
+    self.recv_parked(&deadline)
+  }
+
+  /// The blocking receive with a deadline: the `try_` door once; then, where the deadline has not
+  /// passed, the receive's own wait, parked against the deadline, and dropped where it passes.
+  pub(crate) fn recv_parked(
+    &self,
+    deadline: &impl Deadline,
+  ) -> Result<Received<T, L>, RecvTimeoutError> {
+    if let Some(received) = self.try_recv()? {
+      return Ok(received);
+    }
+    if deadline.left().is_none() {
+      return Err(RecvTimeoutError::Timeout);
+    }
+    let mut recv = self.recv();
+    match park_on_until(&mut recv, deadline) {
+      Some(verdict) => verdict.map_err(RecvTimeoutError::from),
+      // The deadline came first: the wait's drop, at the end of this call, leaves the lines and
+      // gives again a notice it held.
+      None => Err(RecvTimeoutError::Timeout),
     }
   }
 

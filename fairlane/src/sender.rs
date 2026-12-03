@@ -4,7 +4,9 @@ use core::{
   mem,
   pin::Pin,
   task::{Context, Poll},
+  time::Duration,
 };
+use std::time::Instant;
 
 use crate::{
   channel::Shared,
@@ -12,7 +14,7 @@ use crate::{
     Closed, ReserveTimeoutError, SendError, SendTimeoutError, TryReserveError, TrySendError,
   },
   lane::{Lane, Single},
-  park::park_on,
+  park::{Deadline, park_on, park_on_until},
   permit::{OwnedPermit, Permit},
   policy::{DefaultPolicy, Policy},
   reserves::Wait,
@@ -168,6 +170,74 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
       lane,
       stage: Stage::Start(()),
       limit,
+    }
+  }
+
+  /// [`reserve_blocking`](Self::reserve_blocking), giving up once `timeout` has passed: a
+  /// [`Permit`], or [`Timeout`](ReserveTimeoutError::Timeout).
+  ///
+  /// It tries once, and then parks against its deadline, polling its wait each time it is woken.
+  /// It looks at the clock only after a poll that found nothing, so a grant or a close that comes
+  /// with the deadline wins. Where the deadline passes first, the wait leaves its line, and a
+  /// grant that came after its last poll goes to the next reserve. A zero timeout makes it
+  /// [`try_reserve`](Self::try_reserve), answering `Timeout` where that answers `Full`; a timeout
+  /// too large to add to now is no limit, and it waits as `reserve_blocking` does.
+  ///
+  /// # Errors
+  ///
+  /// [`ReserveTimeoutError::Timeout`] where the timeout passes first, and
+  /// [`ReserveTimeoutError::Closed`] once the lane is closed.
+  pub fn reserve_timeout_blocking(
+    &self,
+    lane: L,
+    timeout: Duration,
+  ) -> Result<Permit<'_, T, L, Y>, ReserveTimeoutError> {
+    match Instant::now().checked_add(timeout) {
+      Some(deadline) => self.reserve_parked(lane, &deadline),
+      None => self
+        .reserve_blocking(lane)
+        .map_err(ReserveTimeoutError::from),
+    }
+  }
+
+  /// [`reserve_blocking`](Self::reserve_blocking), giving up at `deadline`: as
+  /// [`reserve_timeout_blocking`](Self::reserve_timeout_blocking), with the instant given. A
+  /// deadline that has passed already makes it [`try_reserve`](Self::try_reserve), answering
+  /// `Timeout` where that answers `Full`.
+  ///
+  /// # Errors
+  ///
+  /// [`ReserveTimeoutError::Timeout`] where the deadline passes first, and
+  /// [`ReserveTimeoutError::Closed`] once the lane is closed.
+  pub fn reserve_deadline_blocking(
+    &self,
+    lane: L,
+    deadline: Instant,
+  ) -> Result<Permit<'_, T, L, Y>, ReserveTimeoutError> {
+    self.reserve_parked(lane, &deadline)
+  }
+
+  /// The blocking reserve with a deadline: the `try_` door once; then, where the deadline has not
+  /// passed, the reserve's own wait, parked against the deadline, and dropped where it passes.
+  pub(crate) fn reserve_parked(
+    &self,
+    lane: L,
+    deadline: &impl Deadline,
+  ) -> Result<Permit<'_, T, L, Y>, ReserveTimeoutError> {
+    let index = self.shared.resolve(lane);
+    match self.try_reserve_at(index, lane) {
+      Ok(permit) => return Ok(permit),
+      Err(TryReserveError::Closed) => return Err(ReserveTimeoutError::Closed),
+      Err(TryReserveError::Full) => {}
+    }
+    if deadline.left().is_none() {
+      return Err(ReserveTimeoutError::Timeout);
+    }
+    let mut reserve = self.reserve_at(index, lane);
+    match park_on_until(&mut reserve, deadline) {
+      Some(verdict) => verdict.map_err(ReserveTimeoutError::from),
+      // The deadline came first: the wait's drop, at the end of this call, leaves the line.
+      None => Err(ReserveTimeoutError::Timeout),
     }
   }
 
@@ -348,6 +418,114 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
       lane,
       stage: Stage::Start(item),
       limit,
+    }
+  }
+
+  /// [`send_blocking`](Self::send_blocking), giving up once `timeout` has passed: the item is
+  /// committed, or handed back in [`Timeout`](SendTimeoutError::Timeout).
+  ///
+  /// It tries once, and then parks against its deadline, as
+  /// [`reserve_timeout_blocking`](Self::reserve_timeout_blocking) does, with the item in its wait.
+  /// Where the deadline passes first, it takes the item out of the wait before it drops the wait,
+  /// and the error carries the item. A zero timeout makes it [`try_send`](Self::try_send),
+  /// answering `Timeout` where that answers `Full`; a timeout too large to add to now is no limit,
+  /// and it waits as `send_blocking` does.
+  ///
+  /// On a channel of routed messages, the lane given is used as it is: the message's own lane is
+  /// not read.
+  ///
+  /// # Errors
+  ///
+  /// [`SendTimeoutError::Timeout`] where the timeout passes first, and
+  /// [`SendTimeoutError::Closed`] once the lane is closed: each with the item.
+  ///
+  /// # Panics
+  ///
+  /// As [`send_blocking`](Self::send_blocking). Where the deadline passes first and a waker that
+  /// the wait's drop runs panics, the panic unwinds out of this call, and the item goes with it.
+  pub fn send_timeout_blocking(
+    &self,
+    lane: L,
+    item: T,
+    timeout: Duration,
+  ) -> Result<(), SendTimeoutError<T>> {
+    match Instant::now().checked_add(timeout) {
+      Some(deadline) => self.send_parked(lane, item, &deadline),
+      None => self
+        .send_blocking(lane, item)
+        .map_err(SendTimeoutError::from),
+    }
+  }
+
+  /// [`send_blocking`](Self::send_blocking), giving up at `deadline`: as
+  /// [`send_timeout_blocking`](Self::send_timeout_blocking), with the instant given. A deadline
+  /// that has passed already makes it [`try_send`](Self::try_send), answering `Timeout` where that
+  /// answers `Full`:
+  ///
+  /// ```
+  /// use core::num::NonZeroUsize;
+  /// use std::time::Instant;
+  ///
+  /// use fairlane::{SendTimeoutError, Single};
+  ///
+  /// let (tx, _rx) = fairlane::bounded::<&str>(NonZeroUsize::MIN)?;
+  /// tx.try_send(Single, "first").unwrap();
+  /// // The lane is full, and the deadline has passed already: the item comes back.
+  /// assert!(matches!(
+  ///   tx.send_deadline_blocking(Single, "second", Instant::now()),
+  ///   Err(SendTimeoutError::Timeout("second"))
+  /// ));
+  /// # Ok::<(), fairlane::Malformed>(())
+  /// ```
+  ///
+  /// # Errors
+  ///
+  /// [`SendTimeoutError::Timeout`] where the deadline passes first, and
+  /// [`SendTimeoutError::Closed`] once the lane is closed: each with the item.
+  ///
+  /// # Panics
+  ///
+  /// As [`send_timeout_blocking`](Self::send_timeout_blocking).
+  pub fn send_deadline_blocking(
+    &self,
+    lane: L,
+    item: T,
+    deadline: Instant,
+  ) -> Result<(), SendTimeoutError<T>> {
+    self.send_parked(lane, item, &deadline)
+  }
+
+  /// The blocking send with a deadline: the `try_` door once; then, where the deadline has not
+  /// passed, the send's own wait, holding the item, parked against the deadline. Where the
+  /// deadline passes first, the item is taken out of the wait, and only then is the wait dropped.
+  pub(crate) fn send_parked(
+    &self,
+    lane: L,
+    item: T,
+    deadline: &impl Deadline,
+  ) -> Result<(), SendTimeoutError<T>> {
+    let index = self.shared.resolve(lane);
+    let item = match self.try_send_at(index, lane, item) {
+      Ok(()) => return Ok(()),
+      Err(TrySendError::Closed(item)) => return Err(SendTimeoutError::Closed(item)),
+      Err(TrySendError::Full(item)) => item,
+    };
+    if deadline.left().is_none() {
+      return Err(SendTimeoutError::Timeout(item));
+    }
+    let mut sending = Sending {
+      reserve: self.reserve_at(index, lane),
+      item: Some(item),
+    };
+    match park_on_until(&mut sending, deadline) {
+      Some(verdict) => verdict.map_err(SendTimeoutError::from),
+      None => {
+        let item = sending
+          .take_item()
+          .expect("a send that has not answered holds its item");
+        drop(sending);
+        Err(SendTimeoutError::Timeout(item))
+      }
     }
   }
 
@@ -612,6 +790,60 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   pub fn route_until<F: Future + Unpin>(&self, msg: T, limit: F) -> SendingUntil<'_, T, L, Y, F> {
     let lane = <T as Routed>::lane(&msg);
     self.send_until(lane, msg, limit)
+  }
+
+  /// [`send_timeout_blocking`](Self::send_timeout_blocking), to the lane `msg` names. The lane is
+  /// read once, here, before the first try: a wait after it is for room in the same lane.
+  ///
+  /// # Errors
+  ///
+  /// As [`send_timeout_blocking`](Self::send_timeout_blocking): [`SendTimeoutError::Timeout`]
+  /// where the timeout passes first, and [`SendTimeoutError::Closed`] once the message's lane is
+  /// closed, each with the message.
+  ///
+  /// # Panics
+  ///
+  /// Where `msg`'s [`lane`](Routed::lane) panics, the panic unwinds out of this call before any
+  /// room is taken, and the message goes with it. Otherwise as
+  /// [`send_timeout_blocking`](Self::send_timeout_blocking).
+  pub fn route_timeout_blocking(
+    &self,
+    msg: T,
+    timeout: Duration,
+  ) -> Result<(), SendTimeoutError<T>> {
+    match Instant::now().checked_add(timeout) {
+      Some(deadline) => self.route_parked(msg, &deadline),
+      None => self.route_blocking(msg).map_err(SendTimeoutError::from),
+    }
+  }
+
+  /// [`send_deadline_blocking`](Self::send_deadline_blocking), to the lane `msg` names. The lane
+  /// is read once, here, before the first try.
+  ///
+  /// # Errors
+  ///
+  /// As [`send_deadline_blocking`](Self::send_deadline_blocking), each with the message.
+  ///
+  /// # Panics
+  ///
+  /// As [`route_timeout_blocking`](Self::route_timeout_blocking).
+  pub fn route_deadline_blocking(
+    &self,
+    msg: T,
+    deadline: Instant,
+  ) -> Result<(), SendTimeoutError<T>> {
+    self.route_parked(msg, &deadline)
+  }
+
+  /// The blocking route with a deadline: the message's lane, read once, and then the blocking send
+  /// with a deadline.
+  pub(crate) fn route_parked(
+    &self,
+    msg: T,
+    deadline: &impl Deadline,
+  ) -> Result<(), SendTimeoutError<T>> {
+    let lane = <T as Routed>::lane(&msg);
+    self.send_parked(lane, msg, deadline)
   }
 }
 

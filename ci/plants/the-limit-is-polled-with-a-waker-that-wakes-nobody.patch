@@ -1,8 +1,10 @@
 diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
-index e215eba..fbbd874 100644
+index d11cb7b..6eb329b 100644
 --- a/fairlane/src/sender.rs
 +++ b/fairlane/src/sender.rs
-@@ -1012,7 +1012,10 @@ impl<T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for SendingUntil<'_, T,
+@@ -1242,11 +1242,14 @@ impl<T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for SendingUntil<'_, T,
+       // As `ReserveUntil`'s: the `try_` door, the limit, then the wait.
+       Stage::Start(_) => {
          if let Some(answer) = this.try_once() {
            return Poll::Ready(answer);
          }
@@ -14,3 +16,5 @@ index e215eba..fbbd874 100644
            return this.give_up();
          }
          this.wait(cx)
+       }
+       Stage::Waiting(_) => {

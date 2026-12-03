@@ -1,19 +1,23 @@
 //! Laws of the doors with a limit: each answers what its door answers, or `Timeout`, and a wait
 //! that gives up leaves nothing behind it.
 //!
-//! The awaited doors are polled by hand, with a `Probe` waker and a scripted limit, and a look is a
-//! poll of the limit.
+//! The awaited doors are polled by hand, with a `Probe` waker and a scripted limit. The blocking
+//! doors run through their private `_parked` forms with a scripted deadline, which never sleeps. A
+//! look is a poll of the limit, or a look at the deadline.
 
 use core::{
   cell::{Cell, RefCell},
   future::Future,
   pin::{Pin, pin},
   task::{Context, Waker},
+  time::Duration,
 };
+use std::time::Instant;
 
 use super::*;
 use crate::{
   RecvManyTimeoutError, RecvTimeoutError, ReserveTimeoutError, Routed, SendTimeoutError,
+  park::Deadline,
 };
 
 /// What a script counts, read by the test while the script is out with a door.
@@ -28,8 +32,9 @@ struct Tally {
 /// The look at which a script runs the test's closure, and the closure.
 type Step<'a> = (usize, Box<dyn FnOnce() + 'a>);
 
-/// A limit that does what the test wrote, look by look: at the look its step names it runs the
-/// test's closure, and from the look `fires` on it has come. It wakes nobody, and never sleeps.
+/// A limit, and a deadline, that does what the test wrote, look by look: at the look its step names
+/// it runs the test's closure, and from the look `fires` on it has come. It wakes nobody, and never
+/// sleeps: as a deadline it leaves no time to park.
 struct Scripted<'a> {
   tally: &'a Tally,
   fires: usize,
@@ -88,6 +93,16 @@ impl Future for Scripted<'_> {
       Poll::Ready(())
     } else {
       Poll::Pending
+    }
+  }
+}
+
+impl Deadline for Scripted<'_> {
+  fn left(&self) -> Option<Duration> {
+    if self.look() {
+      None
+    } else {
+      Some(Duration::ZERO)
     }
   }
 }
@@ -729,4 +744,320 @@ fn one_limit_bounds_two_doors_and_an_answered_door_polls_nothing() {
   ));
   drop(recv);
   assert_eq!(tally.looks.get(), 2);
+}
+
+/// T-1, blocking: with room, or an item, each of the five doors answers at once, with no look at
+/// its deadline and no line joined.
+#[test]
+fn a_door_with_room_or_an_item_answers_at_once_blocking() {
+  let tally = Tally::default();
+  let counts = Counts::default();
+  let (tx, rx) = bounded::<Job<'_>>(cap(4)).unwrap();
+  let never = Scripted::never(&tally);
+
+  assert!(tx.reserve_parked(Single, &never).is_ok());
+  assert!(tx.send_parked(Single, Job::new(1, &counts), &never).is_ok());
+  assert!(tx.route_parked(Job::new(2, &counts), &never).is_ok());
+  assert_eq!(
+    counts.lanes.get(),
+    1,
+    "the route read its message's lane once"
+  );
+  assert!(matches!(
+    rx.recv_parked(&never),
+    Ok(ref received) if received.item().serial == 1
+  ));
+  let mut into = Vec::new();
+  assert!(matches!(
+    rx.recv_many_parked(&mut into, Quota::up_to(4), &never),
+    Ok(held) if held.get() == 1
+  ));
+  assert_eq!(into.len(), 1);
+
+  assert_eq!(tally.looks.get(), 0, "no deadline was looked at");
+  let snapshot = tx.snapshot();
+  assert_eq!(snapshot.senders_waiting(Single), 0);
+  assert_eq!(snapshot.receivers_waiting(Single), 0);
+}
+
+/// T-2, blocking: a deadline that has passed already joins no line. On a full lane, and on an
+/// empty channel, each door answers `Timeout` after exactly one look, and no wait is counted at
+/// that look or after it.
+#[test]
+fn a_deadline_that_has_passed_joins_no_line_blocking() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 0).unwrap();
+  let seen = Cell::new(None);
+  let senders = || seen.set(Some(tx.snapshot().senders_waiting(Single)));
+  let receivers = || seen.set(Some(rx.snapshot().receivers_waiting(Single)));
+
+  let reserve = Tally::default();
+  assert_eq!(
+    tx.reserve_parked(Single, &Scripted::with(&reserve, 1, 1, senders))
+      .err(),
+    Some(ReserveTimeoutError::Timeout)
+  );
+  assert_eq!(reserve.looks.get(), 1);
+  assert_eq!(seen.take(), Some(0), "no reserve was in line at the look");
+
+  let send = Tally::default();
+  assert!(matches!(
+    tx.send_parked(Single, 1, &Scripted::with(&send, 1, 1, senders)),
+    Err(SendTimeoutError::Timeout(1))
+  ));
+  assert_eq!(send.looks.get(), 1);
+  assert_eq!(seen.take(), Some(0), "no send was in line at the look");
+  assert_eq!(tx.snapshot().senders_waiting(Single), 0);
+
+  assert_eq!(
+    rx.try_recv().unwrap().map(|received| received.into_item()),
+    Some(0)
+  );
+  let recv = Tally::default();
+  assert!(matches!(
+    rx.recv_parked(&Scripted::with(&recv, 1, 1, receivers)),
+    Err(RecvTimeoutError::Timeout)
+  ));
+  assert_eq!(recv.looks.get(), 1);
+  assert_eq!(seen.take(), Some(0), "no receive was in line at the look");
+
+  let recv_many = Tally::default();
+  let mut into = Vec::new();
+  assert_eq!(
+    rx.recv_many_parked(
+      &mut into,
+      Quota::up_to(4),
+      &Scripted::with(&recv_many, 1, 1, receivers)
+    ),
+    Err(RecvManyTimeoutError::Timeout)
+  );
+  assert_eq!(recv_many.looks.get(), 1);
+  assert_eq!(
+    seen.take(),
+    Some(0),
+    "no batched receive was in line at the look"
+  );
+  assert_eq!(rx.snapshot().receivers_waiting(Single), 0);
+}
+
+/// T-3, blocking: a reserve that was granted and then gave up passes its grant on. As the awaited
+/// law: at the look after the reserve joined its line, W joins behind it and a receive grants the
+/// door's reserve, and the deadline passes at that same look.
+#[test]
+fn a_reserve_granted_then_given_up_passes_its_grant_on_blocking() {
+  let tally = Tally::default();
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 0).unwrap();
+  let (w_probe, w_waker) = Probe::new();
+  let w = RefCell::new(tx.reserve(Single));
+  let grant = || {
+    assert!(
+      poll_with(&mut *w.borrow_mut(), &w_waker).is_pending(),
+      "W joins behind the door"
+    );
+    assert_eq!(
+      rx.try_recv().unwrap().map(|received| received.into_item()),
+      Some(0)
+    );
+  };
+  let deadline = Scripted::with(&tally, 2, 2, grant);
+  assert_eq!(
+    tx.reserve_parked(Single, &deadline).err(),
+    Some(ReserveTimeoutError::Timeout)
+  );
+  drop(deadline);
+  assert!(w_probe.take(), "the grant passed on to W");
+  let polled = poll_with(&mut *w.borrow_mut(), &w_waker);
+  assert!(matches!(polled, Poll::Ready(Ok(_))), "W is granted");
+  drop(polled);
+  assert_eq!(
+    tx.snapshot().remaining(Single),
+    1,
+    "the lane keeps its one unit"
+  );
+}
+
+/// T-4, blocking: a receive that was woken and then gave up gives its notice again. As the awaited
+/// law: at the look after the receive joined its lines, a second receive joins behind it and a
+/// commit's notice goes to the door, and the deadline passes at that same look.
+#[test]
+fn a_receive_woken_then_given_up_gives_its_notice_again_blocking() {
+  let tally = Tally::default();
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let (other_probe, other_waker) = Probe::new();
+  let other = RefCell::new(rx.recv());
+  let notify = || {
+    assert!(
+      poll_with(&mut *other.borrow_mut(), &other_waker).is_pending(),
+      "the second receive joins behind the door"
+    );
+    tx.try_send(Single, 7).unwrap();
+  };
+  let deadline = Scripted::with(&tally, 2, 2, notify);
+  assert!(matches!(
+    rx.recv_parked(&deadline),
+    Err(RecvTimeoutError::Timeout)
+  ));
+  drop(deadline);
+  assert!(
+    other_probe.take(),
+    "the notice was given again to the second receive"
+  );
+  let polled = poll_with(&mut *other.borrow_mut(), &other_waker);
+  assert!(matches!(
+    polled,
+    Poll::Ready(Ok(ref received)) if *received.item() == 7
+  ));
+}
+
+/// T-5, blocking: a send with a deadline hands its item back, where the deadline passes before the
+/// send waits and once it waits; and the same for a route. Each `Timeout` carries its own item, and
+/// no item was dropped. The route read its message's lane once.
+#[test]
+fn a_send_with_a_deadline_hands_its_item_back_blocking() {
+  let counts = Counts::default();
+  let (tx, _rx) = bounded::<Job<'_>>(cap(1)).unwrap();
+  tx.try_send(Single, Job::new(0, &counts)).unwrap();
+  let (before, waiting, routed) = (Tally::default(), Tally::default(), Tally::default());
+
+  let first = tx.send_parked(Single, Job::new(1, &counts), &Scripted::at(&before, 1));
+  let second = tx.send_parked(Single, Job::new(2, &counts), &Scripted::at(&waiting, 2));
+  let third = tx.route_parked(Job::new(3, &counts), &Scripted::at(&routed, 2));
+
+  for (sent, serial) in [(&first, 1), (&second, 2), (&third, 3)] {
+    assert!(
+      matches!(
+        sent,
+        Err(SendTimeoutError::Timeout(job)) if job.serial == serial
+      ),
+      "the item comes back in `Timeout`"
+    );
+  }
+  assert_eq!(counts.drops.get(), 0, "no item was dropped");
+  assert_eq!(
+    counts.lanes.get(),
+    1,
+    "the route read its message's lane once"
+  );
+}
+
+/// T-6, blocking: a close that comes with the deadline answers the close. At the look after the
+/// wait joined, the test closes the channel, and the deadline passes at the look after that. The
+/// reserve reads `Closed`, and the receive `Ended`, at the poll after the close, and neither looks
+/// again.
+#[test]
+fn a_close_that_comes_with_the_deadline_answers_the_close_blocking() {
+  {
+    let tally = Tally::default();
+    let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+    tx.try_send(Single, 0).unwrap();
+    let close = || {
+      tx.close();
+    };
+    let deadline = Scripted::with(&tally, 3, 2, close);
+    assert_eq!(
+      tx.reserve_parked(Single, &deadline).err(),
+      Some(ReserveTimeoutError::Closed)
+    );
+    drop(deadline);
+    assert_eq!(
+      tally.looks.get(),
+      2,
+      "the close answered before another look"
+    );
+  }
+  {
+    let tally = Tally::default();
+    let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+    let close = || {
+      tx.close();
+    };
+    let deadline = Scripted::with(&tally, 3, 2, close);
+    assert!(matches!(
+      rx.recv_parked(&deadline),
+      Err(RecvTimeoutError::Ended)
+    ));
+    drop(deadline);
+    assert_eq!(
+      tally.looks.get(),
+      2,
+      "the close answered before another look"
+    );
+  }
+}
+
+/// T-7, blocking: the batched door. A quota that admits no lane is refused before any wait and
+/// any look. On a `Timeout` nothing was appended. With items queued it answers how many it
+/// appended.
+#[test]
+fn the_batched_door_with_a_deadline_blocking() {
+  let (tx, rx) = bounded::<u32>(cap(4)).unwrap();
+  tx.try_send(Single, 1).unwrap();
+  let mut into = Vec::new();
+  assert_eq!(rx.try_recv_many(&mut into, 4), Ok(1));
+
+  let refused = Tally::default();
+  assert_eq!(
+    rx.recv_many_parked(&mut into, Quota::up_to(0), &Scripted::at(&refused, 1)),
+    Err(RecvManyTimeoutError::EmptyQuota)
+  );
+  assert_eq!(
+    refused.looks.get(),
+    0,
+    "the quota was refused before any look"
+  );
+
+  let timed_out = Tally::default();
+  assert_eq!(
+    rx.recv_many_parked(&mut into, Quota::up_to(4), &Scripted::at(&timed_out, 1)),
+    Err(RecvManyTimeoutError::Timeout)
+  );
+  assert_eq!(into.len(), 1, "nothing was appended");
+
+  tx.try_send(Single, 2).unwrap();
+  tx.try_send(Single, 3).unwrap();
+  let full = Tally::default();
+  assert!(matches!(
+    rx.recv_many_parked(&mut into, Quota::up_to(4), &Scripted::never(&full)),
+    Ok(held) if held.get() == 2
+  ));
+  assert_eq!(into.len(), 3);
+}
+
+/// T-8: a timeout too large to add to now is no limit. A receive of `Duration::MAX` answers the
+/// item queued; a reserve of `Duration::MAX` on a closed channel reads `Closed`, through the
+/// conversion of the error of the door without a limit.
+#[test]
+fn a_timeout_too_large_to_add_is_no_limit() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 4).unwrap();
+  assert_eq!(
+    rx.recv_timeout_blocking(Duration::MAX)
+      .map(|received| received.into_item()),
+    Ok(4)
+  );
+  assert!(tx.close());
+  assert_eq!(
+    tx.reserve_timeout_blocking(Single, Duration::MAX).err(),
+    Some(ReserveTimeoutError::Closed)
+  );
+}
+
+/// T-9: real time, once. A receive on an empty channel answers `Timeout` no sooner than its
+/// timeout after it began. No upper bound is asserted.
+#[test]
+#[cfg_attr(miri, ignore = "real time")]
+fn a_blocking_receive_waits_out_its_timeout() {
+  let (_tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  let timeout = Duration::from_millis(20);
+  let began = Instant::now();
+  assert_eq!(
+    rx.recv_timeout_blocking(timeout)
+      .map(|received| received.into_item()),
+    Err(RecvTimeoutError::Timeout)
+  );
+  assert!(
+    began.elapsed() >= timeout,
+    "the receive answered `Timeout` before its timeout passed"
+  );
 }
