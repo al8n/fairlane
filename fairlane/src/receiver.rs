@@ -21,7 +21,7 @@ use crate::{
   policy::{DefaultPolicy, LaneView, Policy},
   quota::Quota,
   reentry::{self, Choosing},
-  sender::Stage,
+  sender::{Limit, Stage},
   snapshot::Snapshot,
   sync::{Arc, Mutex, Ordering, lock},
   waiters::Key,
@@ -672,7 +672,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
         into,
         quota: quota.into(),
       }),
-      limit,
+      limit: Limit::new(limit),
     }
   }
 
@@ -907,7 +907,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
     RecvUntil {
       receiver: self,
       stage: Stage::Start(()),
-      limit,
+      limit: Limit::new(limit),
     }
   }
 
@@ -1354,7 +1354,7 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Recv<'_, T, L, Y> {
 pub struct RecvManyUntil<'a, T, L: Lane, Y: Policy<L>, F> {
   receiver: &'a Receiver<T, L, Y>,
   stage: Stage<Batch<'a, T, L>, RecvMany<'a, T, L, Y>>,
-  limit: F,
+  limit: Limit<F>,
 }
 
 /// Where a batch goes, and its quota, until the first poll hands them to the wait.
@@ -1378,7 +1378,7 @@ impl<T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for RecvManyUntil<'_, T
         if let Some(answer) = this.try_once() {
           return Poll::Ready(answer);
         }
-        if Pin::new(&mut this.limit).poll(cx).is_ready() {
+        if this.limit.poll_done(cx) {
           return this.give_up();
         }
         this.wait(cx)
@@ -1386,7 +1386,7 @@ impl<T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for RecvManyUntil<'_, T
       // Every later poll: the wait, then the limit.
       Stage::Waiting(_) => {
         let polled = this.wait(cx);
-        if polled.is_pending() && Pin::new(&mut this.limit).poll(cx).is_ready() {
+        if polled.is_pending() && this.limit.poll_done(cx) {
           return this.give_up();
         }
         polled
@@ -1447,7 +1447,7 @@ impl<T, L: Lane, Y: Policy<L>, F> fmt::Debug for RecvManyUntil<'_, T, L, Y, F> {
 pub struct RecvUntil<'a, T, L: Lane, Y: Policy<L>, F> {
   receiver: &'a Receiver<T, L, Y>,
   stage: Stage<(), Recv<'a, T, L, Y>>,
-  limit: F,
+  limit: Limit<F>,
 }
 
 /// The wait is `Unpin`, and so is the limit.
@@ -1464,14 +1464,14 @@ impl<T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for RecvUntil<'_, T, L,
         if let Some(answer) = this.try_once() {
           return Poll::Ready(answer);
         }
-        if Pin::new(&mut this.limit).poll(cx).is_ready() {
+        if this.limit.poll_done(cx) {
           return this.give_up();
         }
         this.wait(cx)
       }
       Stage::Waiting(_) => {
         let polled = this.wait(cx);
-        if polled.is_pending() && Pin::new(&mut this.limit).poll(cx).is_ready() {
+        if polled.is_pending() && this.limit.poll_done(cx) {
           return this.give_up();
         }
         polled

@@ -8,11 +8,12 @@
 use core::{
   cell::{Cell, RefCell},
   future::Future,
+  panic::AssertUnwindSafe,
   pin::{Pin, pin},
   task::{Context, Waker},
   time::Duration,
 };
-use std::time::Instant;
+use std::{panic::catch_unwind, time::Instant};
 
 use super::*;
 use crate::{
@@ -142,6 +143,47 @@ impl Future for &Manual {
     }
     *self.waker.borrow_mut() = Some(cx.waker().clone());
     Poll::Pending
+  }
+}
+
+/// A limit that never comes, and puts a context of no task in place of the one it is polled with.
+struct Swaps;
+
+impl Future for Swaps {
+  type Output = ();
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    *cx = Context::from_waker(Waker::noop());
+    Poll::Pending
+  }
+}
+
+/// A limit's output whose drop panics.
+struct PanicsOnDrop;
+
+impl Drop for PanicsOnDrop {
+  fn drop(&mut self) {
+    panic!("the limit's output panics as it is dropped");
+  }
+}
+
+/// A limit that answers `Ready(PanicsOnDrop)` at its second poll, and `Pending` at every other. It
+/// counts its polls.
+struct Bomb<'a> {
+  polls: &'a Cell<usize>,
+}
+
+impl Future for Bomb<'_> {
+  type Output = PanicsOnDrop;
+
+  fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<PanicsOnDrop> {
+    let polls = self.polls.get() + 1;
+    self.polls.set(polls);
+    if polls == 2 {
+      Poll::Ready(PanicsOnDrop)
+    } else {
+      Poll::Pending
+    }
   }
 }
 
@@ -744,6 +786,124 @@ fn one_limit_bounds_two_doors_and_an_answered_door_polls_nothing() {
   ));
   drop(recv);
   assert_eq!(tally.looks.get(), 2);
+}
+
+/// T-15: a limit cannot take the door's waker. The limit puts a context of no task in place of the
+/// one it is polled with, and never comes. At the first poll it is polled before the wait joins,
+/// and the wait still registers the door's own waker: the grant wakes it, and the next poll
+/// answers. One law for each of the four futures, as each polls its limit in its own poll.
+#[test]
+fn the_reserve_registers_its_own_waker_whatever_its_limit_does() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 0).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut door = tx.reserve_until(Single, Swaps);
+  assert!(
+    poll_with(&mut door, &waker).is_pending(),
+    "the reserve waits"
+  );
+  assert!(
+    rx.try_recv().unwrap().is_some(),
+    "a receive grants the reserve"
+  );
+  assert!(probe.take(), "the grant woke the door's own waker");
+  assert!(matches!(poll_with(&mut door, &waker), Poll::Ready(Ok(_))));
+}
+
+/// T-15, the send: as the reserve's law. The grant wakes the door, and its next poll commits.
+#[test]
+fn the_send_registers_its_own_waker_whatever_its_limit_does() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 0).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut door = tx.send_until(Single, 5, Swaps);
+  assert!(poll_with(&mut door, &waker).is_pending(), "the send waits");
+  assert_eq!(
+    rx.try_recv().unwrap().map(|received| received.into_item()),
+    Some(0)
+  );
+  assert!(probe.take(), "the grant woke the door's own waker");
+  assert!(matches!(poll_with(&mut door, &waker), Poll::Ready(Ok(()))));
+  assert_eq!(
+    rx.try_recv().unwrap().map(|received| received.into_item()),
+    Some(5)
+  );
+}
+
+/// T-15, the receive: a commit's notice wakes the door, and its next poll takes the item.
+#[test]
+fn the_receive_registers_its_own_waker_whatever_its_limit_does() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut door = rx.recv_until(Swaps);
+  assert!(
+    poll_with(&mut door, &waker).is_pending(),
+    "the receive waits"
+  );
+  tx.try_send(Single, 3).unwrap();
+  assert!(probe.take(), "the notice woke the door's own waker");
+  assert!(matches!(
+    poll_with(&mut door, &waker),
+    Poll::Ready(Ok(ref received)) if *received.item() == 3
+  ));
+}
+
+/// T-15, the batched receive: as the receive's law. Its next poll appends the item.
+#[test]
+fn the_batched_receive_registers_its_own_waker_whatever_its_limit_does() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut into = Vec::new();
+  let mut door = rx.recv_many_until(&mut into, 4, Swaps);
+  assert!(
+    poll_with(&mut door, &waker).is_pending(),
+    "the batched receive waits"
+  );
+  tx.try_send(Single, 3).unwrap();
+  assert!(probe.take(), "the notice woke the door's own waker");
+  assert!(matches!(
+    poll_with(&mut door, &waker),
+    Poll::Ready(Ok(held)) if held.get() == 1
+  ));
+  drop(door);
+  assert_eq!(into.len(), 1);
+}
+
+/// T-16: a limit whose output panics as it is dropped is not polled again. A send waits on a full
+/// lane; at its next poll the limit answers, and its output's drop unwinds out of the poll, which
+/// has recorded that the limit completed. Polled again, the door does not poll the limit: it hands
+/// the item back in `Timeout`, and no send waits in the lane.
+#[test]
+fn a_limit_whose_output_panics_as_it_drops_is_not_polled_again() {
+  let counts = Counts::default();
+  let (tx, _rx) = bounded::<Job<'_>>(cap(1)).unwrap();
+  tx.try_send(Single, Job::new(0, &counts)).unwrap();
+  let polls = Cell::new(0);
+  let (_, waker) = Probe::new();
+  let mut door = tx.send_until(Single, Job::new(1, &counts), Bomb { polls: &polls });
+  assert!(poll_with(&mut door, &waker).is_pending(), "the send waits");
+  assert_eq!(tx.snapshot().senders_waiting(Single), 1);
+  let unwound = catch_unwind(AssertUnwindSafe(|| poll_with(&mut door, &waker)));
+  assert!(
+    unwound.is_err(),
+    "the output's drop unwinds out of the poll"
+  );
+  assert_eq!(polls.get(), 2);
+  assert_eq!(counts.drops.get(), 0, "the unwind dropped no item");
+  let answered = poll_with(&mut door, &waker);
+  assert_eq!(polls.get(), 2, "the limit is not polled again");
+  assert!(
+    matches!(
+      answered,
+      Poll::Ready(Err(SendTimeoutError::Timeout(ref job))) if job.serial == 1
+    ),
+    "the next poll hands the item back"
+  );
+  assert_eq!(
+    tx.snapshot().senders_waiting(Single),
+    0,
+    "no send waits in the lane"
+  );
 }
 
 /// T-1, blocking: with room, or an item, each of the five doors answers at once, with no look at

@@ -181,7 +181,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
       index: self.shared.resolve(lane),
       lane,
       stage: Stage::Start(()),
-      limit,
+      limit: Limit::new(limit),
     }
   }
 
@@ -442,7 +442,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
       index: self.shared.resolve(lane),
       lane,
       stage: Stage::Start(item),
-      limit,
+      limit: Limit::new(limit),
     }
   }
 
@@ -1245,6 +1245,46 @@ pub(crate) enum Stage<S, W> {
   Answered,
 }
 
+/// A door's limit: the caller's future, and whether it has been seen complete.
+pub(crate) struct Limit<F> {
+  future: F,
+  /// Set where a poll of the limit answered, before its output is dropped: an output whose drop
+  /// unwinds leaves a limit that no later poll looks at again.
+  done: bool,
+}
+
+impl<F> Limit<F> {
+  pub(crate) fn new(future: F) -> Self {
+    Self {
+      future,
+      done: false,
+    }
+  }
+}
+
+impl<F: Future + Unpin> Limit<F> {
+  /// Whether the limit has completed: at this look, or at an earlier one, which this look does not
+  /// repeat.
+  ///
+  /// The limit is polled through a context of its own, made from the caller's waker. The door's
+  /// wait registers through the caller's context alone, so a limit that puts another context in
+  /// place of its own changes nothing the door registers.
+  pub(crate) fn poll_done(&mut self, cx: &Context<'_>) -> bool {
+    if self.done {
+      return true;
+    }
+    let mut own = Context::from_waker(cx.waker());
+    match Pin::new(&mut self.future).poll(&mut own) {
+      Poll::Pending => false,
+      Poll::Ready(output) => {
+        self.done = true;
+        drop(output);
+        true
+      }
+    }
+  }
+}
+
 /// The future of [`Sender::reserve_until`]: a [`Permit`], or why not.
 #[must_use = "a future does nothing unless polled"]
 pub struct ReserveUntil<'a, T, L: Lane, Y: Policy<L>, F> {
@@ -1253,7 +1293,7 @@ pub struct ReserveUntil<'a, T, L: Lane, Y: Policy<L>, F> {
   index: usize,
   lane: L,
   stage: Stage<(), Reserve<'a, T, L, Y>>,
-  limit: F,
+  limit: Limit<F>,
 }
 
 /// The wait is `Unpin`, and so is the limit.
@@ -1271,7 +1311,7 @@ impl<'a, T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for ReserveUntil<'a
         if let Some(answer) = this.try_once() {
           return Poll::Ready(answer);
         }
-        if Pin::new(&mut this.limit).poll(cx).is_ready() {
+        if this.limit.poll_done(cx) {
           return this.give_up();
         }
         this.wait(cx)
@@ -1279,7 +1319,7 @@ impl<'a, T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for ReserveUntil<'a
       // Every later poll: the wait, then the limit.
       Stage::Waiting(_) => {
         let polled = this.wait(cx);
-        if polled.is_pending() && Pin::new(&mut this.limit).poll(cx).is_ready() {
+        if polled.is_pending() && this.limit.poll_done(cx) {
           return this.give_up();
         }
         polled
@@ -1350,7 +1390,7 @@ pub struct SendingUntil<'a, T, L: Lane, Y: Policy<L>, F> {
   lane: L,
   /// The item is here before the first poll, and in the wait after it.
   stage: Stage<T, Sending<'a, T, L, Y>>,
-  limit: F,
+  limit: Limit<F>,
 }
 
 /// The item is moved, never pinned; the wait is `Unpin`, and so is the limit.
@@ -1367,14 +1407,14 @@ impl<T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for SendingUntil<'_, T,
         if let Some(answer) = this.try_once() {
           return Poll::Ready(answer);
         }
-        if Pin::new(&mut this.limit).poll(cx).is_ready() {
+        if this.limit.poll_done(cx) {
           return this.give_up();
         }
         this.wait(cx)
       }
       Stage::Waiting(_) => {
         let polled = this.wait(cx);
-        if polled.is_pending() && Pin::new(&mut this.limit).poll(cx).is_ready() {
+        if polled.is_pending() && this.limit.poll_done(cx) {
           return this.give_up();
         }
         polled
