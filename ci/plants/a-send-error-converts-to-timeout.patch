@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/error.rs b/fairlane/src/error.rs
+index 8c2c647..f3f06c9 100644
+--- a/fairlane/src/error.rs
++++ b/fairlane/src/error.rs
+@@ -191,7 +191,7 @@ impl<T> SendTimeoutError<T> {
+ impl<T> From<SendError<T>> for SendTimeoutError<T> {
+   #[inline]
+   fn from(SendError(item): SendError<T>) -> Self {
+-    Self::Closed(item)
++    Self::Timeout(item)
+   }
+ }
+ 

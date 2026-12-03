@@ -40,3 +40,51 @@ fn model_with_branches(max_branches: usize, f: impl Fn() + Sync + Send + 'static
     builder.preemption_bound
   );
 }
+
+/// A limit that another thread sets off once, for the awaited doors with a limit: a loom flag and a
+/// loom `AtomicWaker`. A poll registers its waker before it reads the flag, and [`fire`] sets the
+/// flag before it wakes, so a firing between the two is never lost.
+///
+/// [`fire`]: Self::fire
+#[derive(Clone)]
+struct Fuse(loom::sync::Arc<Fired>);
+
+/// What a [`Fuse`] and its clones share.
+struct Fired {
+  fired: loom::sync::atomic::AtomicBool,
+  waker: loom::future::AtomicWaker,
+}
+
+impl Fuse {
+  fn new() -> Self {
+    Self(loom::sync::Arc::new(Fired {
+      fired: loom::sync::atomic::AtomicBool::new(false),
+      waker: loom::future::AtomicWaker::new(),
+    }))
+  }
+
+  /// Sets the fuse off, and wakes the door that last polled it.
+  fn fire(&self) {
+    self
+      .0
+      .fired
+      .store(true, loom::sync::atomic::Ordering::SeqCst);
+    self.0.waker.wake();
+  }
+}
+
+impl core::future::Future for Fuse {
+  type Output = ();
+
+  fn poll(
+    self: core::pin::Pin<&mut Self>,
+    cx: &mut core::task::Context<'_>,
+  ) -> core::task::Poll<()> {
+    self.0.waker.register_by_ref(cx.waker());
+    if self.0.fired.load(loom::sync::atomic::Ordering::SeqCst) {
+      core::task::Poll::Ready(())
+    } else {
+      core::task::Poll::Pending
+    }
+  }
+}

@@ -37,7 +37,10 @@ pub use channel::{bounded, channel, channel_with};
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
 pub use clock::ManualClock;
 pub use clock::{Clock, Moment, Monotonic};
-pub use error::{Closed, Ended, RouteError, SendError, TryReserveError, TrySendError};
+pub use error::{
+  Closed, Ended, RecvManyTimeoutError, RecvTimeoutError, ReserveTimeoutError, RouteError,
+  SendError, SendTimeoutError, TryReserveError, TrySendError,
+};
 pub use lane::{Lane, PerLane, Single};
 pub use options::{LaneOptions, Malformed, Options};
 pub use permit::{OwnedPermit, Permit};
@@ -46,9 +49,11 @@ pub use policy::{
   Policy, Stamps, Strict,
 };
 pub use quota::Quota;
-pub use receiver::{Received, Receiver, Recv, RecvMany, RecvManyError};
+pub use receiver::{Received, Receiver, Recv, RecvMany, RecvManyError, RecvManyUntil, RecvUntil};
 pub use routed::Routed;
-pub use sender::{Reserve, ReserveOwned, Sender, Sending, WeakSender, WhenClosed};
+pub use sender::{
+  Reserve, ReserveOwned, ReserveUntil, Sender, Sending, SendingUntil, WeakSender, WhenClosed,
+};
 pub use snapshot::Snapshot;
 
 /// `#[derive(Lane)]` for a fieldless enum: the lanes in declaration order, index 0 first.

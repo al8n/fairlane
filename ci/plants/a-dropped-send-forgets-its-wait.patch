@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+index e215eba..360400d 100644
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -1078,6 +1078,12 @@ impl<T, L: Lane, Y: Policy<L>, F> SendingUntil<'_, T, L, Y, F> {
+   }
+ }
+ 
++impl<T, L: Lane, Y: Policy<L>, F> Drop for SendingUntil<'_, T, L, Y, F> {
++  fn drop(&mut self) {
++    mem::forget(mem::replace(&mut self.stage, Stage::Answered));
++  }
++}
++
+ impl<T, L: Lane, Y: Policy<L>, F> fmt::Debug for SendingUntil<'_, T, L, Y, F> {
+   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+     f.debug_struct("SendingUntil")

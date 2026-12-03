@@ -32,3 +32,15 @@ a-dropped-reserve-waits-for-the-lines-lock.patch channel::tests::close::a_reserv
 a-reserve-about-to-join-waits-for-the-lines-lock.patch reserves::tests::a_reserve_about_to_join_reads_the_seal_before_the_lock
 a-close-wakes-a-line-it-did-not-seal.patch channel::tests::close::the_last_senders_close_does_not_wait_for_the_closer_that_sealed
 a-sealed-rooms-proof-waits-for-the-lines-lock.patch channel::tests::close::the_last_senders_close_does_not_wait_for_the_closer_that_sealed
+the-door-looks-at-its-limit-before-it-tries.patch channel::tests::limit::a_door_with_room_or_an_item_answers_at_once_awaited
+the-first-poll-joins-before-it-looks.patch channel::tests::limit::a_limit_that_has_come_joins_no_line_awaited
+leave-on-a-granted-place-frees-nothing.patch channel::tests::limit::a_reserve_granted_then_given_up_passes_its_grant_on_awaited
+a-dropped-receive-spends-its-notice.patch channel::tests::limit::a_receive_woken_then_given_up_gives_its_notice_again_awaited
+taking-the-item-leaves-it-in-the-send.patch channel::tests::limit::a_send_with_a_limit_hands_its_item_back_awaited
+the-limit-is-looked-at-before-the-wait.patch channel::tests::limit::a_close_that_comes_with_the_limit_answers_the_close_awaited
+the-limit-is-looked-at-before-the-wait.patch channel::tests::limit::the_wait_wins_a_tie_awaited
+the-batched-door-looks-before-it-tries.patch channel::tests::limit::the_batched_door_with_a_limit_awaited
+a-send-error-converts-to-timeout.patch channel::tests::limit::the_timeout_errors_faces
+the-limit-is-polled-with-a-waker-that-wakes-nobody.patch channel::tests::limit::the_limit_wakes_the_task_awaited
+a-dropped-send-forgets-its-wait.patch channel::tests::limit::a_dropped_door_leaves_its_line_awaited
+an-answered-door-polls-its-limit.patch channel::tests::limit::one_limit_bounds_two_doors_and_an_answered_door_polls_nothing

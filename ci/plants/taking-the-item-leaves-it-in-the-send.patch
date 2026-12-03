@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+index e215eba..e92d06b 100644
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -864,7 +864,7 @@ impl<T, L: Lane, Y: Policy<L>> Sending<'_, T, L, Y> {
+   /// [`SendingUntil`] takes it so where its limit comes first. `None` once sent.
+   #[inline]
+   pub(crate) fn take_item(&mut self) -> Option<T> {
+-    self.item.take()
++    None
+   }
+ }
+ 
