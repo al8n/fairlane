@@ -442,7 +442,9 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// in its waiter's place by the state changes, and delivered after them, a chunk at a time: a
   /// waker is user code, and one that panics leaves no lane open. A concurrent close, or a lane
   /// closed by a send that spends its last position, may deliver an owed wake first, while a
-  /// later lane is still open; none is lost.
+  /// later lane is still open; none is lost. A wake is delivered by the thread that took it from
+  /// its waiter's place, a send's as a close's: a thread paused there delays that wake, and does
+  /// not lose it.
   pub(crate) fn close(&self) -> bool {
     let first = self.shut();
     let mut wakes = Wakes::new();

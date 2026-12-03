@@ -185,9 +185,10 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///
   /// A close marks lane by lane. Every waiter it resolves is woken, on this thread or on a thread
   /// whose close, or whose send to a lane that spends its last position, delivers that wake first,
-  /// and none is lost. A waiter woken by one lane's close may find a later lane still open until
-  /// this call completes. Their wakers must keep the crate's contract ("Wakers, policies and
-  /// items").
+  /// and none is lost. A wake is delivered by the thread that took it, so a thread paused there
+  /// delays that wake, and does not lose it. A waiter woken by one lane's close may find a later
+  /// lane still open until this call completes. Their wakers must keep the crate's contract
+  /// ("Wakers, policies and items").
   #[inline]
   pub fn close(&self) -> bool {
     self.shared.close()

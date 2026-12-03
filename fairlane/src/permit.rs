@@ -5,7 +5,7 @@ use crate::{
 };
 
 /// Room held in one lane, borrowed from its sender. Its `send` commits an item there and never
-/// waits.
+/// waits for capacity.
 ///
 /// Dropping it unsent gives the room back, to the lane's oldest waiting reserve first.
 #[must_use = "dropping a permit gives its room back unused"]
@@ -38,9 +38,9 @@ impl<'a, T, L: Lane, Y: Policy<L>> Permit<'a, T, L, Y> {
   /// Where its position wraps onto a cell that a receiver has claimed and is still freeing, it
   /// spins, then yields its thread, until that receiver runs again.
   ///
-  /// It fails only where the channel closed after the permit was granted, or where the lane has
-  /// taken its 2^63 − 1 items and closed alone ([`Received::ordinal`](crate::Received::ordinal));
-  /// it then hands the item back and lets the room go.
+  /// It fails only where the permit's lane closed after the permit was granted: with the channel,
+  /// or alone, having taken its 2^63 − 1 items ([`Received::ordinal`](crate::Received::ordinal)).
+  /// It then hands the item back and lets the room go.
   ///
   /// # Panics
   ///
