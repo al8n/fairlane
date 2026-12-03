@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/choice.rs b/fairlane/src/choice.rs
-index 749d4d6..21bb4bb 100644
+index 4e10bea..65bee75 100644
 --- a/fairlane/src/choice.rs
 +++ b/fairlane/src/choice.rs
-@@ -90,6 +90,7 @@ impl<L: Lane> Cut<L> {
+@@ -92,6 +92,7 @@ impl<L: Lane> Cut<L> {
        // Whether this pass read a lane empty, and whether it found another holding after that.
        let mut read_empty = false;
        let mut torn = false;
@@ -10,7 +10,7 @@ index 749d4d6..21bb4bb 100644
        for index in (0..lane_count::<L>()).rev() {
          if cut.as_slice()[index] || !admits(index) {
            continue;
-@@ -97,11 +98,12 @@ impl<L: Lane> Cut<L> {
+@@ -99,11 +100,12 @@ impl<L: Lane> Cut<L> {
          if holds(index) {
            cut.as_mut_slice()[index] = true;
            torn |= read_empty;

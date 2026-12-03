@@ -80,10 +80,12 @@ impl<L: Lane> Cut<L> {
   /// - every lane of the cut was found holding at or before that instant, and held an item then;
   /// - every other admitted lane was read empty after it, and was empty then.
   ///
-  /// A torn pass found a lane, and a lane is found once, so `k` admitted lanes take `k` passes at
-  /// most, however fast the senders commit. One pass is all where nothing is queued, where every
-  /// lane holds an item, and where every lane that holds one is below every empty one: the lowest
-  /// priority is read first for that last case, the urgent lanes idle and the others busy.
+  /// A torn pass found a lane, and a lane is found once, so `k ≥ 1` admitted lanes take `k` passes
+  /// at most, however fast the senders commit. With no lane admitted, which every receiving door
+  /// refuses before it reads, the one pass reads nothing. One pass is all where nothing is queued,
+  /// where every lane holds an item, and where every lane that holds one is below every empty one:
+  /// the lowest priority is read first for that last case, the urgent lanes idle and the others
+  /// busy.
   pub(crate) fn read(admits: impl Fn(usize) -> bool, mut holds: impl FnMut(usize) -> bool) -> Self {
     let mut cut = PerLane::<bool, L>::filled(false);
     loop {

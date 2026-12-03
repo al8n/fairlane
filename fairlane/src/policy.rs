@@ -130,6 +130,10 @@ impl<L: Lane, S: Copy> LaneView<L, S> {
   }
 
   /// How many items `lane` holds; 0 for a lane not in the view.
+  ///
+  /// In a channel's view it is read after the view's instant (see [`Policy`]). Under concurrent
+  /// sends the depths of two lanes may then be ones that no instant held together, so a policy
+  /// whose choice depends on them is not one instant's choice.
   #[inline]
   pub fn queued(&self, lane: L) -> usize {
     self.reading(lane).map_or(0, |reading| reading.queued)

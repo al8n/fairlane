@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/choice.rs b/fairlane/src/choice.rs
-index 749d4d6..0b516a5 100644
+index 4e10bea..94a2411 100644
 --- a/fairlane/src/choice.rs
 +++ b/fairlane/src/choice.rs
-@@ -101,9 +101,8 @@ impl<L: Lane> Cut<L> {
+@@ -103,9 +103,8 @@ impl<L: Lane> Cut<L> {
            read_empty = true;
          }
        }

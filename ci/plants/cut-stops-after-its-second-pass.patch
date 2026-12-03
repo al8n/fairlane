@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/choice.rs b/fairlane/src/choice.rs
-index 749d4d6..08fc944 100644
+index 4e10bea..8adeb41 100644
 --- a/fairlane/src/choice.rs
 +++ b/fairlane/src/choice.rs
-@@ -86,7 +86,9 @@ impl<L: Lane> Cut<L> {
-   /// priority is read first for that last case, the urgent lanes idle and the others busy.
+@@ -88,7 +88,9 @@ impl<L: Lane> Cut<L> {
+   /// busy.
    pub(crate) fn read(admits: impl Fn(usize) -> bool, mut holds: impl FnMut(usize) -> bool) -> Self {
      let mut cut = PerLane::<bool, L>::filled(false);
 +    let mut passes = 0;
@@ -12,7 +12,7 @@ index 749d4d6..08fc944 100644
        // Whether this pass read a lane empty, and whether it found another holding after that.
        let mut read_empty = false;
        let mut torn = false;
-@@ -101,7 +103,7 @@ impl<L: Lane> Cut<L> {
+@@ -103,7 +105,7 @@ impl<L: Lane> Cut<L> {
            read_empty = true;
          }
        }
