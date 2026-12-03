@@ -150,8 +150,13 @@ impl<L: Lane, S: Copy> LaneView<L, S> {
     self.reading(lane).and_then(|reading| reading.oldest)
   }
 
-  /// How many items of other lanes were taken since `lane`'s last one; 0 for a lane not in the
-  /// view.
+  /// How many items of other lanes were taken while `lane` was in their view, since `lane`'s last
+  /// one; 0 for a lane not in the view.
+  ///
+  /// The channel counts a take for `lane` only where the view it was chosen from held `lane`: the
+  /// receive's quota admitted `lane`, and `lane` held an item. A receive restricted to lane A
+  /// leaves a waiting lane B's count as it was. A take from an express lane is chosen from no
+  /// view, and counts for no lane.
   ///
   /// A `u64`: each take moves a count by at most one, so a count reaches `u64::MAX` only after
   /// 2⁶⁴ − 1 takes while its lane waits, over five centuries at one take a nanosecond, and every
