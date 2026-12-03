@@ -15,7 +15,7 @@ fn a_reserve_that_reads_closed_has_closed_its_lane() {
   let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
   let permit = tx.try_reserve(Single).unwrap();
   let state = tx.shared().lane_at(0);
-  state.reserves.close(&state.remaining);
+  let _sealed = state.reserves.close(&state.remaining);
   assert!(!state.ring.is_closed(), "the seal alone marks nothing");
   assert_eq!(tx.try_reserve(Single).err(), Some(TryReserveError::Closed));
   assert!(
@@ -36,7 +36,7 @@ fn a_waiting_reserve_that_reads_closed_has_closed_its_lane() {
   let mut waiting = tx.reserve(Single);
   assert!(poll_with(&mut waiting, &waker).is_pending());
   let state = tx.shared().lane_at(0);
-  state.reserves.close(&state.remaining);
+  let _sealed = state.reserves.close(&state.remaining);
   assert!(!state.ring.is_closed(), "the seal alone marks nothing");
   assert!(matches!(
     poll_with(&mut waiting, &waker),
@@ -76,6 +76,26 @@ fn a_spent_lane_is_open_until_its_room_is_sealed() {
     tx.try_reserve(Three::B).err(),
     Some(TryReserveError::Closed)
   );
+}
+
+/// A channel is closed once every lane's ring is marked, whoever marked it. Its lanes are closed
+/// here one by one, with no close of the channel: `is_closed` turns true with the last, and a
+/// `closed()` future in line reads ready when it is polled.
+#[test]
+fn a_channel_reads_closed_once_every_lane_is_marked() {
+  let options = Options::from_fn(|_| LaneOptions::new(cap(1)));
+  let (tx, rx) = channel_with::<u32, Three, _>(options, Strict).unwrap();
+  let (_, waker) = Probe::new();
+  let mut closed = tx.closed();
+  assert!(poll_with(&mut closed, &waker).is_pending());
+  for index in 0..3 {
+    assert!(!tx.is_closed(), "a lane is still open");
+    tx.shared().lane_at(index).close();
+  }
+  assert!(tx.is_closed());
+  assert!(rx.is_closed());
+  assert!(tx.snapshot().is_closed());
+  assert_eq!(poll_with(&mut closed, &waker), Poll::Ready(()));
 }
 
 /// A channel is closed once every lane is. Where every lane closes alone, at its last position,

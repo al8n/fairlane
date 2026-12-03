@@ -157,8 +157,8 @@ fn mk3_a_push_of_the_next_lap_waits_for_a_slow_popper() {
 }
 
 /// Two pushers race for a ring's last position: one commits there, the other finds every position
-/// spent and gets its item back, and the ring is closed. The committed item is popped with its
-/// ordinal, and the ring ends.
+/// spent and gets its item back. Neither marks the ring: its lane closes it, sealing its room
+/// first. The committed item is popped with its ordinal.
 #[test]
 fn mk5_the_last_position_is_committed_once() {
   model(|| {
@@ -183,9 +183,12 @@ fn mk5_the_last_position_is_committed_once() {
         .any(|p| matches!(p, Err(Refused::Exhausted(_)))),
       "the other finds every position spent"
     );
-    assert!(ring.is_closed());
+    assert!(
+      !ring.is_closed(),
+      "a push that finds the positions spent marks nothing"
+    );
     assert_eq!(ring.pop().map(|popped| popped.ordinal), Some(LAST));
     assert!(ring.pop().is_none());
-    assert!(ring.is_ended());
+    assert!(!ring.is_ended());
   });
 }

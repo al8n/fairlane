@@ -79,7 +79,7 @@ impl<L: Lane> Snapshot<L> {
     self.lanes.get(lane).received
   }
 
-  /// Whether the channel is closed: nothing more is taken in.
+  /// Whether the channel is closed, every lane of it: nothing more is taken in.
   #[inline]
   pub fn is_closed(&self) -> bool {
     self.closed

@@ -6,7 +6,8 @@
 //! - **Positions.** `tail` counts every position ever claimed by a push and `head` every position
 //!   ever claimed by a pop. Position `p` lives in cell `p & mask`. Positions run to `MARK - 2`, so
 //!   a ring takes 2^63 − 1 pushes in its life and the tail never carries into the mark: a push
-//!   that finds every position spent claims none, closes the ring, and gets its item back.
+//!   that finds every position spent claims none and gets its item back. It marks nothing: its
+//!   lane then closes, which seals the lane's room before it marks the ring.
 //! - **A cell's sequence** says whose turn it is at that cell: `p` while it is free for the push of
 //!   position `p`; `p + 1` once that push has written it; `p + len` once the pop of `p` has read
 //!   it, which frees it for the push of the next lap.
@@ -34,7 +35,9 @@
 //!   {5}, then {5, 6}, then {6}). Neither loom 0.7 nor miri can show that reordering: neither
 //!   lets a load read a write that comes later in its interleaving.
 //! - **The close** sets the mark with one `fetch_or`. A push's compare-and-swap expects an unmarked
-//!   tail, so no push is committed after the mark; one that loses to it gets its item back.
+//!   tail, so no push is committed after the mark; one that loses to it gets its item back. The
+//!   mark is its lane's one close instant, and it asks for proof that the lane's room is sealed
+//!   ([`Sealed`]): a ring cannot be marked first, and the ring alone cannot mark itself.
 //! - **Progress.** No operation takes a lock, and none is lock-free in the formal sense: a push or a
 //!   pop descheduled after it claims its position, and before it publishes the cell, holds up the
 //!   pop of that position, or the next lap's push into that cell. That one spins, then yields its
@@ -44,7 +47,10 @@ use core::{alloc::Layout, mem::MaybeUninit};
 
 use crossbeam_utils::CachePadded;
 
-use crate::sync::{AtomicU64, Ordering, Spin, UnsafeCell};
+use crate::{
+  remaining::Sealed,
+  sync::{AtomicU64, Ordering, Spin, UnsafeCell},
+};
 
 /// The close mark: the top bit of the tail.
 const MARK: u64 = 1 << 63;
@@ -66,8 +72,8 @@ struct Cell<T> {
 pub(crate) enum Refused<T> {
   /// The ring is closed.
   Closed(T),
-  /// Every position of the ring is spent, and the ring is closed for it: by this push, or by an
-  /// earlier one that found it so.
+  /// Every position of the ring is spent. The push marks nothing: its lane closes for it, sealing
+  /// its room before it marks the ring.
   Exhausted(T),
 }
 
@@ -159,12 +165,12 @@ impl<T, S: Copy> Ring<T, S> {
     let mut tail = self.tail.load(Ordering::Relaxed);
     // One comparison covers both refusals: a marked tail is above every position.
     if tail > LAST {
-      return Err(self.refuse(item, tail));
+      return Err(Self::refuse(item, tail));
     }
     let stamp = self.stamps.is_some().then(stamp);
     let position = loop {
       if tail > LAST {
-        return Err(self.refuse(item, tail));
+        return Err(Self::refuse(item, tail));
       }
       // `SeqCst`: a receiver going to sleep counts itself before it reads the tail, and this push
       // reads that count after it moves the tail. One of the two sees the other.
@@ -217,12 +223,11 @@ impl<T, S: Copy> Ring<T, S> {
   }
 
   /// Why a push that read `tail` claims nothing. A tail at `LAST + 1`, marked or not, has spent
-  /// every position; the push sets the mark, where no close has, so that every later push and the
-  /// lane's end read it.
+  /// every position. The push sets no mark: it holds no proof that the lane's room is sealed, so
+  /// its lane closes for it, and every later push finds the positions spent as this one did.
   #[cold]
-  fn refuse(&self, item: T, tail: u64) -> Refused<T> {
+  fn refuse(item: T, tail: u64) -> Refused<T> {
     if tail & !MARK > LAST {
-      self.close();
       Refused::Exhausted(item)
     } else {
       Refused::Closed(item)
@@ -290,13 +295,16 @@ impl<T, S: Copy> Ring<T, S> {
     }
   }
 
-  /// Sets the close mark. True where this call set it.
+  /// Sets the close mark: its lane's one close instant. True where this call set it.
+  ///
+  /// It takes the proof that the lane's room is sealed, so the mark never comes first: no reserve
+  /// is granted on a lane whose ring is marked.
   #[inline]
-  pub(crate) fn close(&self) -> bool {
+  pub(crate) fn close(&self, _sealed: &Sealed) -> bool {
     self.tail.fetch_or(MARK, Ordering::SeqCst) & MARK == 0
   }
 
-  #[cfg(test)]
+  /// Whether the close mark is set. Once true it stays true.
   #[inline]
   pub(crate) fn is_closed(&self) -> bool {
     self.tail.load(Ordering::SeqCst) & MARK != 0

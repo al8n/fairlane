@@ -12,7 +12,6 @@ use crate::{
   park::park_on,
   permit::{OwnedPermit, Permit},
   policy::{DefaultPolicy, Policy},
-  remaining::Refusal,
   reserves::Wait,
   snapshot::Snapshot,
   sync::Arc,
@@ -70,11 +69,11 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   }
 
   fn try_reserve_at(&self, index: usize, lane: L) -> Result<Permit<'_, T, L, Y>, TryReserveError> {
-    match self.shared.lane_at(index).remaining.try_take() {
-      Ok(()) => Ok(Permit::new(&self.shared, index, lane)),
-      Err(Refusal::Busy) => Err(TryReserveError::Full),
-      Err(Refusal::Closed) => Err(TryReserveError::Closed),
-    }
+    self
+      .shared
+      .lane_at(index)
+      .try_reserve()
+      .map(|()| Permit::new(&self.shared, index, lane))
   }
 
   /// [`reserve`](Self::reserve), parking this thread while it waits.
@@ -180,6 +179,10 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// while an earlier lane is closed; once this call returns, nothing commits anywhere. True for
   /// the one call that closed the channel.
   ///
+  /// A lane is closed at one instant. From it on no permit commits to the lane, and a receive
+  /// that finds the lane empty reads it ended; before it no reserve of the lane answers
+  /// [`Closed`].
+  ///
   /// A close marks lane by lane. Every waiter it resolves is woken, on this thread or on a thread
   /// whose close, or whose send to a lane that spends its last position, delivers that wake first,
   /// and none is lost. A waiter woken by one lane's close may find a later lane still open until
@@ -190,7 +193,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
     self.shared.close()
   }
 
-  /// Whether the channel is closed.
+  /// Whether the channel is closed: every lane is, by a close or each alone at its last position.
   #[inline]
   pub fn is_closed(&self) -> bool {
     self.shared.is_closed()
@@ -254,17 +257,15 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     cx: &mut Context<'_>,
     spare: &mut Spare,
   ) -> Poll<Result<(), Closed>> {
-    let state = self.lane_at(index);
-    state
-      .reserves
-      .poll(&state.remaining, wait, cx.waker(), spare, self.address())
+    self
+      .lane_at(index)
+      .poll_reserve(wait, cx.waker(), spare, self.address())
   }
 
   /// A reserve dropped: one that waits leaves the line, passing on a grant it holds.
   #[inline]
   fn leave_reserve(&self, index: usize, wait: &mut Wait) {
-    let state = self.lane_at(index);
-    state.reserves.leave(&state.remaining, wait);
+    self.lane_at(index).leave_reserve(wait);
   }
 }
 

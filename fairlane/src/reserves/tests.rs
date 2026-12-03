@@ -249,13 +249,13 @@ fn a_reserve_that_does_not_join_the_line_makes_no_room_in_it() {
   let shut = Remaining::new(0);
   shut.update(|current| closed(current, 0));
   let came_back = Remaining::new(1);
-  for (remaining, expected) in [(&shut, Err(Closed)), (&came_back, Ok(()))] {
+  for (remaining, granted) in [(&shut, false), (&came_back, true)] {
     let mut wait = Wait::Start;
     let mut spare = Spare::new();
     let verdict = reserves.begin(remaining, &mut wait, waker.clone(), &mut spare);
     assert!(
-      matches!(verdict, Poll::Ready(answer) if answer == expected),
-      "a closed lane answers `Closed`, and a unit that came back is taken"
+      matches!(verdict, Poll::Ready(answer) if answer.is_ok() == granted),
+      "a sealed room answers with its proof, and a unit that came back is taken"
     );
     assert!(matches!(wait, Wait::Done));
   }
