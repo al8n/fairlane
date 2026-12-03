@@ -232,6 +232,33 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   pub fn snapshot(&self) -> Snapshot<L> {
     self.shared.snapshot()
   }
+
+  /// The channel's senders: every [`Sender`], those held by an [`OwnedPermit`] and by a pending
+  /// [`reserve_owned`](Self::reserve_owned) among them. A borrowed permit or future holds none of
+  /// its own. Read through a sender, it is at least 1.
+  ///
+  /// One reading, true at one instant during the call: by the time it is compared, handles may
+  /// have been cloned or dropped. Never decide liveness by a count:
+  /// [`is_closed`](Self::is_closed), [`closed`](Self::closed) and a send's answer are the doors for
+  /// that.
+  #[inline]
+  pub fn sender_count(&self) -> usize {
+    self.shared.sender_count()
+  }
+
+  /// The channel's receivers, read as [`sender_count`](Self::sender_count) is. Zero, read through a
+  /// sender, says that every receiver has gone, and the channel is closed or closing.
+  #[inline]
+  pub fn receiver_count(&self) -> usize {
+    self.shared.receiver_count()
+  }
+
+  /// Whether `other` is a sender of the same channel: an identity, true for as long as both
+  /// live. Two channels made from equal options are not the same channel.
+  #[inline]
+  pub fn same_channel(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.shared, &other.shared)
+  }
 }
 
 /// The routed doors: on a channel whose item is a [`Routed`] message among the channel's own lanes,

@@ -698,6 +698,28 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   pub fn snapshot(&self) -> Snapshot<L> {
     self.shared.snapshot()
   }
+
+  /// The channel's senders, read as [`Sender::sender_count`](crate::Sender::sender_count) reads
+  /// them: one reading, true at one instant during the call. Zero, read through a receiver, says
+  /// that every sender has gone, and the channel is closed or closing.
+  #[inline]
+  pub fn sender_count(&self) -> usize {
+    self.shared.sender_count()
+  }
+
+  /// The channel's receivers: every [`Receiver`]. Read through a receiver, it is at least 1. A
+  /// snapshot, as [`sender_count`](Self::sender_count) is: never decide liveness by a count.
+  #[inline]
+  pub fn receiver_count(&self) -> usize {
+    self.shared.receiver_count()
+  }
+
+  /// Whether `other` is a receiver of the same channel: an identity, true for as long as both
+  /// live. Two channels made from equal options are not the same channel.
+  #[inline]
+  pub fn same_channel(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.shared, &other.shared)
+  }
 }
 
 impl<T, L: Lane, Y: Policy<L>> Clone for Receiver<T, L, Y> {

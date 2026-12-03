@@ -580,6 +580,7 @@ mod contracts;
 mod differential;
 #[cfg(feature = "test-util")]
 mod differential_lanes;
+mod handles;
 mod lanes;
 mod linearizability;
 mod routed;
