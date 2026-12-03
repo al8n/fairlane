@@ -26,6 +26,9 @@ pub fn choose<L: Lane, Y: Policy<L>>(view: &LaneView<L, Y::Stamp>, policy: &Y) -
 /// After an item of `served` was taken: `served`'s passed-over count is zero, and every other lane
 /// of the view has one more. A lane outside the view keeps its count. A count stops at `u64::MAX`,
 /// 2⁶⁴ − 1 takes on, rather than wrap; see [`LaneView::passed_over`].
+///
+/// The view is to be one instant's reading of the lanes: a lane left out of it while it held an
+/// item is passed over without being counted.
 #[inline]
 pub fn count<L: Lane, S: Copy>(
   passed_over: &mut PerLane<u64, L>,
@@ -47,6 +50,68 @@ pub fn count<L: Lane, S: Copy>(
 #[inline]
 pub(crate) fn fits(held: usize, limit: usize, lane_limit: usize) -> bool {
   held < limit.min(lane_limit)
+}
+
+/// The lanes that held an item at ONE instant: what a choice reads before it chooses.
+///
+/// The lanes are read one after another, while senders commit without the choice lock. One pass
+/// alone can answer lanes that no instant held together: a lane is read empty and then takes an
+/// item, a lane above it takes one after that, and is read holding it. A view made of that pass
+/// would hold the higher lane without the lower one, and the lower lane's pass would go
+/// uncounted. [`read`](Self::read) is the only way to a `Cut`, and it reads again until what it
+/// answers is one instant's.
+pub(crate) struct Cut<L: Lane> {
+  holds: PerLane<bool, L>,
+}
+
+impl<L: Lane> Cut<L> {
+  /// Reads the lanes `admits` names, lowest priority first, through `holds`, which answers
+  /// whether one lane holds an item now.
+  ///
+  /// The caller holds the choice lock: only its holder pops, and `holds` takes no item out of its
+  /// lane. So while this runs a lane can come to hold an item and cannot stop holding one, and a
+  /// lane found holding is not read again.
+  ///
+  /// A pass is torn where it finds a lane holding after it read another empty, since the empty
+  /// one may hold an item by then. The lanes not yet found holding are then read again, until a
+  /// pass is not torn. In that last pass every lane found holding was read before every lane read
+  /// empty. Take the instant at which it found the last of them, or its start where it found none:
+  ///
+  /// - every lane of the cut was found holding at or before that instant, and held an item then;
+  /// - every other admitted lane was read empty after it, and was empty then.
+  ///
+  /// A torn pass found a lane, and a lane is found once, so `k` admitted lanes take `k` passes at
+  /// most, however fast the senders commit. One pass is all where nothing is queued, where every
+  /// lane holds an item, and where every lane that holds one is below every empty one: the lowest
+  /// priority is read first for that last case, the urgent lanes idle and the others busy.
+  pub(crate) fn read(admits: impl Fn(usize) -> bool, mut holds: impl FnMut(usize) -> bool) -> Self {
+    let mut cut = PerLane::<bool, L>::filled(false);
+    loop {
+      // Whether this pass read a lane empty, and whether it found another holding after that.
+      let mut read_empty = false;
+      let mut torn = false;
+      for index in (0..lane_count::<L>()).rev() {
+        if cut.as_slice()[index] || !admits(index) {
+          continue;
+        }
+        if holds(index) {
+          cut.as_mut_slice()[index] = true;
+          torn |= read_empty;
+        } else {
+          read_empty = true;
+        }
+      }
+      if !torn {
+        return Self { holds: cut };
+      }
+    }
+  }
+
+  /// Whether lane `index` held an item at the cut's instant.
+  #[inline]
+  pub(crate) fn holds(&self, index: usize) -> bool {
+    *self.holds.at(index)
+  }
 }
 
 /// What the receiving side's lock guards, on a channel of two lanes or more.

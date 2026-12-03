@@ -34,7 +34,7 @@ impl Lane for Three {
   }
 }
 
-/// A vocabulary of `N` lanes, numbered: the most a channel holds, and one more.
+/// A vocabulary of `N` lanes, numbered: four, the most a channel holds, and one more than that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Wide<const N: usize>(pub(crate) u16);
 
@@ -58,6 +58,7 @@ macro_rules! wide {
   };
 }
 
+wide!(4, typenum::U4);
 wide!(256, typenum::U256);
 wide!(257, typenum::U257);
 

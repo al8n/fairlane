@@ -41,8 +41,9 @@ pub const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(2);
 /// What a receive had taken is the caller's; the item a send was given by value may be dropped by
 /// the unwind, after its room is given back.
 ///
-/// The lanes of one view are read at different instants, one after another, so a view is not one
-/// atomic reading of the channel.
+/// The lanes of one view are those that waited at one instant of the choice. A lane's
+/// [`queued`](LaneView::queued) is read after that instant: it may count an item committed since,
+/// and is never below what the lane held then.
 pub trait Policy<L: Lane>: Send + Sync + 'static {
   /// What is recorded with each item at its commit. `()` records nothing and costs nothing.
   ///

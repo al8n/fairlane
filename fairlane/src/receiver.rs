@@ -11,7 +11,7 @@ use hybrid_array::Array;
 use crate::{
   arrivals::Receive,
   channel::Shared,
-  choice::{Choice, choose, fits},
+  choice::{Choice, Cut, choose, fits},
   error::Ended,
   lane::{Lane, PerLane, Single, lane_count},
   park::park_on,
@@ -227,10 +227,12 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// A channel of two lanes or more: one receiver chooses at a time, under the choice lock, for a
   /// whole batch. For each item:
   ///
-  /// 1. the lanes the quota admits are read, LOWEST priority first: whether each holds an item,
-  ///    how many, and the stamp of its oldest. Only the lock's holder pops, so a lane can gain
-  ///    items and not lose any: a lane read as empty was empty from the lock's taking until its
-  ///    read, and every lane above the chosen one was found empty after it was;
+  /// 1. the lanes the quota admits are read as ONE INSTANT ([`Cut`]): LOWEST priority first, and
+  ///    again where a lane was found holding an item after another had been read empty, since the
+  ///    empty one may hold an item by then. Only the lock's holder pops, so a lane can gain items
+  ///    and not lose any: the lanes read as holding are exactly those that held an item at one
+  ///    instant of the reading. The policy's view adds how many items each holds, read after
+  ///    that instant, and the stamp of its oldest;
   /// 2. the first express lane that holds an item is chosen; else the lane the policy says is owed;
   ///    else the first lane that holds an item;
   /// 3. where taking it would break the chosen lane's limit, the batch STOPS: it never takes
@@ -272,26 +274,24 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     let mut held = 0;
     let mut limit = quota.limit();
     while held < limit {
-      let mut waiting = PerLane::<bool, L>::filled(false);
-      for index in (0..count).rev() {
-        if !quota.admits_at(index) {
-          continue;
-        }
-        let state = self.lane_at(index);
-        let ahead = &mut choice.ahead[index];
-        let mut holds = ahead.is_some() || !state.ring.is_empty();
-        if holds && ahead.is_none() && state.lookahead {
-          // The oldest stamp is read from the item itself: pop it ahead. Only this lock's holder
-          // pops, so the ring keeps the item it showed.
-          *ahead = state.ring.pop();
-          holds = ahead.is_some();
-        }
-        waiting.as_mut_slice()[index] = holds;
-      }
-      let express =
-        (0..count).find(|&index| waiting.as_slice()[index] && self.is_express_at(index));
+      let cut = Cut::<L>::read(
+        |index| quota.admits_at(index),
+        |index| {
+          let state = self.lane_at(index);
+          let ahead = &mut choice.ahead[index];
+          let mut holds = ahead.is_some() || !state.ring.is_empty();
+          if holds && ahead.is_none() && state.lookahead {
+            // The oldest stamp is read from the item itself: pop it ahead. Only this lock's holder
+            // pops, so the ring keeps the item it showed.
+            *ahead = state.ring.pop();
+            holds = ahead.is_some();
+          }
+          holds
+        },
+      );
+      let express = (0..count).find(|&index| cut.holds(index) && self.is_express_at(index));
       // The view: the admitted lanes that hold an item and are not express.
-      let in_view = |index: usize| waiting.as_slice()[index] && !self.is_express_at(index);
+      let in_view = |index: usize| cut.holds(index) && !self.is_express_at(index);
       let chosen = match express {
         Some(index) => index,
         None => {
