@@ -183,7 +183,7 @@ fn a_reserve_first_polled_closed_does_not_wait_for_a_paused_closer() {
 
 /// The same for a reserve that is in line already. Polled again beside the paused closer, it
 /// reads the seal before the line's lock, and answers `Closed`. Its place, and the wake it is
-/// owed, stay with the closer, so dropping it afterwards takes no lock either.
+/// owed, stay with the closer, so dropping it afterwards takes no lock of the line either.
 #[cfg_attr(miri, ignore = "real threads and a timeout")]
 #[test]
 fn a_reserve_in_line_told_closed_does_not_wait_for_a_paused_closer() {

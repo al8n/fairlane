@@ -169,7 +169,7 @@ impl<T, S: Copy> LaneState<T, S> {
       Err(Refusal::Closed) => {
         // The word was read sealed, and the lane is closed only at its ring's mark: the answer
         // comes from the lane, which makes the mark first.
-        let _: Closed = self.closed(self.reserves.close(&self.remaining));
+        let _: Closed = self.closed(self.reserves.close(&self.remaining).0);
         Err(TryReserveError::Closed)
       }
     }
@@ -191,13 +191,16 @@ impl<T, S: Copy> LaneState<T, S> {
   }
 
   /// Closes the lane: seals its room, then marks its ring. It is the one sequence every close
-  /// runs. A second call changes nothing.
+  /// runs. A second call changes nothing. Answers whether THIS call sealed the room.
   ///
-  /// The wakes it leaves owed, the reserves' here and the receivers' in the lane's arrivals, are
-  /// the caller's to deliver.
-  fn close(&self) {
-    let sealed = self.reserves.close(&self.remaining);
+  /// **The call that sealed the room delivers the wakes of the lane's reserves,** and no other
+  /// does: only that call left them owed. A call that finds the room sealed takes no lock of the
+  /// reserve line, so it never waits for the closer that sealed, which may be paused inside that
+  /// lock. The wakes of the receivers in the lane's arrivals are every caller's to deliver.
+  fn close(&self) -> bool {
+    let (sealed, mine) = self.reserves.close(&self.remaining);
     self.mark(&sealed);
+    mine
   }
 
   /// The answer to a reserve that found the lane's room sealed: `Closed`, once the ring is marked.
@@ -407,14 +410,18 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// every lane is, so the call that closes the last one finishes the channel's close too.
   fn close_lane(&self, index: usize) {
     let state = self.lane_at(index);
-    state.close();
+    let sealed = state.close();
     state.arrivals.close();
     let last = self.is_closed();
     if last {
       self.finish();
     }
     let mut wakes = Wakes::new();
-    state.reserves.dispatch(&mut wakes);
+    // The reserves' wakes are the sealing call's: another push that found the lane spent, or a
+    // close of the channel, may have sealed it first, and delivers them.
+    if sealed {
+      state.reserves.dispatch(&mut wakes);
+    }
     state.arrivals.dispatch(&mut wakes);
     if last {
       waiters::dispatch(&self.closers, &mut wakes);
@@ -445,10 +452,17 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// later lane is still open; none is lost. A wake is delivered by the thread that took it from
   /// its waiter's place, a send's as a close's: a thread paused there delays that wake, and does
   /// not lose it.
+  ///
+  /// **Who delivers what.** A lane's reserves are woken by the call that sealed the lane's room:
+  /// this close, a concurrent one, or the send that found the lane spent. Every seal is made by
+  /// such a call, and each delivers once its state changes are done, so no reserve's wake is
+  /// lost. A close that finds a room sealed takes no lock of that reserve line: it does not wait
+  /// for the closer that sealed it. The receivers of every lane, and the `closed()` futures, are
+  /// woken by every close, each from a line of its own.
   pub(crate) fn close(&self) -> bool {
-    let first = self.shut();
+    let (first, sealed) = self.shut();
     let mut wakes = Wakes::new();
-    self.dispatch_close(&mut wakes);
+    self.dispatch_close(&sealed, &mut wakes);
     wakes.finish();
     first
   }
@@ -456,19 +470,23 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// Every state change of a close, with no waker run and no allocation of fairlane's: each lane's
   /// room and its ring's mark, each lane's waiting receivers notified, the closed flag, and the
   /// `closed()` futures notified. Every wake is left owed in its waiter's place.
-  fn shut(&self) -> bool {
+  ///
+  /// Answers whether this call came first, and which lanes' rooms it sealed: it owes the wakes of
+  /// those lanes' reserves, and of no other lane's.
+  fn shut(&self) -> (bool, PerLane<bool, L>) {
     // Read before the swap: a channel whose lanes have all closed alone is closed already, and no
     // call closes it. One that reads it open and wins the swap closes it, whoever marks its last
     // lane: every lane is marked before this call returns.
     let first = !self.is_closed() && !self.closing.swap(true, Ordering::SeqCst);
-    for state in self.lanes.iter() {
-      state.close();
+    let mut sealed = PerLane::<bool, L>::filled(false);
+    for (state, mine) in self.lanes.iter().zip(sealed.as_mut_slice()) {
+      *mine = state.close();
     }
     for state in self.lanes.iter() {
       state.arrivals.close();
     }
     self.finish();
-    first
+    (first, sealed)
   }
 
   /// The last step of a channel's close, once every lane is marked: the flag, and the `closed()`
@@ -480,11 +498,14 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     lock(&self.closers).notify_all();
   }
 
-  /// Wakes every waiter a close left owed: each lane's reserves and receivers, then the `closed()`
-  /// futures.
-  fn dispatch_close(&self, wakes: &mut Wakes) {
-    for state in self.lanes.iter() {
-      state.reserves.dispatch(wakes);
+  /// Wakes every waiter a close left owed: the reserves of the lanes this close `sealed`, each
+  /// lane's receivers, then the `closed()` futures. The reserves of a lane that another call
+  /// sealed are that call's to wake, and their line's lock is not taken here.
+  fn dispatch_close(&self, sealed: &PerLane<bool, L>, wakes: &mut Wakes) {
+    for (state, &mine) in self.lanes.iter().zip(sealed.as_slice()) {
+      if mine {
+        state.reserves.dispatch(wakes);
+      }
       state.arrivals.dispatch(wakes);
     }
     waiters::dispatch(&self.closers, wakes);
@@ -637,9 +658,9 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     if self.receivers.fetch_sub(1, Ordering::AcqRel) != 1 {
       return;
     }
-    self.shut();
+    let (_, sealed) = self.shut();
     let mut wakes = Wakes::new();
-    self.dispatch_close(&mut wakes);
+    self.dispatch_close(&sealed, &mut wakes);
     // Each item is dropped with every lock let go. The close has emptied every line, so a room
     // given back here grants no reserve.
     let mut drain = Drain {
