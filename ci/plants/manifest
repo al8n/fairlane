@@ -53,3 +53,7 @@ the-deadline-is-looked-at-before-the-wait.patch channel::tests::limit::a_close_t
 the-parked-batched-door-looks-before-it-tries.patch channel::tests::limit::the_batched_door_with_a_deadline_blocking
 a-timeout-is-added-to-now-unchecked.patch channel::tests::limit::a_timeout_too_large_to_add_is_no_limit
 the-parked-door-answers-without-parking.patch channel::tests::limit::a_blocking_receive_waits_out_its_timeout
+the-stream-ends-where-the-channel-is-only-empty.patch stream::tests::a_stream_is_recv_again_and_again
+the-stream-never-joins-a-line.patch stream::tests::a_pending_stream_is_in_line
+the-stream-has-no-drop-of-its-own.patch stream::tests::a_dropped_stream_gives_its_notice_again
+a-closed-route-reads-the-old-words.patch channel::tests::routed::a_closed_route_reads_as_a_closed_send

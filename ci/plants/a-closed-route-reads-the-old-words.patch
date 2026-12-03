@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/error.rs b/fairlane/src/error.rs
+index d2ecac1..20456a7 100644
+--- a/fairlane/src/error.rs
++++ b/fairlane/src/error.rs
+@@ -130,7 +130,7 @@ impl<T> fmt::Display for RouteError<T> {
+   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+     match self {
+       Self::WrongLane(_) => f.write_str("the message names another lane than the permit's"),
+-      Self::Closed(_) => fmt::Display::fmt(&SendError(()), f),
++      Self::Closed(_) => f.write_str("sending on a closed channel"),
+     }
+   }
+ }

@@ -1,10 +1,10 @@
 diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
-index d8047ca..9747cf3 100644
+index 29b34fb..4902f6a 100644
 --- a/fairlane/src/receiver.rs
 +++ b/fairlane/src/receiver.rs
-@@ -1054,7 +1054,7 @@ impl<L: Lane> Arrival<L> {
+@@ -1255,7 +1255,7 @@ impl<L: Lane> Arrival<L> {
    /// The receive is dropped: it leaves every line, passing on what it was notified of.
-   fn drop_wait<T, Y: Policy<L>>(&mut self, shared: &Shared<T, L, Y>) {
+   pub(crate) fn drop_wait<T, Y: Policy<L>>(&mut self, shared: &Shared<T, L, Y>) {
      let mut wakes = Wakes::new();
 -    self.leave(shared, false, &mut wakes);
 +    self.leave(shared, true, &mut wakes);
