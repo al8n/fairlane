@@ -631,6 +631,18 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     self.senders.fetch_add(1, Ordering::Relaxed);
   }
 
+  /// The senders alive, read once: true at one instant, and no more.
+  #[inline]
+  pub(crate) fn sender_count(&self) -> usize {
+    self.senders.load(Ordering::Relaxed)
+  }
+
+  /// The receivers alive, read once: true at one instant, and no more.
+  #[inline]
+  pub(crate) fn receiver_count(&self) -> usize {
+    self.receivers.load(Ordering::Relaxed)
+  }
+
   /// The last sender gone closes the channel; what is queued can still be received.
   pub(crate) fn drop_sender(&self) {
     if self.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
