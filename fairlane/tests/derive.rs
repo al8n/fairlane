@@ -418,6 +418,25 @@ fn a_module_that_forbids_the_lints_takes_the_derives() {
   assert!(matches!(pair, forbidden::Bounded::Pair("x", "y", "z")));
 }
 
+/// An enum whose where clause holds for `'static` alone, so for no lane outside its impls: rustc
+/// takes the declaration, as the clause is higher-ranked, and a derive must name the enum nowhere
+/// but in its impl, where the clause is assumed. Nothing can name the enum, so its module's
+/// compiling is the law.
+#[allow(dead_code)]
+mod unholdable {
+  pub(crate) trait Mark {}
+
+  impl Mark for &'static () {}
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, fairlane::Lane)]
+  pub(crate) enum Lonely
+  where
+    for<'a> &'a (): Mark,
+  {
+    A,
+  }
+}
+
 /// A caller's constants beside derived enums, named like a binding a derive could make: every name
 /// a derive binds begins with `__fairlane_`, so neither constant turns a binding into a pattern.
 #[allow(non_upper_case_globals)]
