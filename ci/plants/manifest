@@ -59,3 +59,13 @@ the-stream-has-no-drop-of-its-own.patch stream::tests::a_dropped_stream_gives_it
 a-closed-route-reads-the-old-words.patch channel::tests::routed::a_closed_route_reads_as_a_closed_send
 an-owned-wait-forgets-its-place.patch channel::tests::contracts::an_owned_wait_leaves_as_a_dropped_reserve_does
 a-sent-unit-keeps-its-drop-armed.patch channel::tests::contracts::a_unit_goes_back_exactly_once_or_becomes_an_items_room
+every-poll-ready-reserves.patch sink::tests::a_lane_sink_holds_exactly_one_unit
+a-unit-gives-nothing-back.patch sink::tests::a_dropped_lane_sink_gives_back_what_it_holds
+start-send-takes-room-itself.patch sink::tests::start_send_with_no_room_held_is_refused_by_name
+a-sink-drops-the-item-in-its-error.patch sink::tests::a_close_hands_the_item_back
+poll-close-closes-the-channel.patch sink::tests::poll_close_lets_go_of_the_sinks_sender_and_of_no_more
+a-routed-sink-takes-room-in-the-first-lane.patch sink::tests::a_routed_sink_routes
+an-owned-wait-forgets-its-place.patch sink::tests::a_dropped_routed_sink_leaves_its_line
+a-sent-unit-keeps-its-drop-armed.patch sink::tests::a_sink_gives_its_unit_back_exactly_once
+poll-close-keeps-what-the-sink-holds.patch sink::tests::poll_close_settles_what_the_sink_holds
+the-sink-polls-its-wait-in-place.patch sink::tests::a_sink_that_unwinds_while_granted_holds_nothing

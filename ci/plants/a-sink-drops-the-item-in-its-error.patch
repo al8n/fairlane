@@ -1,0 +1,15 @@
+diff --git a/fairlane/src/sink.rs b/fairlane/src/sink.rs
+index 8c2540b..1a117bc 100644
+--- a/fairlane/src/sink.rs
++++ b/fairlane/src/sink.rs
+@@ -189,9 +189,7 @@ impl<G: Target> LaneCore<G> {
+     // The unit is out of the state before the commit runs: from then on it is the commit's, which
+     // gives it back itself where it refuses or where a `stamp` unwinds.
+     match mem::replace(&mut self.held, Held::Nothing) {
+-      Held::Ready(unit) => {
+-        G::send(unit, item).map_err(|SendError(item)| SinkError::Closed(Some(item)))
+-      }
++      Held::Ready(unit) => G::send(unit, item).map_err(|_| SinkError::Closed(None)),
+       held => {
+         self.held = held;
+         Err(SinkError::NotReady(item))
