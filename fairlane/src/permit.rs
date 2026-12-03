@@ -2,11 +2,12 @@ use core::{fmt, mem::ManuallyDrop};
 
 use crate::{
   channel::Shared,
-  error::{RouteError, SendError},
+  error::{RouteError, SendError, TryReserveError},
   lane::Lane,
   policy::Policy,
   routed::Routed,
   sender::Sender,
+  sync::Arc,
   wake::wake,
 };
 
@@ -302,5 +303,58 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for OwnedPermit<T, L, Y> {
     f.debug_struct("OwnedPermit")
       .field("lane", &self.lane)
       .finish()
+  }
+}
+
+/// One unit of one lane's room, with a handle on its channel, for a sink. Dropped, it gives the
+/// unit back as a dropped [`Permit`] does. It counts as no sender, and is made by a grant, in
+/// [`OwnedWait::poll`](crate::sender::OwnedWait::poll), or by [`try_take`](Self::try_take), and by
+/// nothing else. The sinks are its users; until they come, the laws alone make one.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct Unit<T, L: Lane, Y: Policy<L>> {
+  /// `None` once sent: the commit owns the unit from then on.
+  shared: Option<Arc<Shared<T, L, Y>>>,
+  /// As [`Permit`]'s: resolved once, when the unit was taken.
+  index: usize,
+  lane: L,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<T, L: Lane, Y: Policy<L>> Unit<T, L, Y> {
+  /// The unit a grant gave: for [`OwnedWait::poll`](crate::sender::OwnedWait::poll) alone.
+  pub(crate) fn granted(shared: Arc<Shared<T, L, Y>>, index: usize, lane: L) -> Self {
+    Self {
+      shared: Some(shared),
+      index,
+      lane,
+    }
+  }
+
+  /// Room now, or why not: `try_reserve`'s take, the lane's own. It joins no line.
+  pub(crate) fn try_take(
+    sender: &Sender<T, L, Y>,
+    index: usize,
+    lane: L,
+  ) -> Result<Self, TryReserveError> {
+    sender.shared().lane_at(index).try_reserve()?;
+    Ok(Self::granted(sender.shared_arc().clone(), index, lane))
+  }
+
+  /// Commits `item` through a [`Permit`] over the unit. The unit is consumed first: the commit
+  /// owns it from then on, and gives it back itself where it refuses or where a `stamp` unwinds.
+  pub(crate) fn send(mut self, item: T) -> Result<(), SendError<T>> {
+    match self.shared.take() {
+      Some(shared) => Permit::new(&shared, self.index, self.lane).send(item),
+      None => Err(SendError(item)),
+    }
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>> Drop for Unit<T, L, Y> {
+  #[inline]
+  fn drop(&mut self) {
+    if let Some(shared) = self.shared.take() {
+      wake(shared.lane_at(self.index).release());
+    }
   }
 }

@@ -57,3 +57,5 @@ the-stream-ends-where-the-channel-is-only-empty.patch stream::tests::a_stream_is
 the-stream-never-joins-a-line.patch stream::tests::a_pending_stream_is_in_line
 the-stream-has-no-drop-of-its-own.patch stream::tests::a_dropped_stream_gives_its_notice_again
 a-closed-route-reads-the-old-words.patch channel::tests::routed::a_closed_route_reads_as_a_closed_send
+an-owned-wait-forgets-its-place.patch channel::tests::contracts::an_owned_wait_leaves_as_a_dropped_reserve_does
+a-sent-unit-keeps-its-drop-armed.patch channel::tests::contracts::a_unit_goes_back_exactly_once_or_becomes_an_items_room
