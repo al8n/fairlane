@@ -180,3 +180,74 @@ fn a_reserve_first_polled_closed_does_not_wait_for_a_paused_closer() {
   );
   assert!(closed);
 }
+
+/// The same for a reserve that is in line already. Polled again beside the paused closer, it
+/// reads the seal before the line's lock, and answers `Closed`. Its place, and the wake it is
+/// owed, stay with the closer, so dropping it afterwards takes no lock either.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_reserve_in_line_told_closed_does_not_wait_for_a_paused_closer() {
+  let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+  let _permit = tx.try_reserve(Single).unwrap();
+  let (_, waker) = Probe::new();
+  let mut waiting = tx.reserve(Single);
+  assert!(poll_with(&mut waiting, &waker).is_pending());
+  let state = tx.shared().lane_at(0);
+  let _sealed = state.reserves.close(&state.remaining);
+  let (closed, waited) = thread::scope(|scope| {
+    // This thread is the closer: its seal is set, and it has not let the line's lock go.
+    let held = state.reserves.hold();
+    let running = scope.spawn(move || {
+      let closed = matches!(poll_with(&mut waiting, &waker), Poll::Ready(Err(Closed)));
+      drop(waiting);
+      closed
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !running.is_finished() && Instant::now() < deadline {
+      thread::sleep(Duration::from_millis(1));
+    }
+    let waited = !running.is_finished();
+    // Let go, so that a reserve that did wait can end, and the scope can join it.
+    drop(held);
+    (running.join().unwrap(), waited)
+  });
+  assert!(
+    !waited,
+    "a reserve in line that read the seal waited for the line's lock"
+  );
+  assert!(closed);
+  assert_eq!(tx.snapshot().senders_waiting(Single), 0);
+}
+
+/// And for a reserve dropped while it is in line: the close has settled what its place held, so
+/// its drop reads the seal and takes no lock.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_reserve_dropped_in_line_does_not_wait_for_a_paused_closer() {
+  let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+  let _permit = tx.try_reserve(Single).unwrap();
+  let (_, waker) = Probe::new();
+  let mut waiting = tx.reserve(Single);
+  assert!(poll_with(&mut waiting, &waker).is_pending());
+  let state = tx.shared().lane_at(0);
+  let _sealed = state.reserves.close(&state.remaining);
+  let waited = thread::scope(|scope| {
+    // This thread is the closer: its seal is set, and it has not let the line's lock go.
+    let held = state.reserves.hold();
+    let running = scope.spawn(move || drop(waiting));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !running.is_finished() && Instant::now() < deadline {
+      thread::sleep(Duration::from_millis(1));
+    }
+    let waited = !running.is_finished();
+    // Let go, so that a drop that did wait can end, and the scope can join it.
+    drop(held);
+    running.join().unwrap();
+    waited
+  });
+  assert!(
+    !waited,
+    "a reserve dropped in line waited for the line's lock"
+  );
+  assert_eq!(tx.snapshot().senders_waiting(Single), 0);
+}
