@@ -251,3 +251,45 @@ fn a_reserve_dropped_in_line_does_not_wait_for_a_paused_closer() {
   );
   assert_eq!(tx.snapshot().senders_waiting(Single), 0);
 }
+
+/// An owned reserve waits in line, and holds the last sender. A close from the receiving side has
+/// sealed the lane, and is paused inside the reserve line's lock. Polled again, the reserve
+/// answers `Closed`. Dropped, it lets the last sender go, whose close finds the lane sealed by
+/// another: it owes that line no wake, and takes no lock of it. The closer that sealed delivers.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn the_last_senders_close_does_not_wait_for_the_closer_that_sealed() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 1).unwrap();
+  let (_, waker) = Probe::new();
+  let mut waiting = tx.reserve_owned(Single);
+  assert!(poll_with(&mut waiting, &waker).is_pending());
+  drop(tx);
+  let state = rx.shared().lane_at(0);
+  let _sealed = state.reserves.close(&state.remaining);
+  let (closed, waited) = thread::scope(|scope| {
+    // This thread is the receiving side's close: its seal is set, and it has not let the line's
+    // lock go.
+    let held = state.reserves.hold();
+    let running = scope.spawn(move || {
+      let closed = matches!(poll_with(&mut waiting, &waker), Poll::Ready(Err(Closed)));
+      // The future holds the last sender: its drop closes the channel from the sending side.
+      drop(waiting);
+      closed
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !running.is_finished() && Instant::now() < deadline {
+      thread::sleep(Duration::from_millis(1));
+    }
+    let waited = !running.is_finished();
+    // Let go, so that a close that did wait can end, and the scope can join it.
+    drop(held);
+    (running.join().unwrap(), waited)
+  });
+  assert!(
+    !waited,
+    "the last sender's close waited for the reserve line's lock"
+  );
+  assert!(closed);
+  assert!(rx.is_closed());
+}
