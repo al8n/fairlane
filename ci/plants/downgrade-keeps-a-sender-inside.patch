@@ -1,0 +1,28 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+index f905dd3..07c6320 100644
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -235,6 +235,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
+   pub fn downgrade(&self) -> WeakSender<T, L, Y> {
+     WeakSender {
+       shared: sync::downgrade(&self.shared),
++      _strong: self.clone(),
+     }
+   }
+ 
+@@ -434,6 +435,7 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Sender<T, L, Y> {
+ /// freed, and only the allocation's shell waits for the weak senders.
+ pub struct WeakSender<T, L: Lane = Single, Y: Policy<L> = DefaultPolicy<L>> {
+   shared: Weak<Shared<T, L, Y>>,
++  _strong: Sender<T, L, Y>,
+ }
+ 
+ impl<T, L: Lane, Y: Policy<L>> WeakSender<T, L, Y> {
+@@ -470,6 +472,7 @@ impl<T, L: Lane, Y: Policy<L>> Clone for WeakSender<T, L, Y> {
+   fn clone(&self) -> Self {
+     Self {
+       shared: self.shared.clone(),
++      _strong: self._strong.clone(),
+     }
+   }
+ }

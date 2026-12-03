@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+index f905dd3..e444ae1 100644
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -117,7 +117,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
+   pub fn reserve_owned(&self, lane: L) -> ReserveOwned<T, L, Y> {
+     let index = self.shared.resolve(lane);
+     ReserveOwned {
+-      sender: Some(self.clone()),
++      sender: Some(Sender::new(self.shared.clone())),
+       index,
+       lane,
+       wait: Wait::Start,

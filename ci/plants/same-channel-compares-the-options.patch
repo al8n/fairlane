@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+index 4e42c6a..26cb1d9 100644
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -253,7 +253,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
+   /// live. Two channels made from equal options are not the same channel.
+   #[inline]
+   pub fn same_channel(&self, other: &Self) -> bool {
+-    Arc::ptr_eq(&self.shared, &other.shared)
++    self.snapshot() == other.snapshot()
+   }
+ }
+ 

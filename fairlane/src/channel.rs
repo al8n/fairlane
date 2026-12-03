@@ -631,6 +631,29 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     self.senders.fetch_add(1, Ordering::Relaxed);
   }
 
+  /// Counts one more sender where one is still alive, never from none: the last sender's drop
+  /// closes the channel, and no sender is counted after it. `false` where the count reads 0.
+  ///
+  /// `Relaxed`, as `add_sender`'s add is: the count's one atomic orders this add and the last
+  /// sender's decrement, and nothing is published through it. Where the add lands first, the
+  /// decrement does not reach 0 and closes nothing; where the decrement lands first, the count
+  /// reads 0, now and for ever.
+  pub(crate) fn try_add_sender(&self) -> bool {
+    let mut count = self.senders.load(Ordering::Relaxed);
+    while count != 0 {
+      match self.senders.compare_exchange_weak(
+        count,
+        count + 1,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+      ) {
+        Ok(_) => return true,
+        Err(now) => count = now,
+      }
+    }
+    false
+  }
+
   /// The senders alive, read once: true at one instant, and no more.
   #[inline]
   pub(crate) fn sender_count(&self) -> usize {

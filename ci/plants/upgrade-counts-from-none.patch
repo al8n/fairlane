@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+index c9de94a..221a88c 100644
+--- a/fairlane/src/channel.rs
++++ b/fairlane/src/channel.rs
+@@ -506,7 +506,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+   /// reads 0, now and for ever.
+   pub(crate) fn try_add_sender(&self) -> bool {
+     let mut count = self.senders.load(Ordering::Relaxed);
+-    while count != 0 {
++    loop {
+       match self.senders.compare_exchange_weak(
+         count,
+         count + 1,

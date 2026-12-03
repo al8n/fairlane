@@ -15,7 +15,7 @@ use crate::{
   reserves::Wait,
   routed::Routed,
   snapshot::Snapshot,
-  sync::Arc,
+  sync::{self, Arc, Weak},
   waiters::Key,
   wake::Spare,
 };
@@ -233,9 +233,19 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
     self.shared.snapshot()
   }
 
+  /// A [`WeakSender`] of the channel: one that is not counted as a sender, and so does not hold
+  /// the channel open.
+  #[inline]
+  pub fn downgrade(&self) -> WeakSender<T, L, Y> {
+    WeakSender {
+      shared: sync::downgrade(&self.shared),
+    }
+  }
+
   /// The channel's senders: every [`Sender`], those held by an [`OwnedPermit`] and by a pending
-  /// [`reserve_owned`](Self::reserve_owned) among them. A borrowed permit or future holds none of
-  /// its own. Read through a sender, it is at least 1.
+  /// [`reserve_owned`](Self::reserve_owned) among them. A [`WeakSender`] is not counted, and a
+  /// borrowed permit or future holds no sender of its own. Read through a sender, it is at least
+  /// 1.
   ///
   /// One reading, true at one instant during the call: by the time it is compared, handles may
   /// have been cloned or dropped. Never decide liveness by a count:
@@ -416,6 +426,61 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Sender<T, L, Y> {
     f.debug_struct("Sender")
       .field("closed", &self.is_closed())
       .finish_non_exhaustive()
+  }
+}
+
+/// A sender that does not hold the channel open, made by [`Sender::downgrade`]. It is not counted
+/// as a sender: the channel closes when its last [`Sender`] goes, whatever weak senders exist.
+/// [`upgrade`](Self::upgrade) gives a [`Sender`] while one is still alive, and its `None` is how a
+/// weak sender learns that every sender has gone.
+///
+/// It owns none of the channel's state: once every sender and receiver is gone, the queues are
+/// freed, and only the allocation's shell waits for the weak senders.
+pub struct WeakSender<T, L: Lane = Single, Y: Policy<L> = DefaultPolicy<L>> {
+  shared: Weak<Shared<T, L, Y>>,
+}
+
+impl<T, L: Lane, Y: Policy<L>> WeakSender<T, L, Y> {
+  /// A [`Sender`] of the channel, counted as one, while the channel still has a sender: `None`
+  /// once its last sender is gone, and for ever after.
+  ///
+  /// It never counts a sender from none. The last sender's drop closes the channel, so no
+  /// upgrade can hand out a sender of a channel that the drop is closing. `Some` promises a
+  /// sender, not an open channel: after [`close`](Sender::close) the senders are still alive, so
+  /// `upgrade` answers `Some`, and that sender reads [`is_closed`](Sender::is_closed).
+  ///
+  /// ```
+  /// use core::num::NonZeroUsize;
+  /// use fairlane::Single;
+  ///
+  /// let (tx, rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN)?;
+  /// let weak = tx.downgrade();
+  /// let upgraded = weak.upgrade().expect("a sender is alive");
+  /// upgraded.try_send(Single, 1).unwrap();
+  /// drop((tx, upgraded));
+  /// // The last sender is gone: the channel is closed, and no upgrade succeeds again.
+  /// assert!(weak.upgrade().is_none());
+  /// assert_eq!(rx.recv_blocking().unwrap().into_item(), 1);
+  /// # Ok::<(), fairlane::Malformed>(())
+  /// ```
+  pub fn upgrade(&self) -> Option<Sender<T, L, Y>> {
+    let shared = self.shared.upgrade()?;
+    shared.try_add_sender().then(|| Sender::new(shared))
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>> Clone for WeakSender<T, L, Y> {
+  #[inline]
+  fn clone(&self) -> Self {
+    Self {
+      shared: self.shared.clone(),
+    }
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>> fmt::Debug for WeakSender<T, L, Y> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("WeakSender").finish_non_exhaustive()
   }
 }
 

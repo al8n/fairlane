@@ -419,48 +419,51 @@ fn a_module_that_forbids_the_lints_takes_the_derives() {
   assert!(matches!(pair, forbidden::Bounded::Pair("x", "y", "z")));
 }
 
-/// A message whose where clause names a method that both a local trait and `Routed` define, with
-/// only the local trait in scope. The derive's block binds fairlane's private module, not the
-/// trait, so the copied clause still names one method there.
+/// A message whose where clause names, by a type's path, a method of the caller's trait that
+/// `Lane` also has for that type, with only the caller's trait in scope. The derive's block binds
+/// fairlane's private module, never a trait, so the clause it copies onto the impl names one method
+/// there too.
+///
+/// `Routed`'s own methods are another matter: Rust counts the trait an impl implements in scope
+/// over that impl, its where clause included. A clause that names `lane` by the path of a type
+/// that also implements `Routed` is ambiguous there, as it is in an impl of `Routed` written by
+/// hand, and must name its trait: `<Probe as Local>::lane`, not `Probe::lane`.
 mod probe {
   pub(crate) trait Local {
-    fn lane(&self) -> fairlane::Single;
+    fn index(&self) -> usize;
   }
 
-  pub(crate) struct Probe;
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, fairlane::Lane)]
+  pub(crate) enum Band {
+    One,
+  }
 
-  impl Local for Probe {
-    fn lane(&self) -> fairlane::Single {
-      fairlane::Single
+  impl Local for Band {
+    fn index(&self) -> usize {
+      7
     }
   }
 
-  impl fairlane::Routed for Probe {
-    type Lane = fairlane::Single;
-
-    fn lane(&self) -> fairlane::Single {
-      fairlane::Single
-    }
-  }
-
-  pub(crate) const fn width(_: fn(&Probe) -> fairlane::Single) -> usize {
+  pub(crate) const fn width(_: fn(&Band) -> usize) -> usize {
     1
   }
 
   #[derive(fairlane::Routed)]
   pub(crate) enum Job
   where
-    [(); width(Probe::lane)]: Sized,
+    [(); width(Band::index)]: Sized,
   {
     A,
   }
 }
 
-/// The derive imports no trait over the copied where clause: it reads the caller's traits alone.
+/// The derive brings no trait into scope over the where clause it copies: the clause reads the
+/// caller's traits, and the one the impl implements, as any impl does.
 #[test]
 fn a_copied_where_clause_reads_the_callers_traits_alone() {
   assert_eq!(probe::Job::A.lane(), probe::JobLane::A);
-  assert_eq!(probe::Local::lane(&probe::Probe), fairlane::Single);
+  assert_eq!(probe::Local::index(&probe::Band::One), 7);
+  assert_eq!(fairlane::Lane::index(probe::Band::One), 0);
 }
 
 /// An enum whose where clause holds for `'static` alone, so for no lane outside its impls: rustc
