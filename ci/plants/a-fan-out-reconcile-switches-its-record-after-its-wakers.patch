@@ -1,0 +1,30 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..adb68e8 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -923,11 +923,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+       }
+     }
+ 
+-    // The record switches.
+-    let old = self.snapshot.replace((present, version));
+-    self.from = 0;
+-    self.held = keep;
+-
+     // The wakers: what the mark left owed to the sends that wait, first; then the reserves the
+     // units were granted to; then the wakers the send lets go of, dropped.
+     let mut wakes = Wakes::new();
+@@ -939,9 +934,12 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+     wakes.discard(stored);
+     // The old snapshot, and the list the mark replaced: either may drop the fan-out's sender of
+     // a channel that has left, and so close that channel.
+-    drop(old);
+     drop(replaced);
+     wakes.finish();
++    let old = self.snapshot.replace((present, version));
++    self.from = 0;
++    self.held = keep;
++    drop(old);
+   }
+ 
+   /// A commit's first step, where the caller's code runs: a copy of the item for every subscriber

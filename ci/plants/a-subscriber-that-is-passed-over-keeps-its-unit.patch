@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..bccae10 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -985,7 +985,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+         slot.item.take()
+       };
+       let Some(copy) = copy else {
+-        staged.keep(channel.lane_at(index).release());
+         continue;
+       };
+       let (pushed, Settled { waker, shut }) = channel.land(index, copy, slot.stamp);

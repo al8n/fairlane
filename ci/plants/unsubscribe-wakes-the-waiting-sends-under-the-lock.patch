@@ -1,0 +1,21 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..43762f1 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -438,7 +438,15 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+       };
+       entry.left.store(true, Ordering::SeqCst);
+       shared.count.fetch_sub(1, Ordering::Relaxed);
+-      subscribers.shed(shared)
++      let old = subscribers.shed(shared);
++      let mut chunk: [Option<Waker>; CHUNK] = [const { None }; CHUNK];
++      let taken = subscribers.waiting.take_owed(&mut chunk);
++      for waker in chunk.iter_mut().take(taken) {
++        if let Some(waker) = waker.take() {
++          waker.wake();
++        }
++      }
++      old
+     };
+     shared.changed(old);
+     true

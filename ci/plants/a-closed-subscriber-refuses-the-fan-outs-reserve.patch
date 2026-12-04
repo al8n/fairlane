@@ -1,0 +1,22 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..9c681c6 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -718,7 +718,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+           }
+         }
+         // The channel's own door answered it: the subscriber leaves, and the send goes on.
+-        Found::Closed => self.reconcile(true),
++        Found::Closed => return Poll::Ready(Err(NoSubscribers)),
+         Found::Waiting => {
+           if self.listen(cx.waker()) {
+             return Poll::Pending;
+@@ -747,7 +747,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+         match entry.sender.shared().lane_at(self.index).try_reserve() {
+           Ok(()) => self.held += 1,
+           Err(error::TryReserveError::Full) => return Err(TryReserveError::Full),
+-          Err(error::TryReserveError::Closed) => break true,
++          Err(error::TryReserveError::Closed) => return Err(TryReserveError::NoSubscribers),
+         }
+       };
+       if closed {

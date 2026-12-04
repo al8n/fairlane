@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..4772b74 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -438,7 +438,8 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+       };
+       entry.left.store(true, Ordering::SeqCst);
+       shared.count.fetch_sub(1, Ordering::Relaxed);
+-      subscribers.shed(shared)
++      drop(subscribers.shed(shared));
++      sync::arc_slice(Vec::new())
+     };
+     shared.changed(old);
+     true

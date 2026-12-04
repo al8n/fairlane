@@ -1,0 +1,23 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..7ae8648 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -431,14 +431,15 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+   /// is sent or dropped. Where it was the channel's last sender, the channel closes then.
+   pub fn unsubscribe(&self, id: SubscriberId) -> bool {
+     let shared = &*self.shared;
++    let stale = lock(&shared.subscribers).list.clone();
+     let old = {
+-      let mut subscribers = lock(&shared.subscribers);
+-      let Some(entry) = subscribers.list.iter().find(|entry| entry.id == id) else {
++      let Some(entry) = stale.iter().find(|entry| entry.id == id) else {
+         return false;
+       };
+       entry.left.store(true, Ordering::SeqCst);
+       shared.count.fetch_sub(1, Ordering::Relaxed);
+-      subscribers.shed(shared)
++      let next = remaining(&stale);
++      lock(&shared.subscribers).install(shared, next)
+     };
+     shared.changed(old);
+     true

@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..775747d 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -809,7 +809,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+     let sleeps = loop {
+       {
+         let mut subscribers = lock(&shared.subscribers);
+-        if shared.version.load(Ordering::SeqCst) != version {
++        if self.listed.is_none() && shared.version.load(Ordering::SeqCst) != version {
+           break false;
+         }
+         if let Some(key) = &self.listed {

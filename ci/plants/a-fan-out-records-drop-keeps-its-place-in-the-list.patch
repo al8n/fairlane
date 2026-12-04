@@ -1,0 +1,19 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..56bf038 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1086,13 +1086,7 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Record<T, L, Y> {
+       staged.keep(gone.granted);
+       left = gone.stored;
+     }
+-    let stored = match self.listed.take() {
+-      Some(key) => {
+-        let (_, stored) = lock(&self.shared.subscribers).waiting.remove(key);
+-        stored
+-      }
+-      None => None,
+-    };
++    let stored: Option<Waker> = None;
+ 
+     let mut wakes = Wakes::new();
+     staged.wake_into(&mut wakes);

@@ -3,24 +3,26 @@
 # Runs each plant of `ci/plants`: one deliberate defect, applied alone, and the one law it must
 # turn red.
 #
-#   ci/plants.sh [MANIFEST...]   by default ci/plants/manifest, ci/plants/manifest-bench, then
-#                                ci/plants/manifest-loom
+#   ci/plants.sh [MANIFEST...]   by default ci/plants/manifest, ci/plants/manifest-bench,
+#                                ci/plants/manifest-hook, then ci/plants/manifest-loom
 #
 # Each line of a manifest names a patch of `ci/plants`, and the full path of one test. The lines of
 # `manifest` name unit tests of the `fairlane` crate, run with every feature but `loom`; the lines
 # of `manifest-bench` name tests of `fairlane-bench`'s `select` target, the laws of fairlane's
-# futures in `tokio::select!`; the lines of `manifest-loom` name loom models of the `fairlane`
-# crate, run under `--cfg loom`, in release, as `loom.yml` runs its groups. For each line the patch
-# is applied to a clean tree, that one test is run, and the patch is taken back out. The line
-# passes only where libtest printed `test <path> ... FAILED`: a law that never ran was not seen
-# red. A patch that no longer applies, or that does not compile, fails its line, and any failed
-# line fails the run. A plant that must turn two laws red stands on two lines. Blank lines and
-# lines that start with `#` are skipped.
+# futures in `tokio::select!`; the lines of `manifest-hook` name cases of `fairlane`'s `panic_hook`
+# target, which has no test harness, and prints libtest's line for each case it runs; the lines of
+# `manifest-loom` name loom models of the `fairlane` crate, run under `--cfg loom`, in release, as
+# `loom.yml` runs its groups. For each line the patch is applied to a clean tree, that one test is
+# run, and the patch is taken back out. The line passes only where the output holds the line
+# `test <path> ... FAILED`: a law that never ran was not seen red. A patch that no longer applies,
+# or that does not compile, fails its line, and any failed line fails the run. A plant that must
+# turn two laws red stands on two lines. Blank lines and lines that start with `#` are skipped.
 #
-# A line of `manifest-loom` goes on after the model's path, to its end, with the panic that its
-# plant predicts, and passes only where the output holds that text too. loom fails a model for
-# more than its plant: one that runs past its branch limit is printed `FAILED` as well, and that
-# is not the plant's red.
+# A line of `manifest-loom` or of `manifest-hook` goes on after the test's path, to its end, with
+# the panic that its plant predicts, and passes only where the output holds that text too. Each
+# fails a test for more than its plant. loom prints a model that runs past its branch limit as
+# `FAILED` as well. And a case of the hook's target fails where any of its assertions does, while
+# its plant turns one of them red.
 #
 # No warning is denied here: a plant may leave a name unused, and that must not keep its law from
 # running.
@@ -94,7 +96,9 @@ features=derive,either,futures-core,futures-sink,serde,test-util
 
 manifests=("$@")
 if [ "${#manifests[@]}" -eq 0 ]; then
-  manifests=(ci/plants/manifest ci/plants/manifest-bench ci/plants/manifest-loom)
+  manifests=(
+    ci/plants/manifest ci/plants/manifest-bench ci/plants/manifest-hook ci/plants/manifest-loom
+  )
 fi
 
 # Runs the one test `$2` of the manifest `$1`, with libtest's output on stdout.
@@ -102,6 +106,11 @@ run_law() {
   case "$1" in
     *manifest-bench)
       cargo test -p fairlane-bench --test select -- "$2" --exact --color never < /dev/null 2>&1
+      ;;
+    *manifest-hook)
+      # The case's name, and nothing after it: the target takes every argument that is no flag as
+      # a name, and runs each case whose name holds one of them.
+      cargo test -p fairlane --test panic_hook --features "$features" -- "$2" < /dev/null 2>&1
       ;;
     *manifest-loom)
       RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 \
@@ -133,10 +142,11 @@ for manifest in "${manifests[@]}"; do
       '' | '#'*) continue ;;
     esac
     lines=$((lines + 1))
-    # A loom line goes on with the panic that its plant predicts: the rest of the line.
+    # A line of a loom model, or of a case of the hook's target, goes on with the panic that its
+    # plant predicts: the rest of the line.
     predicted=""
     case "$manifest" in
-      *manifest-loom)
+      *manifest-loom | *manifest-hook)
         predicted=${rest:-}
         rest=""
         if [ -z "${test:-}" ] || [ -z "$predicted" ]; then
@@ -177,7 +187,7 @@ for manifest in "${manifests[@]}"; do
       exit 1
     fi
     if ! grep -qxF "test $test ... FAILED" <<<"$output"; then
-      echo "::error::$patch: libtest did not print \`test $test ... FAILED\` (cargo exited $status)"
+      echo "::error::$patch: the run did not print \`test $test ... FAILED\` (cargo exited $status)"
       failed=1
     elif [ -n "$predicted" ] && ! grep -qF -- "$predicted" <<<"$output"; then
       echo "::error::$patch: \`$test\` failed, and not with the panic its line predicts:" \

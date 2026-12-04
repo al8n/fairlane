@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..4aab8ab 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1072,9 +1072,6 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Record<T, L, Y> {
+     while self.from < self.held {
+       let at = self.from;
+       self.from = at + 1;
+-      if let Some(entry) = list.get(at) {
+-        staged.keep(entry.sender.shared().lane_at(index).release());
+-      }
+     }
+     let mut left = None;
+     if let Some(entry) = list.get(self.held) {

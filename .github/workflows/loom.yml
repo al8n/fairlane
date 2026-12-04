@@ -65,6 +65,7 @@ jobs:
           - { name: limit, filter: "models::channel::md", skip: "" }
           - { name: lanes, filter: "models::lanes::", skip: "--skip models::lanes::ms1" }
           - { name: snapshot, filter: "models::lanes::ms1", skip: "" }
+          - { name: broadcast, filter: "models::broadcast::", skip: "" }
     steps:
       - uses: actions/checkout@v7
       - name: Cache cargo build and registry

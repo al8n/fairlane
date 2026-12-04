@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..34510af 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1023,6 +1023,9 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+       None
+     };
+ 
++    for slot in slots.inline.iter_mut().flatten().chain(slots.more.iter_mut()) {
++      drop(slot.item.take());
++    }
+     // Afterwards, every state change is made, and the caller's code runs again. The wakers
+     // first, each under its own catch: what the marks left owed to the sends that wait, right
+     // after their lock; then the receives the landings notified, and the reserves the units

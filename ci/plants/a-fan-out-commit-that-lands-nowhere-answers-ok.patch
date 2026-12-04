@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..a8a96b6 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1049,7 +1049,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+     drop(replaced);
+     wakes.finish();
+     match original {
+-      Some(original) => Err(SendError(original)),
++      Some(_) => Ok(()),
+       None => Ok(()),
+     }
+   }

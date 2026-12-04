@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..4f2ef81 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -388,7 +388,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+         .map(|entry| entry.id);
+       match present {
+         // A refusal changes nothing. The sender is handed back once the lock is let go.
+-        Some(id) => (Err(AlreadySubscribed::new(id, sender)), None),
++        Some(id) => panic!("the channel is subscriber {id:?} already"),
+         None => {
+           let id = next_id();
+           let entry = Arc::new(Subscriber {

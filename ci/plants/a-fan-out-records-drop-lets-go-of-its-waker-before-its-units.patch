@@ -1,0 +1,20 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..6f85e2a 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1069,6 +1069,15 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Record<T, L, Y> {
+     };
+     let index = self.index;
+     let mut staged = Staged::new();
++    if let Some(entry) = list.get(self.held) {
++      let gone = entry
++        .sender
++        .shared()
++        .lane_at(index)
++        .leave_reserve(&mut self.wait);
++      staged.keep(gone.granted);
++      drop(gone.stored);
++    }
+     while self.from < self.held {
+       let at = self.from;
+       self.from = at + 1;
