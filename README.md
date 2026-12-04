@@ -231,6 +231,14 @@ Three adapters, each owning its handle and giving it back by reference with `get
 A sink's `poll_close` lets go of its own sender. It does not close the channel, which closes where
 that sender was the last.
 
+A sink holds what a reserve holds: a place in its lane's line, and, once granted, a unit of that
+lane's room, which other senders of the lane find taken until the sink sends through it, is
+dropped, or lets it go at `poll_close`. A close of the lane also settles a grant the sink's wait has
+not collected. A routed sink reserves in no other lane, so it holds back no sender of another lane.
+An item given to a sink's `send` or `feed` future is that future's until `start_send` takes it, and
+a future dropped before then drops it. Once a routed sink holds the message, a dropped `send`
+future leaves it in the sink, and a later flush delivers it.
+
 **Cancel safety.** Every awaited door's documentation says what its future leaves behind when it is
 dropped while it waits, as the loser of a `select!` is: no unit and no notice is lost, and only a
 send's item goes with its future, which you keep by reserving first or by giving the other branch

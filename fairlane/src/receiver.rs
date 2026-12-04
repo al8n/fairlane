@@ -21,9 +21,9 @@ use crate::{
   policy::{DefaultPolicy, LaneView, Policy},
   quota::Quota,
   reentry::{self, Choosing},
-  sender::{Limit, Stage},
   snapshot::Snapshot,
   sync::{Arc, Mutex, Ordering, lock},
+  until::{Door, Stage, Until},
   waiters::Key,
   wake::{Staged, Wakes},
 };
@@ -675,20 +675,22 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
     limit: F,
   ) -> RecvManyUntil<'a, T, L, Y, F> {
     RecvManyUntil {
-      receiver: self,
-      stage: Stage::Start(Batch {
-        into,
-        quota: quota.into(),
-      }),
-      limit: Limit::new(limit),
+      door: RecvManyDoor { receiver: self },
+      until: Until::new(
+        Batch {
+          into,
+          quota: quota.into(),
+        },
+        limit,
+      ),
     }
   }
 
   /// [`recv_many_blocking`](Self::recv_many_blocking), giving up once `timeout` has passed: how
   /// many it appended to `into`, or [`Timeout`](RecvManyTimeoutError::Timeout).
   ///
-  /// A quota that admits no lane is refused at once, before any wait and before the clock is
-  /// looked at. Otherwise it tries once, and then parks against its deadline, as
+  /// A quota that admits no lane is refused at once, before any wait and before the clock is read.
+  /// Otherwise it makes its deadline, tries once, and then parks against the deadline, as
   /// [`recv_timeout_blocking`](Self::recv_timeout_blocking) does, and appends only where it
   /// answers with items. A zero timeout makes it [`try_recv_many`](Self::try_recv_many),
   /// answering `Timeout` where that answers `Ok(0)`, and takes no deadline, so the door reads no
@@ -936,25 +938,25 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   #[inline]
   pub fn recv_until<F: Future + Unpin>(&self, limit: F) -> RecvUntil<'_, T, L, Y, F> {
     RecvUntil {
-      receiver: self,
-      stage: Stage::Start(()),
-      limit: Limit::new(limit),
+      door: RecvDoor { receiver: self },
+      until: Until::new((), limit),
     }
   }
 
   /// [`recv_blocking`](Self::recv_blocking), giving up once `timeout` has passed: one item, or
   /// [`Timeout`](RecvTimeoutError::Timeout).
   ///
-  /// It tries once, and then parks against its deadline. It polls as soon as it is woken, and
-  /// drops its wait at its deadline, so it keeps the receive's contract by itself. It looks at the
-  /// clock only after a poll of the wait that found no item, and answers `Timeout` only where the
-  /// deadline has then passed. An item or a close that came before that poll wins; one that comes
-  /// after it does not change the answer. The wait then leaves its lines as a dropped wait does:
-  /// such an item stays in the channel, and a notice the wait held is given again in its lane. A
-  /// zero timeout makes it [`try_recv`](Self::try_recv), answering `Timeout` where that answers
-  /// `Ok(None)`, and takes no deadline, so the door reads no clock for one; a policy that reads a
-  /// clock to choose, as `Elapsed` does, still reads it. A timeout too large to add to now is no
-  /// limit, and it waits as `recv_blocking` does.
+  /// A nonzero timeout reads the clock once, at entry, to make its deadline. The door then tries
+  /// once, and parks against that deadline. It polls as soon as it is woken, and drops its wait at
+  /// its deadline, so it keeps the receive's contract by itself. It checks the deadline only after
+  /// a poll of the wait that found no item, and answers `Timeout` only where the deadline has then
+  /// passed. An item or a close that came before that poll wins; one that comes after it does not
+  /// change the answer. The wait then leaves its lines as a dropped wait does: such an item stays
+  /// in the channel, and a notice the wait held is given again in its lane. A zero timeout makes it
+  /// [`try_recv`](Self::try_recv), answering `Timeout` where that answers `Ok(None)`, and takes no
+  /// deadline, so the door reads no clock for one; a policy that reads a clock to choose, as
+  /// `Elapsed` does, still reads it. A timeout too large to add to now is no limit, and it waits as
+  /// `recv_blocking` does.
   ///
   /// ```
   /// use core::{num::NonZeroUsize, time::Duration};
@@ -1391,15 +1393,19 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Recv<'_, T, L, Y> {
 /// The future of [`Receiver::recv_many_until`].
 #[must_use = "a future does nothing unless polled"]
 pub struct RecvManyUntil<'a, T, L: Lane, Y: Policy<L>, F> {
-  receiver: &'a Receiver<T, L, Y>,
-  stage: Stage<Batch<'a, T, L>, RecvMany<'a, T, L, Y>>,
-  limit: Limit<F>,
+  door: RecvManyDoor<'a, T, L, Y>,
+  until: Until<Batch<'a, T, L>, RecvMany<'a, T, L, Y>, F>,
 }
 
 /// Where a batch goes, and its quota, until the first poll hands them to the wait.
 struct Batch<'a, T, L: Lane> {
   into: &'a mut Vec<Received<T, L>>,
   quota: Quota<L>,
+}
+
+/// The batched receive with a limit, as the driver takes it.
+struct RecvManyDoor<'a, T, L: Lane, Y: Policy<L>> {
+  receiver: &'a Receiver<T, L, Y>,
 }
 
 /// The wait is `Unpin`, and so is the limit.
@@ -1410,35 +1416,21 @@ impl<T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for RecvManyUntil<'_, T
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    match this.stage {
-      // The first poll: the `try_` door, which refuses an empty quota, then the limit, and only
-      // then the wait, which joins the lines.
-      Stage::Start(_) => {
-        if let Some(answer) = this.try_once() {
-          return Poll::Ready(answer);
-        }
-        if this.limit.poll_done(cx) {
-          return this.give_up();
-        }
-        this.wait(cx)
-      }
-      // Every later poll: the wait, then the limit.
-      Stage::Waiting(_) => {
-        let polled = this.wait(cx);
-        if polled.is_pending() && this.limit.poll_done(cx) {
-          return this.give_up();
-        }
-        polled
-      }
-      Stage::Answered => Poll::Pending,
-    }
+    this.until.poll(&this.door, cx)
   }
 }
 
-impl<T, L: Lane, Y: Policy<L>, F> RecvManyUntil<'_, T, L, Y, F> {
-  /// The `try_` door, once: its answer, or the door's own wait, made and not yet polled.
-  fn try_once(&mut self) -> Option<Result<NonZeroUsize, RecvManyTimeoutError>> {
-    let Stage::Start(Batch { into, quota }) = mem::replace(&mut self.stage, Stage::Answered) else {
+impl<'a, T, L: Lane, Y: Policy<L>> Door for RecvManyDoor<'a, T, L, Y> {
+  type Start = Batch<'a, T, L>;
+  type Wait = RecvMany<'a, T, L, Y>;
+  type Output = Result<NonZeroUsize, RecvManyTimeoutError>;
+
+  /// The `try_` door refuses an empty quota.
+  fn try_once(
+    &self,
+    stage: &mut Stage<Batch<'a, T, L>, RecvMany<'a, T, L, Y>>,
+  ) -> Option<Self::Output> {
+    let Stage::Start(Batch { into, quota }) = mem::replace(stage, Stage::Answered) else {
       return None;
     };
     match self.receiver.try_recv_many(into, &quota) {
@@ -1446,31 +1438,22 @@ impl<T, L: Lane, Y: Policy<L>, F> RecvManyUntil<'_, T, L, Y, F> {
       Ok(held) => match NonZeroUsize::new(held) {
         Some(held) => Some(Ok(held)),
         None => {
-          self.stage = Stage::Waiting(self.receiver.recv_many(into, quota));
+          *stage = Stage::Waiting(self.receiver.recv_many(into, quota));
           None
         }
       },
     }
   }
 
-  /// Polls the door's own wait, which answers for the door where it ends.
-  fn wait(&mut self, cx: &mut Context<'_>) -> Poll<Result<NonZeroUsize, RecvManyTimeoutError>> {
-    let Stage::Waiting(recv_many) = &mut self.stage else {
-      return Poll::Pending;
-    };
-    match Pin::new(recv_many).poll(cx) {
-      Poll::Pending => Poll::Pending,
-      Poll::Ready(verdict) => {
-        self.stage = Stage::Answered;
-        Poll::Ready(verdict.map_err(RecvManyTimeoutError::from))
-      }
-    }
+  fn wait(wait: &mut RecvMany<'a, T, L, Y>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    Pin::new(wait)
+      .poll(cx)
+      .map(|verdict| verdict.map_err(RecvManyTimeoutError::from))
   }
 
-  /// The limit was seen complete: the wait is dropped, which leaves its lines and gives again a
-  /// notice it held. Nothing was appended.
-  fn give_up(&mut self) -> Poll<Result<NonZeroUsize, RecvManyTimeoutError>> {
-    self.stage = Stage::Answered;
+  /// The wait's drop leaves its lines and gives again a notice it held. Nothing was appended.
+  fn give_up(wait: RecvMany<'a, T, L, Y>) -> Poll<Self::Output> {
+    drop(wait);
     Poll::Ready(Err(RecvManyTimeoutError::Timeout))
   }
 }
@@ -1484,9 +1467,13 @@ impl<T, L: Lane, Y: Policy<L>, F> fmt::Debug for RecvManyUntil<'_, T, L, Y, F> {
 /// The future of [`Receiver::recv_until`].
 #[must_use = "a future does nothing unless polled"]
 pub struct RecvUntil<'a, T, L: Lane, Y: Policy<L>, F> {
+  door: RecvDoor<'a, T, L, Y>,
+  until: Until<(), Recv<'a, T, L, Y>, F>,
+}
+
+/// The receive with a limit, as the driver takes it.
+struct RecvDoor<'a, T, L: Lane, Y: Policy<L>> {
   receiver: &'a Receiver<T, L, Y>,
-  stage: Stage<(), Recv<'a, T, L, Y>>,
-  limit: Limit<F>,
 }
 
 /// The wait is `Unpin`, and so is the limit.
@@ -1497,66 +1484,41 @@ impl<T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for RecvUntil<'_, T, L,
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    match this.stage {
-      // As `RecvManyUntil`'s: the `try_` door, the limit, then the wait.
-      Stage::Start(_) => {
-        if let Some(answer) = this.try_once() {
-          return Poll::Ready(answer);
-        }
-        if this.limit.poll_done(cx) {
-          return this.give_up();
-        }
-        this.wait(cx)
-      }
-      Stage::Waiting(_) => {
-        let polled = this.wait(cx);
-        if polled.is_pending() && this.limit.poll_done(cx) {
-          return this.give_up();
-        }
-        polled
-      }
-      Stage::Answered => Poll::Pending,
-    }
+    this.until.poll(&this.door, cx)
   }
 }
 
-impl<T, L: Lane, Y: Policy<L>, F> RecvUntil<'_, T, L, Y, F> {
-  /// The `try_` door, once: its answer, or the door's own wait, made and not yet polled.
-  fn try_once(&mut self) -> Option<Result<Received<T, L>, RecvTimeoutError>> {
+impl<'a, T, L: Lane, Y: Policy<L>> Door for RecvDoor<'a, T, L, Y> {
+  type Start = ();
+  type Wait = Recv<'a, T, L, Y>;
+  type Output = Result<Received<T, L>, RecvTimeoutError>;
+
+  fn try_once(&self, stage: &mut Stage<(), Recv<'a, T, L, Y>>) -> Option<Self::Output> {
     match self.receiver.try_recv() {
       Ok(Some(received)) => {
-        self.stage = Stage::Answered;
+        *stage = Stage::Answered;
         Some(Ok(received))
       }
       Err(Ended) => {
-        self.stage = Stage::Answered;
+        *stage = Stage::Answered;
         Some(Err(RecvTimeoutError::Ended))
       }
       Ok(None) => {
-        self.stage = Stage::Waiting(self.receiver.recv());
+        *stage = Stage::Waiting(self.receiver.recv());
         None
       }
     }
   }
 
-  /// Polls the door's own wait, which answers for the door where it ends.
-  fn wait(&mut self, cx: &mut Context<'_>) -> Poll<Result<Received<T, L>, RecvTimeoutError>> {
-    let Stage::Waiting(recv) = &mut self.stage else {
-      return Poll::Pending;
-    };
-    match Pin::new(recv).poll(cx) {
-      Poll::Pending => Poll::Pending,
-      Poll::Ready(verdict) => {
-        self.stage = Stage::Answered;
-        Poll::Ready(verdict.map_err(RecvTimeoutError::from))
-      }
-    }
+  fn wait(wait: &mut Recv<'a, T, L, Y>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    Pin::new(wait)
+      .poll(cx)
+      .map(|verdict| verdict.map_err(RecvTimeoutError::from))
   }
 
-  /// The limit was seen complete: the wait is dropped, which leaves its lines and gives again a
-  /// notice it held.
-  fn give_up(&mut self) -> Poll<Result<Received<T, L>, RecvTimeoutError>> {
-    self.stage = Stage::Answered;
+  /// The wait's drop leaves its lines and gives again a notice it held.
+  fn give_up(wait: Recv<'a, T, L, Y>) -> Poll<Self::Output> {
+    drop(wait);
     Poll::Ready(Err(RecvTimeoutError::Timeout))
   }
 }
