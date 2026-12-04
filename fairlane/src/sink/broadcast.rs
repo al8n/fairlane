@@ -60,8 +60,8 @@ impl<T, L: Lane, Y: Policy<L>> Target for Broadcast<T, L, Y> {
       })
   }
 
-  /// A broadcast refuses where it has no subscriber, and not for good: a `subscribe` gives a sink
-  /// room again.
+  /// A broadcast refuses where it has no subscriber, and not for good: until the sink is closed, a
+  /// `subscribe` gives it room again.
   #[inline]
   fn refused(item: Option<T>) -> SinkError<T> {
     SinkError::NoSubscribers(item)
@@ -90,9 +90,10 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Commit for Broadcast<T, L, Y> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SinkError<T> {
   /// No subscriber took the item: the broadcast has none, as [`NoSubscribers`] says, or each one
-  /// the sink held room in has left since. It is not final: after a
-  /// [`subscribe`](Broadcast::subscribe), the sink reserves again. The item, or the message the
-  /// sink held, comes back where there was one.
+  /// the sink held room in has left since. It is not final until the sink is closed: after a
+  /// [`subscribe`](Broadcast::subscribe), the sink reserves again. Once its `poll_close` has
+  /// completed, `poll_ready` and `start_send` answer [`Closed`](Self::Closed), even after a
+  /// subscriber joins. The item, or the message the sink held, comes back where there was one.
   NoSubscribers(Option<T>),
   /// `start_send` with no room held, on a [`LaneSink`], or with a message still held, on a
   /// [`RoutedSink`]: `poll_ready` had not answered ready. The item comes back.
@@ -142,18 +143,21 @@ impl<T> core::error::Error for SinkError<T> {}
 ///
 /// `poll_ready` waits for one unit of room in the sink's lane of every subscriber, and holds it; a
 /// second `poll_ready` takes no more. `start_send` commits through the room held, as
-/// [`Permit::send`] does: it never waits for room, and the item, copied for every subscriber but
-/// the last, is in all of them that are alive when it returns, or comes back in the error. Nothing
-/// is buffered, so dropping the sink loses no item, and `poll_flush` is always ready. `start_send`
-/// with no room held is refused by name, [`SinkError::NotReady`].
+/// [`Permit::send`] does: it never waits for room, and the item, copied for every subscriber the
+/// room is held in but the last, is in each of them that has not left when it returns, or comes
+/// back in the error. A subscriber that joined after the room was granted does not receive it.
+/// Nothing is buffered, so dropping the sink loses no item, and `poll_flush` is always ready.
+/// `start_send` with no room held is refused by name, [`SinkError::NotReady`].
 ///
 /// A sink that waits is a send that waits. It holds room in the subscribers before the one it
-/// waits for (the documentation of [`Broadcast`], "Holding while waiting"), and a change of the
-/// subscribers wakes its task. A sink that is woken, or granted, holds what it has until it is
-/// polled again or dropped, as any reserve does: other senders of those lanes find that room taken.
+/// waits for (the documentation of [`Broadcast`], "Holding while waiting"), and changes of the
+/// subscribers wake its task, at least once after the first one it has not seen, as they wake any
+/// send that waits. A sink that is woken, or granted, holds what it has until it is polled again or
+/// dropped, as any reserve does: other senders of those lanes find that room taken.
 ///
 /// A broadcast with no subscriber is refused by name, [`SinkError::NoSubscribers`], and not for
-/// good: after a [`subscribe`](Broadcast::subscribe), the sink reserves again.
+/// good while the sink is open: after a [`subscribe`](Broadcast::subscribe), the sink reserves
+/// again.
 ///
 /// `poll_close` lets go of what the sink holds, its room in every subscriber or its place in a
 /// line, and then of its handle on the broadcast. It closes no channel: the broadcast lets go of
@@ -246,7 +250,9 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for LaneSink<T, L, Y> {
 /// `start_send` found no room for, stays in the sink, with its wait, when such a future or a
 /// `flush` future is dropped; dropping the sink drops it, after its wait has given back every unit
 /// it holds and left its line, passing on a grant it was given. A message that `start_send`
-/// committed is in every subscriber already.
+/// committed is already in the subscribers of the room it was committed through, each one that
+/// had not left: a subscriber that joined after that room was granted does not receive it, as
+/// [`Permit`] says.
 ///
 /// # Panics
 ///

@@ -31,7 +31,7 @@ impl fmt::Display for NoSubscribers {
 
 impl core::error::Error for NoSubscribers {}
 
-/// Why a reserve that never waits took no room: the error of
+/// Why a reserve that never waits for room took none: the error of
 /// [`try_reserve`](crate::Broadcast::try_reserve).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TryReserveError {

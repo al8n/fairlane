@@ -27,5 +27,11 @@ request, and `release.yml` publishes the released section as the GitHub Release 
     `same_channel`.
   - `Receiver::into_stream`, a `Stream`, behind `futures-core`; and `Sender::into_sink` and
     `Sender::into_routed_sink`, two `Sink`s, behind `futures-sink`.
+  - `Broadcast`, a fan-out: an item sent through it is committed to every subscriber that is
+    alive, or to none, and each subscriber is a fairlane channel of the caller's own. It has
+    `subscribe`, `unsubscribe`, `subscriber_count` and `take_departed`; the sender's doors,
+    `reserve`, `send` and `route`, in each of their forms; a permit, `broadcast::Permit`; and
+    `Broadcast::into_sink` and `Broadcast::into_routed_sink`, behind `futures-sink`. Its errors, in
+    `fairlane::broadcast`, answer `NoSubscribers` where a channel's answer `Closed`.
   - Each awaited door's documentation says what its future leaves behind when it is dropped while
     it waits, as the loser of a `select!` is.

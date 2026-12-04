@@ -24,8 +24,10 @@ class with its own queue and its own bound, so a full lane never holds a sender 
 
 - **A message can name its own lane.** `#[derive(Routed)]` on a payload enum writes its lanes, one
   for each variant, and `tx.route(Job::Batch(rows))` sends each message to its own. Through the
-  routed doors (`route`, its `try_` and `_blocking` forms, and a permit's `route`), a lane receives
-  only its own variant. The plain doors take the lane they are given.
+  routed doors of a channel or a broadcast (`route`, its `try_` and `_blocking` forms, its forms
+  with a limit, a permit's `route`, and a routed sink), a lane receives only its own variant.
+  Through a broadcast, that needs an item's `Clone` to keep its lane: every copy goes to the lane
+  read from the original. The plain doors, a lane sink among them, take the lane they are given.
 - **Lanes are your own enum.** `#[derive(Lane)]` numbers them in declaration order; lane 0 is
   served first.
 - **Every lane has a bound,** and a capacity has no default: it is a required decision.
@@ -46,7 +48,10 @@ class with its own queue and its own bound, so a full lane never holds a sender 
   built and committed only once the room is there.
 - **Handles you can count and weaken:** `sender_count`, `receiver_count`, `same_channel`, and a
   `WeakSender` that does not hold the channel open.
-- **A `Stream` and two `Sink`s,** behind the `futures-core` and `futures-sink` features.
+- **A fan-out.** A `Broadcast` commits an item sent through it to every subscriber that is alive,
+  or to none. Each subscriber is a fairlane channel of its own.
+- **A `Stream`, and two `Sink`s for a sender and two for a broadcast,** behind the `futures-core`
+  and `futures-sink` features.
 
 ## Installation
 
@@ -204,12 +209,132 @@ spent, futures-timer's `Delay` throws under wasm-bindgen, and async-io's `Timer`
 again. To share one deadline across doors, give each door its own timer to that deadline, as
 tokio's `sleep_until(deadline)` or async-io's `Timer::at(deadline)`.
 
+## Broadcast
+
+A `Broadcast` is a fan-out: an item sent through it is committed to every subscriber that is
+alive, or to none. Each subscriber is an ordinary fairlane channel, which you made, and you still
+receive from it through that channel's own `Receiver`.
+
+**This is not tokio's `broadcast`.** There, every receiver reads one shared ring, and a receiver
+that falls behind loses the oldest items: its next receive answers `Lagged`. Here:
+
+- each subscriber is its own bounded fairlane channel, with its own lanes, its own capacities and
+  its own policy;
+- a send waits until every subscriber has room in the lane it names, and then commits to all of
+  them;
+- so no subscriber lags or loses an item, and the slowest subscriber sets the pace of every
+  producer;
+- a subscriber whose channel closes leaves, and `take_departed` names it. An item on its way still
+  reaches every other subscriber.
+
+Choose tokio's where a slow consumer may miss items and must never slow a producer. Choose this one
+where every consumer must see every item.
+
+```rust
+use core::num::NonZeroUsize;
+
+use fairlane::{Broadcast, Single};
+
+let broadcast = Broadcast::<u32>::new();
+let (tx_a, rx_a) = fairlane::bounded::<u32>(NonZeroUsize::new(16).unwrap()).unwrap();
+let (tx_b, rx_b) = fairlane::bounded::<u32>(NonZeroUsize::new(16).unwrap()).unwrap();
+let a = broadcast.subscribe(tx_a).unwrap();
+let b = broadcast.subscribe(tx_b).unwrap();
+
+// Waits for room in both subscribers, and then commits to both.
+broadcast.send_blocking(Single, 1).unwrap();
+assert_eq!(rx_a.recv_blocking().unwrap().into_item(), 1);
+assert_eq!(rx_b.recv_blocking().unwrap().into_item(), 1);
+
+// A subscriber whose channel has closed leaves when a send finds it closed. Here that is the next
+// send, which reaches the other; a `try_reserve` that an earlier, full subscriber refuses can end
+// before it reaches the closed one, as `subscribe`'s documentation says.
+drop(rx_b);
+broadcast.send_blocking(Single, 2).unwrap();
+assert_eq!(rx_a.recv_blocking().unwrap().into_item(), 2);
+assert_eq!(broadcast.take_departed(), Some(b));
+
+// With no subscriber left, a send hands its item back.
+assert!(broadcast.unsubscribe(a));
+assert_eq!(broadcast.send_blocking(Single, 3).unwrap_err().into_inner(), 3);
+```
+
+- **`subscribe(sender)`** takes a sender of a channel you made, where tokio's `subscribe` makes a
+  receiver, and answers the subscriber's id. The subscriber starts at "now": it receives the items
+  of the sends that are granted their room after it joined, and nothing earlier is replayed. A
+  channel that is a subscriber already, whichever of its senders is given, is refused as
+  `AlreadySubscribed`, which hands the sender back.
+- **`unsubscribe(id)`** takes a subscriber out. A send that begins after it has returned neither
+  waits for that subscriber nor delivers to it, and a send that waits when it runs gives back what
+  it holds there and goes on with the others. A commit that overlaps it may or may not deliver its
+  item there, and a permit granted before it, and sent after it has returned, does not.
+- **`take_departed()`** takes, oldest first, the id of a subscriber that left because a send found
+  the lane it names closed there: with the subscriber's channel, or alone, having taken its
+  2^63 − 1 items, though the channel's other lanes are open. A departure is found only by a send:
+  fairlane runs no task of its own, so a subscriber whose channel has closed is still counted, and
+  is not named, until a send meets it.
+- **`subscriber_count()`** is one reading, true at one instant during the call.
+
+A broadcast has the sender's doors, each over every subscriber: `reserve`, `send` and `route`,
+awaited, blocking (`send_blocking`, …), with a limit (`send_until`, `send_timeout_blocking`, …),
+and a `try_` form that never waits for room. Its forms with a limit keep the rules of "Waiting with
+a limit". A permit holds room in one lane of each subscriber it was granted in, and its `send` and
+`route` commit to each of those that has not left. It keeps the subscribers as they were when it
+was granted: a subscriber that joins later is not among them. Only the doors that commit ask
+`T: Clone`: each subscriber but the last takes a copy, and the last the original. The doors'
+errors, in `fairlane::broadcast`, are the channel's, with `NoSubscribers` in the place of
+`Closed`: a broadcast with no subscriber takes items again after a `subscribe`.
+
+A send takes its subscribers one after another, in one order that every broadcast shares, and
+keeps what it has taken while it waits for the next. So two broadcasts that share subscribers never
+each hold the room the other waits for; and a send that waits keeps the room it holds, which nobody
+else can use, while the set stands. When the set changes, its next poll keeps the part that leads
+the new walk, and gives the rest back. What that asks of your code is under "Wakers, policies and
+items", in "Holding while waiting".
+
+**Order.** Each producer's items arrive in that producer's order, at every subscriber. Precisely:
+take two items sent through one broadcast to one lane, where the commit of the first had returned
+before the commit of the second began. Every subscriber that receives both receives the first one
+first. A commit is the last step of any sending door, a permit's `send` and `route` among them;
+when a permit was granted does not count.
+
+Nothing more is promised. Two sends that overlap in time may reach two subscribers in two orders:
+
+```text
+producer P1: send(x)               producer P2: send(y)
+  x is committed to A
+                                     y is committed to A
+                                     y is committed to B
+  x is committed to B
+
+subscriber A receives x, then y    subscriber B receives y, then x
+```
+
+A caller that needs one order for every subscriber gives its commits one order itself. It sends
+from one task; or it reserves as it likes, and calls `Permit::send` under a lock of its own. A
+permit's `send` never waits for room, so that lock is held across the commit only. The commit can
+still be held up, and the lock with it: a push waits for a receive that is still taking the
+previous item out of the same cell, and that receiver's thread may have been descheduled.
+
+Order is within a lane, as in any channel: across lanes, priority decides. A subscriber that is
+also fed by plain senders, or by another broadcast, receives those items interleaved as they come.
+
+**Its end.** A broadcast has no `close`, and no closed state of its own. Its clones share its
+subscribers: each is another producer's handle. Once the last handle is gone, and the last reserve
+and permit made from one, the broadcast's senders are dropped, and each subscriber's channel closes
+where that was its last sender: its receivers read what is queued, and then `Ended`.
+
 ## Handles
 
 - **`sender_count` and `receiver_count`** are one reading each, true at one instant during the
   call. Never decide liveness by a count: `is_closed`, `closed()` and a send's answer are the doors
   for that. The senders counted include those held by an `OwnedPermit`, by a pending
-  `reserve_owned`, and by a sink until its `poll_close`.
+  `reserve_owned`, by a sink until its `poll_close`, and by a `Broadcast`, one for each channel
+  that subscribed, until the broadcast lets go of it. That is once that subscriber has left and
+  nothing that began before still holds it, as the documentation of `unsubscribe` and
+  `take_departed` tells: a send not granted yet lets go when it next sees the change, a permit
+  when it is sent or dropped, and an overlapping change of the set right after its own lock. Or
+  it is once the broadcast, and everything made from it, are gone.
 - **`same_channel`** tells whether two senders, or two receivers, are of one channel: an identity,
   true for as long as both live.
 - **`tx.downgrade()`** gives a `WeakSender`, which is not counted as a sender and does not hold the
@@ -219,7 +344,7 @@ tokio's `sleep_until(deadline)` or async-io's `Timer::at(deadline)`.
 
 ## Streams and sinks
 
-Three adapters, each owning its handle and giving it back by reference with `get_ref`:
+Five adapters, each owning its handle and giving it back by reference with `get_ref`:
 
 - **`rx.into_stream()`** (`futures-core`): a `RecvStream`, which is `recv` again and again, and
   ends once every lane is closed and empty.
@@ -227,9 +352,18 @@ Three adapters, each owning its handle and giving it back by reference with `get
   room in its lane and whose `start_send` commits through it.
 - **`tx.into_routed_sink()`** (`futures-sink`): a `RoutedSink`, which sends each message to the
   lane it names, holding one message at most while that lane is full.
+- **`broadcast.into_sink(lane)`** (`futures-sink`): a `broadcast::LaneSink`, whose `poll_ready`
+  reserves one unit of room in its lane of each subscriber present at the grant, and whose
+  `start_send` commits through that room to each of those subscribers that has not left. A
+  subscriber that joined after the room was granted does not receive the item.
+- **`broadcast.into_routed_sink()`** (`futures-sink`): a `broadcast::RoutedSink`, which sends each
+  message to the lane it names, as `route` does, holding one message at most while some subscriber
+  has no room in that lane.
 
 A sink's `poll_close` lets go of its own sender. It does not close the channel, which closes where
-that sender was the last.
+that sender was the last. A broadcast's sink lets go of its handle on the broadcast there, and
+closes no channel either. One that waits is a send that waits, and holds room as "Holding while
+waiting" says.
 
 A sink holds what a reserve holds: a place in its lane's line, and, once granted, a unit of that
 lane's room, which other senders of the lane find taken until the sink sends through it, is
@@ -237,8 +371,9 @@ dropped, or lets it go at `poll_close`. A close of the lane also settles a grant
 not collected. A routed sink reserves in no other lane, so it holds back no sender of another lane.
 An item given to a sink's `send` or `feed` future is that future's until `start_send` takes it, and
 a future dropped before then drops it. Once a routed sink holds the message, a dropped `send`
-future leaves it in the sink, and a later flush delivers it, or hands it back in `Closed` where its
-lane has closed.
+future leaves it in the sink, and a later flush delivers it, or hands it back: a channel's routed
+sink in `Closed` where its lane has closed, and a broadcast's in `NoSubscribers` where no
+subscriber took it.
 
 **Cancel safety.** Every awaited door's documentation says what its future leaves behind when it is
 dropped while it waits, as the loser of a `select!` is: no unit and no notice is lost, and only a
@@ -260,48 +395,68 @@ a view of the waiting lanes and names the one owed, or none.
 
 ## Wakers, policies and items
 
-A channel runs five kinds of your code while it works: the `Waker`s of the tasks that wait on it,
-its `Policy`, a routed message's `lane`, the limit given to an `_until` door, and the destructors of
-its items. It has no executor of its own, so all of it runs on the thread of the call that set it
-off.
+A channel, or a broadcast, runs six kinds of your code while it works: the `Waker`s of the tasks
+that wait on it, its `Policy`, a routed message's `lane`, the limit given to an `_until` door, an
+item's `Clone` where it is sent through a broadcast, and the destructors of its items. Neither has
+an executor of its own, so all of it runs on the thread of the call that set it off.
 
 - **A `Waker` must not panic, must not block on the channel or wait for another party's progress
   through it, and must not call a fairlane channel operation,** from `wake`, `wake_by_ref`, `clone`
-  or `drop`: no send, receive or close, and no drop of a fairlane handle, permit, future, stream or
-  sink. A wake should be prompt and only schedule its task, as executors expect. A channel runs
-  every waker outside its locks, once the state changes the wake stands for are made.
+  or `drop`: no send, receive or close, no door of a broadcast, `subscribe` and `unsubscribe`
+  among them, and no drop of a fairlane handle, permit, future, stream or sink. Through a
+  broadcast, the channel is every subscriber's, and the broadcast with them. A wake should be
+  prompt and only schedule its task, as executors expect. A channel, or a broadcast, runs every
+  waker outside its locks, once the state changes the wake stands for are made.
   - Fairlane's own waker, for its blocking calls, is std's `Thread::unpark`. On some targets
     (Windows 7's keyed events, the pthread parker) an unpark waits for the parked thread to reach
     its wait.
-  - That thread needs no channel lock to get there: every queue guard is let go before it parks.
-    So the unpark can delay the wakes after it, but never stop them.
+  - That thread needs no channel lock to get there, nor a broadcast's lock: every queue guard is
+    let go before it parks, and so is a broadcast's lock. So the unpark can delay the wakes after
+    it, but never stop them.
 - **A receive that is woken must be polled promptly, or dropped.** A commit's notice goes to one
   waiting receive, and a receive holds at most one. One woken and left unpolled keeps its notice,
   so it can hold back other receives of the same lanes until it is polled or dropped. It delays
   them; it never loses an item or a unit of capacity. The blocking calls poll as soon as they are
   woken, so they keep this by themselves. A `RecvStream` is a receive that stays, and the same holds
-  of it.
-- **A `Policy` must not block, and must not call any channel operation, on any channel.** Its
-  `stamp` and `owed`, and the clock they read, run while a channel holds its choice lock, or while
-  a send holds room it has not committed. A call into a channel there may deadlock, as any callback
-  run under a lock may. Where it is cheap to tell, the call is refused by name instead: a receive,
-  or a reserve that must wait, made on the same thread inside the choice of the same channel,
-  panics with the cause.
+  of it. A subscriber's receivers are under this rule too, and behind a broadcast a breach costs
+  more than one channel: a subscriber whose woken receive is left unpolled fills, and a full
+  subscriber makes every producer of the broadcast wait.
+- **A `Policy` must not block, and must not call any fairlane operation, a broadcast's
+  included.** Its `stamp` and `owed`, and the clock they read, run while a channel holds its choice
+  lock, or while a send holds room it has not committed: through a broadcast, room in every
+  subscriber. A call into fairlane there may deadlock, as any callback run under a lock may. Where
+  it is cheap to tell, the call is refused by name instead: a receive, or a reserve that must wait,
+  made on the same thread inside the choice of the same channel, panics with the cause.
 - **A routed message's `lane` must not block, and must not call into fairlane.** It runs once at a
-  routed door's entry, and inside a permit's `route`, while that permit holds its unit.
-- **A limit must not block, and must not call into the channel it limits.** The future given to an
-  `_until` door is polled inside that door's poll: at the first poll before its wait joins a line,
-  and after that while the wait holds its place. A limit that panics, in its poll or in its
-  output's drop, unwinds out of the poll; the door's future leaves its line when it is dropped,
-  and never polls a limit that has completed. Given to a second door after it has completed, a
-  limit must answer `Ready` again: fairlane cannot tell that it completed in an earlier door.
+  routed door's entry, and inside a permit's `route`, while that permit holds its room.
+- **A limit must not block, and must not call into the channel it limits,** nor, through a
+  broadcast, into the broadcast or a channel of its subscribers. The future given to an `_until`
+  door is polled inside that door's poll: at the first poll before its wait joins a line, and after
+  that while the wait holds its place; through a broadcast, while the send holds room in the
+  subscribers before the one it waits at, and its place in that one's line. A limit that panics,
+  in its poll or in its output's drop, unwinds out of the poll; the door's future leaves its line
+  when it is dropped, and never polls a limit that has completed. Given to a second door after it
+  has completed, a limit must answer `Ready` again: fairlane cannot tell that it completed in an
+  earlier door.
+- **An item's `Clone`, through a broadcast, runs while its send holds room in every subscriber.**
+  It must not block on anyone who waits for that room, as its `Drop` must not. A routed item's
+  `Clone` must answer the same lane as the original: every copy is committed to the lane read
+  from the original.
 - **An item's `Drop` must not block on anyone who waits on the same channel.** A disconnect drops
   the items it lets go, and a refund can run beside an item's drop; a destructor that waits for a
   sender or a receiver of the channel may deadlock. A close runs the wakes it resolves before the
   destructors of the items it drops, but a wake that a concurrent close is delivering may run
   later, so the order is no promise a destructor can wait on. The last receiver drops the queued
   items as a `Vec` does: if an item's destructor panics, the rest are still dropped, and their room
-  given back, while it unwinds, and a second panic aborts the process.
+  given back, while it unwinds, and a second panic aborts the process. A broadcast drops the
+  copies it did not deliver as a `Vec` drops its items too, once its send has committed everywhere
+  it could.
+- **Holding while waiting.** While a send through a broadcast waits, it holds a unit of its lane
+  in the subscribers before it. So a task on which any subscriber's progress depends, directly or
+  through other channels, must not wait for room in a lane that a broadcast feeds (any broadcast).
+  Send that traffic on a lane that no broadcast feeds: a full lane never holds a sender of another
+  lane. The other way is capacity: more than all the broadcast sends that can be in flight on that
+  lane, plus that traffic, where the lane's own consumers are not caught themselves.
 - **A `Policy::Stamp` should be small,** a few words: a receive's view of the lanes holds one
   reading per lane, each with a stamp, on the stack.
 
@@ -312,8 +467,10 @@ the call that ran the code. The value that call was handing back on that thread 
 the unwind: the item of a single receive (`try_recv`, `recv` in each of its forms, and a stream's),
 or a send's item, which it was given by value. A send with a limit joins them: where a waker panics
 as it gives up, the item it was handing back goes with the unwind. A batched receive keeps every
-item it took in its `Vec`. The panic is not swallowed: that would hide a bug in the executor or the
-policy.
+item it took in its `Vec`. Through a broadcast, an item's `Clone` or a policy's `stamp` that panics
+commits nothing anywhere, and every unit goes back; and a waker that panics after a commit unwinds
+out of a send that has committed to every subscriber it could. The panic is not swallowed: that
+would hide a bug in the executor or the policy.
 
 **Fairlane allocates as std does.** During a call, an allocation failure aborts the process, as
 `Vec::push` does. At construction, a capacity that cannot be laid out or allocated is refused as
@@ -327,7 +484,7 @@ policy.
 | `serde` | no | `Serialize` and `Deserialize` for `LaneOptions`, `Options` and `PerLane`: a map keyed by each lane's name, every lane required |
 | `either` | no | `Policy` for `either::Either`: one policy of two, chosen at run time |
 | `futures-core` | no | `Stream` for a receiver: `Receiver::into_stream`, and `fairlane::stream::RecvStream` |
-| `futures-sink` | no | `Sink` for a sender: `Sender::into_sink`, `Sender::into_routed_sink`, and `fairlane::sink` |
+| `futures-sink` | no | `Sink` for a sender: `Sender::into_sink`, `Sender::into_routed_sink`, and `fairlane::sink`; and for a broadcast: `Broadcast::into_sink`, `Broadcast::into_routed_sink`, and their sinks in `fairlane::broadcast` |
 | `test-util` | no | `ManualClock`, a clock a test sets |
 
 The crate needs the standard library: it parks threads. It needs 64-bit atomics. Rust 1.85 is the
@@ -342,11 +499,14 @@ MSRV.
   own thread.
 - The ring, the only `unsafe` code, runs under Miri with both Tree Borrows and Stacked Borrows.
 - The derives' refusals are compile-fail tests.
+- A broadcast is driven beside a sequential model of it, step by step, and its waits, its changes
+  of subscribers and its commits are modelled under loom.
 
 ## Benchmarks
 
 `fairlane-bench`, a member of the workspace that is never published, compares fairlane with
-flume, crossbeam-channel, async-channel, kanal and tokio's mpsc:
+flume, crossbeam-channel, async-channel, kanal and tokio's mpsc, and its `Broadcast` with tokio's
+`broadcast`, which keeps another contract:
 
 ```bash
 cargo bench -p fairlane-bench

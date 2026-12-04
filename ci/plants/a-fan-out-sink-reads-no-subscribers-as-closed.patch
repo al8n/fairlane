@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/sink/broadcast.rs b/fairlane/src/sink/broadcast.rs
-index ee606a7..9646f5f 100644
+index 7412f32..2cc2cfd 100644
 --- a/fairlane/src/sink/broadcast.rs
 +++ b/fairlane/src/sink/broadcast.rs
 @@ -64,7 +64,7 @@ impl<T, L: Lane, Y: Policy<L>> Target for Broadcast<T, L, Y> {
-   /// room again.
+   /// `subscribe` gives it room again.
    #[inline]
    fn refused(item: Option<T>) -> SinkError<T> {
 -    SinkError::NoSubscribers(item)
