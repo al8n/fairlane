@@ -1,17 +1,17 @@
-diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
-index e215eba..360400d 100644
---- a/fairlane/src/sender.rs
-+++ b/fairlane/src/sender.rs
-@@ -1078,6 +1078,12 @@ impl<T, L: Lane, Y: Policy<L>, F> SendingUntil<'_, T, L, Y, F> {
+diff --git a/fairlane/src/until.rs b/fairlane/src/until.rs
+index 281cefc..3981a39 100644
+--- a/fairlane/src/until.rs
++++ b/fairlane/src/until.rs
+@@ -104,6 +104,12 @@ impl<S, W, F> Until<S, W, F> {
    }
  }
  
-+impl<T, L: Lane, Y: Policy<L>, F> Drop for SendingUntil<'_, T, L, Y, F> {
++impl<S, W, F> Drop for Until<S, W, F> {
 +  fn drop(&mut self) {
 +    mem::forget(mem::replace(&mut self.stage, Stage::Answered));
 +  }
 +}
 +
- impl<T, L: Lane, Y: Policy<L>, F> fmt::Debug for SendingUntil<'_, T, L, Y, F> {
-   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-     f.debug_struct("SendingUntil")
+ impl<S, W, F: Future + Unpin> Until<S, W, F> {
+   /// Polls the door. The order is this one's alone: a door with a limit looks at its wait before
+   /// its limit, and a door that has answered looks at neither.

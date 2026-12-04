@@ -1,8 +1,8 @@
-diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
-index a5dedbf..aea771b 100644
---- a/fairlane/src/sender.rs
-+++ b/fairlane/src/sender.rs
-@@ -1321,8 +1321,8 @@ impl<F: Future + Unpin> Limit<F> {
+diff --git a/fairlane/src/until.rs b/fairlane/src/until.rs
+index 281cefc..766fc6d 100644
+--- a/fairlane/src/until.rs
++++ b/fairlane/src/until.rs
+@@ -59,8 +59,8 @@ impl<F: Future + Unpin> Limit<F> {
      match Pin::new(&mut self.future).poll(&mut own) {
        Poll::Pending => false,
        Poll::Ready(output) => {

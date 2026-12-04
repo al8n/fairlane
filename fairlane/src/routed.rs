@@ -8,8 +8,12 @@ use crate::lane::Lane;
 /// A message that names its own lane: the item of a channel whose routed doors send it there.
 ///
 /// The routed doors are a sender's [`route`](crate::Sender::route), with its `try_` and
-/// `_blocking` forms, and a permit's [`route`](crate::Permit::route). Through them, a lane
-/// receives only the messages that name it. The plain doors, such as `send(lane, item)` and a
+/// `_blocking` forms and its forms with a limit ([`route_until`](crate::Sender::route_until),
+/// [`route_timeout_blocking`](crate::Sender::route_timeout_blocking) and
+/// [`route_deadline_blocking`](crate::Sender::route_deadline_blocking)); a permit's
+/// [`route`](crate::Permit::route), borrowed or owned; and the routed sink,
+/// `Sender::into_routed_sink`, behind the `futures-sink` feature. Through them, a lane receives
+/// only the messages that name it. The plain doors, such as `send(lane, item)` and a
 /// permit's `send`, take the lane they are given and do not read the message.
 ///
 /// `#[derive(Routed)]` (the `derive` feature) implements it for an enum, and writes the enum of

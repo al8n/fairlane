@@ -1,17 +1,17 @@
-diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
-index a5dedbf..5af86db 100644
---- a/fairlane/src/sender.rs
-+++ b/fairlane/src/sender.rs
-@@ -1355,10 +1355,11 @@ impl<'a, T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for ReserveUntil<'a
-         if let Some(answer) = this.try_once() {
+diff --git a/fairlane/src/until.rs b/fairlane/src/until.rs
+index 281cefc..e67e8f3 100644
+--- a/fairlane/src/until.rs
++++ b/fairlane/src/until.rs
+@@ -119,10 +119,11 @@ impl<S, W, F: Future + Unpin> Until<S, W, F> {
+         if let Some(answer) = door.try_once(&mut self.stage) {
            return Poll::Ready(answer);
          }
--        if this.limit.poll_done(cx) {
-+        let polled = this.wait(cx);
-+        if polled.is_pending() && this.limit.poll_done(cx) {
-           return this.give_up();
+-        if self.limit.poll_done(cx) {
++        let polled = self.wait::<D>(cx);
++        if polled.is_pending() && self.limit.poll_done(cx) {
+           return self.give_up::<D>();
          }
--        this.wait(cx)
+-        self.wait::<D>(cx)
 +        polled
        }
        // Every later poll: the wait, then the limit.

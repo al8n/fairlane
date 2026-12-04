@@ -3,9 +3,10 @@
 
 use super::*;
 
-/// C-1: the counts follow the handles: the clones and drops of both halves, and the sender that
-/// a pending owned reserve holds, and then the owned permit it resolves to. A weak sender is not
-/// counted. Read through a sender, the sender count is at least 1.
+/// C-1: the counts follow the handles: the clones and drops of both halves, the sender that a
+/// pending owned reserve holds, and then the owned permit it resolves to, and the receiver that a
+/// stream holds. A weak sender is not counted. Read through a sender, the sender count is at least
+/// 1.
 #[test]
 fn the_counts_follow_the_handles() {
   let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
@@ -48,6 +49,18 @@ fn the_counts_follow_the_handles() {
   assert_eq!((tx.sender_count(), tx.receiver_count()), (1, 1));
   assert_eq!((rx.sender_count(), rx.receiver_count()), (1, 1));
   assert!(tx.sender_count() >= 1);
+
+  #[cfg(feature = "futures-core")]
+  {
+    let stream = rx.clone().into_stream();
+    assert_eq!(
+      tx.receiver_count(),
+      2,
+      "a stream holds the receiver it was made from"
+    );
+    drop(stream);
+    assert_eq!(tx.receiver_count(), 1);
+  }
 }
 
 /// C-2: `same_channel` is identity: true for the clones of each half, and false for two channels

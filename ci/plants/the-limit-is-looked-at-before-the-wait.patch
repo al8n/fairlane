@@ -1,18 +1,18 @@
-diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
-index a5dedbf..c8c6e90 100644
---- a/fairlane/src/sender.rs
-+++ b/fairlane/src/sender.rs
-@@ -1362,11 +1362,10 @@ impl<'a, T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for ReserveUntil<'a
+diff --git a/fairlane/src/until.rs b/fairlane/src/until.rs
+index 281cefc..9b85a4b 100644
+--- a/fairlane/src/until.rs
++++ b/fairlane/src/until.rs
+@@ -126,11 +126,10 @@ impl<S, W, F: Future + Unpin> Until<S, W, F> {
        }
        // Every later poll: the wait, then the limit.
        Stage::Waiting(_) => {
--        let polled = this.wait(cx);
--        if polled.is_pending() && this.limit.poll_done(cx) {
-+        if this.limit.poll_done(cx) {
-           return this.give_up();
+-        let polled = self.wait::<D>(cx);
+-        if polled.is_pending() && self.limit.poll_done(cx) {
++        if self.limit.poll_done(cx) {
+           return self.give_up::<D>();
          }
 -        polled
-+        this.wait(cx)
++        self.wait::<D>(cx)
        }
        Stage::Answered => Poll::Pending,
      }

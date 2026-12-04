@@ -39,7 +39,7 @@ a-dropped-receive-spends-its-notice.patch channel::tests::limit::a_receive_woken
 taking-the-item-leaves-it-in-the-send.patch channel::tests::limit::a_send_with_a_limit_hands_its_item_back_awaited
 the-limit-is-looked-at-before-the-wait.patch channel::tests::limit::a_close_that_comes_with_the_limit_answers_the_close_awaited
 the-limit-is-looked-at-before-the-wait.patch channel::tests::limit::the_wait_wins_a_tie_awaited
-the-batched-door-looks-before-it-tries.patch channel::tests::limit::the_batched_door_with_a_limit_awaited
+the-door-looks-at-its-limit-before-it-tries.patch channel::tests::limit::the_batched_door_with_a_limit_awaited
 a-send-error-converts-to-timeout.patch channel::tests::limit::the_timeout_errors_faces
 the-limit-is-polled-with-a-waker-that-wakes-nobody.patch channel::tests::limit::the_limit_wakes_the_task_awaited
 a-dropped-send-forgets-its-wait.patch channel::tests::limit::a_dropped_door_leaves_its_line_awaited
@@ -51,6 +51,7 @@ a-dropped-receive-spends-its-notice.patch channel::tests::limit::a_receive_woken
 taking-the-item-leaves-it-in-the-send.patch channel::tests::limit::a_send_with_a_deadline_hands_its_item_back_blocking
 the-deadline-is-looked-at-before-the-wait.patch channel::tests::limit::a_close_that_comes_with_the_deadline_answers_the_close_blocking
 the-parked-batched-door-looks-before-it-tries.patch channel::tests::limit::the_batched_door_with_a_deadline_blocking
+the-parked-batch-forgets-its-wait.patch channel::tests::limit::the_batched_door_with_a_deadline_blocking
 a-timeout-is-added-to-now-unchecked.patch channel::tests::limit::a_timeout_too_large_to_add_is_no_limit
 the-parked-door-answers-without-parking.patch channel::tests::limit::a_blocking_receive_waits_out_its_timeout
 the-limit-is-polled-in-the-callers-context.patch channel::tests::limit::the_reserve_registers_its_own_waker_whatever_its_limit_does
@@ -63,6 +64,7 @@ a-zero-timeout-send-reads-full-as-closed.patch channel::tests::limit::a_zero_tim
 a-zero-timeout-receive-reads-empty-as-ended.patch channel::tests::limit::a_zero_timeout_is_the_try_door_blocking
 a-zero-timeout-batch-reads-empty-as-ended.patch channel::tests::limit::a_zero_timeout_is_the_try_door_blocking
 a-route-reads-its-lane-before-its-deadline.patch channel::tests::limit::a_route_takes_its_deadline_before_it_reads_its_lane_blocking
+the-batched-door-moves-its-batch-before-it-tries.patch channel::tests::limit::a_batched_door_whose_first_poll_unwinds_can_be_polled_again
 the-stream-ends-where-the-channel-is-only-empty.patch stream::tests::a_stream_is_recv_again_and_again
 the-stream-never-joins-a-line.patch stream::tests::a_pending_stream_is_in_line
 the-stream-has-no-drop-of-its-own.patch stream::tests::a_dropped_stream_gives_its_notice_again
@@ -79,3 +81,4 @@ an-owned-wait-forgets-its-place.patch sink::tests::a_dropped_routed_sink_leaves_
 a-sent-unit-keeps-its-drop-armed.patch sink::tests::a_sink_gives_its_unit_back_exactly_once
 poll-close-keeps-what-the-sink-holds.patch sink::tests::poll_close_settles_what_the_sink_holds
 the-sink-polls-its-wait-in-place.patch sink::tests::a_sink_that_unwinds_while_granted_holds_nothing
+a-sink-has-a-drop-of-its-own.patch sink::tests::a_sink_names_no_raw_door_of_the_channel

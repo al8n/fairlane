@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/sink.rs b/fairlane/src/sink.rs
+index 71b261e..332aa6b 100644
+--- a/fairlane/src/sink.rs
++++ b/fairlane/src/sink.rs
+@@ -209,6 +209,12 @@ impl<G: Target> LaneCore<G> {
+   }
+ }
+ 
++impl<G: Target> Drop for LaneCore<G> {
++  fn drop(&mut self) {
++    self.held = Held::Nothing;
++  }
++}
++
+ /// A message a routed sink holds, with its lane's index and its lane, read once.
+ struct Message<I, N> {
+   item: I,
