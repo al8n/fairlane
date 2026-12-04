@@ -3,7 +3,7 @@ resolver = "3"
 members = ["fairlane", "fairlane-derive", "fairlane-bench"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 # hybrid-array 0.4's floor, and edition 2024's.
 rust-version = "1.85"

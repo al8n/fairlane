@@ -58,7 +58,7 @@ class with its own queue and its own bound, so a full lane never holds a sender 
 
 ```toml
 [dependencies]
-fairlane = { version = "0.0.0", features = ["derive"] }
+fairlane = { version = "0.1", features = ["derive"] }
 ```
 
 ## Quick start
