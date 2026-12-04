@@ -26,7 +26,7 @@ use loom::{
 use super::{Fuse, model_with_branches};
 use crate::{
   Broadcast, DefaultPolicy, Receiver, Sender, Single, bounded,
-  broadcast::{NoSubscribers, Permit, SubscriberId, shared::OwnedReserve},
+  broadcast::{NoSubscribers, Permit, SubscriberId, TryReserveError, shared::OwnedReserve},
 };
 
 /// A reserve that its actor can hand back to the main thread: the form that borrows nothing.
@@ -401,5 +401,55 @@ fn mf7_a_reserve_dropped_at_a_signal_racing_its_grant_loses_no_room() {
       "a dropped reserve kept its place in the list of waiting sends"
     );
     drop(full_rx);
+  });
+}
+
+/// A reserve that never waits, racing an `unsubscribe` and a send that fills the channel that
+/// left. X of capacity 1 is the one subscriber, and it is empty. T asks for room without waiting.
+/// R unsubscribes X, and only then fills it, through a sender of its own. X is full at no instant
+/// at which it is a subscriber, so `Full` is true at no instant of T's call: T answers a permit,
+/// taken while X was a subscriber, or `NoSubscribers`. And X's one unit is accounted for: it is
+/// its item's room, or it is free.
+#[test]
+fn mf8_a_reserve_that_never_waits_answers_full_of_no_channel_that_left() {
+  model_with_branches(20_000, || {
+    let (broadcast, [x]) = fanout::<1>();
+    let reserver = {
+      let broadcast = broadcast.clone();
+      thread::spawn(move || broadcast.try_reserve(Single))
+    };
+    let leaver = {
+      let (broadcast, id, tx) = (broadcast.clone(), x.id, x.tx.clone());
+      thread::spawn(move || {
+        let left = broadcast.unsubscribe(id);
+        let filled = tx.try_send(Single, 0).is_ok();
+        (left, filled)
+      })
+    };
+    let reserved = reserver.join().unwrap();
+    let (left, filled) = leaver.join().unwrap();
+
+    assert!(left, "the subscriber was there to take out");
+    assert!(
+      !matches!(reserved, Err(TryReserveError::Full)),
+      "a reserve that never waits answered `Full` of a channel that had left"
+    );
+    // A permit it got is dropped here: its unit goes back.
+    drop(reserved);
+    let snapshot = x.tx.snapshot();
+    assert_eq!(
+      (
+        snapshot.reserved(Single),
+        snapshot.queued(Single) + snapshot.remaining(Single)
+      ),
+      (0, 1),
+      "the unit of the channel that left is held, or counted twice"
+    );
+    assert_eq!(
+      snapshot.queued(Single),
+      usize::from(filled),
+      "the channel holds the item of the send that filled it, and no other"
+    );
+    assert_eq!(broadcast.subscriber_count(), 0);
   });
 }

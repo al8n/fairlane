@@ -730,8 +730,13 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
 
   /// The walk of a reserve that never waits. It is never in the list of waiting sends. Refused,
   /// it leaves what it took in the record, whose drop gives it back.
+  ///
+  /// **`Full` is answered only of a channel that was a subscriber when it was read full.** The
+  /// lane is read after the version, with no lock: a channel can leave the set in between, and
+  /// be filled only then. So the version is read again after the lane, and where it has moved,
+  /// the send takes the new set and walks again.
   fn try_now(&mut self) -> Result<(), TryReserveError> {
-    loop {
+    'walk: loop {
       if !self.taken_at(self.shared.version.load(Ordering::SeqCst)) {
         self.reconcile(false);
         continue;
@@ -746,7 +751,12 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
         };
         match entry.sender.shared().lane_at(self.index).try_reserve() {
           Ok(()) => self.held += 1,
-          Err(error::TryReserveError::Full) => return Err(TryReserveError::Full),
+          Err(error::TryReserveError::Full) => {
+            if self.taken_at(self.shared.version.load(Ordering::SeqCst)) {
+              return Err(TryReserveError::Full);
+            }
+            continue 'walk;
+          }
           Err(error::TryReserveError::Closed) => break true,
         }
       };
