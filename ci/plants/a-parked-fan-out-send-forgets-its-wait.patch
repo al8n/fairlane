@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/doors.rs b/fairlane/src/broadcast/doors.rs
+index 0bafaea..0ac001d 100644
+--- a/fairlane/src/broadcast/doors.rs
++++ b/fairlane/src/broadcast/doors.rs
+@@ -613,7 +613,7 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+         let item = sending
+           .take_item()
+           .expect("a send that has not answered holds its item");
+-        drop(sending);
++        mem::forget(sending);
+         Err(SendTimeoutError::Timeout(item))
+       }
+     }

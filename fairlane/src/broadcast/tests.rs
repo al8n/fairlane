@@ -29,6 +29,7 @@ use crate::{
 };
 
 mod differential;
+mod doors;
 
 fn cap(n: usize) -> NonZeroUsize {
   NonZeroUsize::new(n).unwrap()

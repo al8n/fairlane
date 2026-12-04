@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/doors.rs b/fairlane/src/broadcast/doors.rs
+index 0bafaea..3bb022a 100644
+--- a/fairlane/src/broadcast/doors.rs
++++ b/fairlane/src/broadcast/doors.rs
+@@ -1145,7 +1145,7 @@ impl<'a, T: Clone, L: Lane, Y: Policy<L>> Door for SendDoor<'a, T, L, Y> {
+   /// it took and leaves its line, passing on a grant that came after its last poll.
+   fn give_up(mut wait: Sending<'a, T, L, Y>) -> Poll<Self::Output> {
+     let item = wait.take_item();
+-    drop(wait);
++    mem::forget(wait);
+     match item {
+       Some(item) => Poll::Ready(Err(SendTimeoutError::Timeout(item))),
+       None => Poll::Pending,

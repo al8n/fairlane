@@ -1,0 +1,25 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 7d3b1b9..185d99c 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1010,9 +1010,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+     // The wakers: what the mark left owed to the sends that wait, first; then the reserves the
+     // units were granted to; then the wakers the send lets go of, dropped.
+     let mut wakes = Wakes::new();
+-    if replaced.is_some() {
+-      shared.dispatch(&mut wakes);
+-    }
+     staged.wake_into(&mut wakes);
+     wakes.discard(left);
+     wakes.discard(stored);
+@@ -1108,9 +1105,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+     // given back were granted to; then what each shut lane left owed, to the channel that shut
+     // it.
+     let mut wakes = Wakes::new();
+-    if replaced.is_some() {
+-      self.shared.dispatch(&mut wakes);
+-    }
++    self.shared.dispatch(&mut wakes);
+     staged.wake_into(&mut wakes);
+     for (entry, slot) in paired(entries(&self.snapshot), &mut slots) {
+       if let Some(shut) = slot.shut.take() {

@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/broadcast/doors.rs b/fairlane/src/broadcast/doors.rs
+index 0bafaea..90a5799 100644
+--- a/fairlane/src/broadcast/doors.rs
++++ b/fairlane/src/broadcast/doors.rs
+@@ -977,6 +977,12 @@ pub struct Sending<'a, T, L: Lane, Y: Policy<L>> {
+ /// The item is moved, never pinned.
+ impl<T, L: Lane, Y: Policy<L>> Unpin for Sending<'_, T, L, Y> {}
+ 
++impl<T, L: Lane, Y: Policy<L>> Drop for Sending<'_, T, L, Y> {
++  fn drop(&mut self) {
++    mem::forget(self.item.take());
++  }
++}
++
+ impl<T: Clone, L: Lane, Y: Policy<L>> Future for Sending<'_, T, L, Y> {
+   type Output = Result<(), SendError<T>>;
+ 

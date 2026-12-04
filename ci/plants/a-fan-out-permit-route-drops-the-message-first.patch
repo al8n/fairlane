@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/broadcast/doors.rs b/fairlane/src/broadcast/doors.rs
+index 0bafaea..4b967d3 100644
+--- a/fairlane/src/broadcast/doors.rs
++++ b/fairlane/src/broadcast/doors.rs
+@@ -937,8 +937,8 @@ impl<T: Clone + Routed<Lane = L>, L: Lane, Y: Policy<L>> Permit<T, L, Y> {
+     // The parameters drop after every local, and `msg` before `self`. So the permit is moved into a
+     // local: where `lane` unwinds, its room goes back before the message is dropped, as on an
+     // unwind out of a send.
+-    let permit = self;
+     let index = index_of(<T as Routed>::lane(&msg));
++    let permit = self;
+     if index != permit.index() {
+       // Every unit goes back before the message is handed back.
+       drop(permit);
