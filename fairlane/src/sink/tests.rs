@@ -20,6 +20,8 @@ use crate::{
   testing::{Faults, Probe, Three, poll_with},
 };
 
+mod broadcast;
+
 fn cap(n: usize) -> NonZeroUsize {
   NonZeroUsize::new(n).unwrap()
 }

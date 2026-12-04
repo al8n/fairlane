@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/sink/broadcast.rs b/fairlane/src/sink/broadcast.rs
+index ee606a7..bb60426 100644
+--- a/fairlane/src/sink/broadcast.rs
++++ b/fairlane/src/sink/broadcast.rs
+@@ -190,6 +190,12 @@ impl<T, L: Lane, Y: Policy<L>> LaneSink<T, L, Y> {
+ /// No field is pinned.
+ impl<T, L: Lane, Y: Policy<L>> Unpin for LaneSink<T, L, Y> {}
+ 
++impl<T, L: Lane, Y: Policy<L>> Drop for LaneSink<T, L, Y> {
++  fn drop(&mut self) {
++    self.core.target = None;
++  }
++}
++
+ impl<T: Clone, L: Lane, Y: Policy<L>> Sink<T> for LaneSink<T, L, Y> {
+   type Error = SinkError<T>;
+ 

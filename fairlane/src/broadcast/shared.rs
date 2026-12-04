@@ -1335,13 +1335,13 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Reserve<'_, T, L, Y> {
 /// the same record and the same drop. Dropped while it waits, it gives back every unit it holds,
 /// and leaves the line it waits in. The broadcast's sinks, behind `futures-sink`, are its users;
 /// until they are written, only the laws make one.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "futures-sink")), allow(dead_code))]
 pub(crate) struct OwnedReserve<T, L: Lane, Y: Policy<L>> {
   /// `None` once it has answered: the permit took it.
   record: Option<Record<T, L, Y>>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "futures-sink")), allow(dead_code))]
 impl<T, L: Lane, Y: Policy<L>> OwnedReserve<T, L, Y> {
   /// A reserve of `broadcast` for the lane at `index`, as a door resolved it.
   pub(crate) fn new(broadcast: &Broadcast<T, L, Y>, index: usize, lane: L) -> Self {

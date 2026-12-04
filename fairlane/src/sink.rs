@@ -1,9 +1,10 @@
 //! `Sink` for a sender: [`LaneSink`], made by
 //! [`Sender::into_sink`](crate::Sender::into_sink), and [`RoutedSink`], made by
-//! [`Sender::into_routed_sink`](crate::Sender::into_routed_sink).
+//! [`Sender::into_routed_sink`](crate::Sender::into_routed_sink). A [`Broadcast`](crate::Broadcast)
+//! has the same two sinks, under [`broadcast`](crate::broadcast).
 //!
-//! A sink holds two values of the channel's own, and nothing rawer: a wait for room in a lane,
-//! whose drop leaves the lane's line as a dropped reserve does, and a unit of room, whose drop
+//! A sink holds two values of its target's own, and nothing rawer: a wait for room, whose drop
+//! leaves the line it waits in as a dropped reserve does, and the room it was granted, whose drop
 //! gives it back as a dropped permit does. A sink has no `Drop` of its own, and leaves no line and
 //! gives back no room by code of its own: whatever its paths do, each value's drop runs once.
 
@@ -24,26 +25,52 @@ use crate::{
   sender::{OwnedWait, Sender},
 };
 
-/// Where a sink reserves room and sends: here, a channel's sender. The seam has no leave and no
-/// give-back: the wait and the unit it makes are values whose drops are those.
+/// Where a sink reserves room and sends: a channel's sender, or a broadcast. The seam has no leave
+/// and no give-back: the wait and the room it grants are values whose drops are those. It names no
+/// error of its targets': a target says how it refused through the sink's error it makes.
 pub(crate) trait Target {
   type Item;
   type Lane: Lane;
-  /// A wait for one unit of one lane: dropped, it leaves the lane's line, passing on a grant.
+  /// A wait for room in one lane: dropped, it leaves the line it waits in, passing on a grant.
   type Wait;
-  /// One unit of one lane: dropped, it gives the unit back.
+  /// Room in one lane: dropped, it gives the room back.
   type Unit;
+  /// The error of the target's sinks.
+  type Error;
 
   /// The index of `lane`, read once.
   fn resolve(&self, lane: Self::Lane) -> usize;
   /// A wait for room in the lane at `index`. It joins no line until it is polled.
   fn wait(&self, index: usize, lane: Self::Lane) -> Self::Wait;
-  /// Polls a wait: a unit once it is granted, or `Closed`.
-  fn poll(wait: &mut Self::Wait, cx: &mut Context<'_>) -> Poll<Result<Self::Unit, Closed>>;
-  /// A unit now, or why not. It joins no line.
-  fn try_take(&self, index: usize, lane: Self::Lane) -> Result<Self::Unit, TryReserveError>;
-  /// Commits `item` through `unit`, which the commit owns from then on.
-  fn send(unit: Self::Unit, item: Self::Item) -> Result<(), SendError<Self::Item>>;
+  /// Polls a wait: the room once it is granted, or the target's refusal.
+  fn poll(wait: &mut Self::Wait, cx: &mut Context<'_>) -> Poll<Result<Self::Unit, Refused>>;
+  /// Room now, or why not. It joins no line.
+  fn try_take(&self, index: usize, lane: Self::Lane) -> Result<Self::Unit, Untaken>;
+  /// The sink's error where the target refused, with the item where there was one.
+  fn refused(item: Option<Self::Item>) -> Self::Error;
+  /// The sink's error where `start_send` came before `poll_ready` had answered ready.
+  fn not_ready(item: Self::Item) -> Self::Error;
+  /// The sink's error where `poll_close` has closed the sink, with the item where there was one.
+  fn closed(item: Option<Self::Item>) -> Self::Error;
+}
+
+/// The commit through room a sink holds: the seam's second half, apart from the first, since a
+/// broadcast commits only an item it can copy.
+pub(crate) trait Commit: Target {
+  /// Commits `item` through `unit`, which the commit owns from then on. The item comes back where
+  /// the target refused it.
+  fn send(unit: Self::Unit, item: Self::Item) -> Result<(), Self::Item>;
+}
+
+/// A target refused room: a channel's lane is closed, or a broadcast has no subscriber.
+pub(crate) struct Refused;
+
+/// Why a target answered no room now.
+pub(crate) enum Untaken {
+  /// The lane has no room now, or an earlier reserve waits for it.
+  Full,
+  /// The target refused, as [`Refused`] says.
+  Refused,
 }
 
 impl<T, L: Lane, Y: Policy<L>> Target for Sender<T, L, Y> {
@@ -51,6 +78,7 @@ impl<T, L: Lane, Y: Policy<L>> Target for Sender<T, L, Y> {
   type Lane = L;
   type Wait = OwnedWait<T, L, Y>;
   type Unit = Unit<T, L, Y>;
+  type Error = SinkError<T>;
 
   #[inline]
   fn resolve(&self, lane: L) -> usize {
@@ -66,18 +94,41 @@ impl<T, L: Lane, Y: Policy<L>> Target for Sender<T, L, Y> {
   fn poll(
     wait: &mut OwnedWait<T, L, Y>,
     cx: &mut Context<'_>,
-  ) -> Poll<Result<Unit<T, L, Y>, Closed>> {
-    wait.poll(cx)
+  ) -> Poll<Result<Unit<T, L, Y>, Refused>> {
+    wait
+      .poll(cx)
+      .map(|granted| granted.map_err(|Closed| Refused))
   }
 
   #[inline]
-  fn try_take(&self, index: usize, lane: L) -> Result<Unit<T, L, Y>, TryReserveError> {
-    Unit::try_take(self, index, lane)
+  fn try_take(&self, index: usize, lane: L) -> Result<Unit<T, L, Y>, Untaken> {
+    Unit::try_take(self, index, lane).map_err(|refused| match refused {
+      TryReserveError::Full => Untaken::Full,
+      TryReserveError::Closed => Untaken::Refused,
+    })
+  }
+
+  /// A channel refuses where the lane is closed.
+  #[inline]
+  fn refused(item: Option<T>) -> SinkError<T> {
+    SinkError::Closed(item)
   }
 
   #[inline]
-  fn send(unit: Unit<T, L, Y>, item: T) -> Result<(), SendError<T>> {
-    unit.send(item)
+  fn not_ready(item: T) -> SinkError<T> {
+    SinkError::NotReady(item)
+  }
+
+  #[inline]
+  fn closed(item: Option<T>) -> SinkError<T> {
+    SinkError::Closed(item)
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>> Commit for Sender<T, L, Y> {
+  #[inline]
+  fn send(unit: Unit<T, L, Y>, item: T) -> Result<(), T> {
+    unit.send(item).map_err(SendError::into_inner)
   }
 }
 
@@ -125,7 +176,7 @@ impl<T> fmt::Display for SinkError<T> {
 
 impl<T> core::error::Error for SinkError<T> {}
 
-/// What a lane sink holds between two calls: nothing, a wait in its lane's line, or a unit.
+/// What a lane sink holds between two calls: nothing, a wait for room, or the room granted.
 enum Held<W, U> {
   Nothing,
   Waiting(W),
@@ -135,7 +186,7 @@ enum Held<W, U> {
 /// A lane sink, written once over its target.
 struct LaneCore<G: Target> {
   /// Declared before the target: a sink has no `Drop` of its own, so its fields drop in order, the
-  /// wait or the unit first, then the sender.
+  /// wait or the room first, then the target's handle.
   held: Held<G::Wait, G::Unit>,
   /// `None` once `poll_close` has let it go.
   target: Option<G>,
@@ -155,9 +206,9 @@ impl<G: Target> LaneCore<G> {
     }
   }
 
-  fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), SinkError<G::Item>>> {
+  fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), G::Error>> {
     let Some(target) = &self.target else {
-      return Poll::Ready(Err(SinkError::Closed(None)));
+      return Poll::Ready(Err(G::closed(None)));
     };
     if let Held::Ready(_) = self.held {
       return Poll::Ready(Ok(()));
@@ -178,34 +229,34 @@ impl<G: Target> LaneCore<G> {
         self.held = Held::Ready(unit);
         Poll::Ready(Ok(()))
       }
-      Poll::Ready(Err(Closed)) => Poll::Ready(Err(SinkError::Closed(None))),
+      Poll::Ready(Err(Refused)) => Poll::Ready(Err(G::refused(None))),
     }
   }
 
-  fn start_send(&mut self, item: G::Item) -> Result<(), SinkError<G::Item>> {
-    if self.target.is_none() {
-      return Err(SinkError::Closed(Some(item)));
-    }
-    // The unit is out of the state before the commit runs: from then on it is the commit's, which
-    // gives it back itself where it refuses or where a `stamp` unwinds.
-    match mem::replace(&mut self.held, Held::Nothing) {
-      Held::Ready(unit) => {
-        G::send(unit, item).map_err(|SendError(item)| SinkError::Closed(Some(item)))
-      }
-      held => {
-        self.held = held;
-        Err(SinkError::NotReady(item))
-      }
-    }
-  }
-
-  fn poll_close(&mut self) -> Poll<Result<(), SinkError<G::Item>>> {
-    // What the sink holds first: a unit gives itself back, and a wait leaves its line and passes
-    // on a grant it was given. Then the sender, whose drop closes the channel only where it was
-    // the last.
+  fn poll_close(&mut self) -> Poll<Result<(), G::Error>> {
+    // What the sink holds first: room gives itself back, and a wait leaves its line and passes on
+    // a grant it was given. Then the target's handle: a sender, whose drop closes the channel only
+    // where it was the last, or a broadcast, which lets go of its subscribers only with its last.
     self.held = Held::Nothing;
     self.target = None;
     Poll::Ready(Ok(()))
+  }
+}
+
+impl<G: Commit> LaneCore<G> {
+  fn start_send(&mut self, item: G::Item) -> Result<(), G::Error> {
+    if self.target.is_none() {
+      return Err(G::closed(Some(item)));
+    }
+    // The room is out of the state before the commit runs: from then on it is the commit's, which
+    // gives it back itself where it refuses, or where the caller's code unwinds in it.
+    match mem::replace(&mut self.held, Held::Nothing) {
+      Held::Ready(unit) => G::send(unit, item).map_err(|item| G::refused(Some(item))),
+      held => {
+        self.held = held;
+        Err(G::not_ready(item))
+      }
+    }
   }
 }
 
@@ -227,10 +278,7 @@ struct RoutedCore<G: Target> {
   target: Option<G>,
 }
 
-impl<G: Target> RoutedCore<G>
-where
-  G::Item: Routed<Lane = G::Lane>,
-{
+impl<G: Target> RoutedCore<G> {
   fn new(target: G) -> Self {
     Self {
       wait: None,
@@ -238,26 +286,31 @@ where
       target: Some(target),
     }
   }
+}
 
-  fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), SinkError<G::Item>>> {
+impl<G: Commit> RoutedCore<G>
+where
+  G::Item: Routed<Lane = G::Lane>,
+{
+  fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), G::Error>> {
     if self.target.is_none() {
-      return Poll::Ready(Err(SinkError::Closed(None)));
+      return Poll::Ready(Err(G::closed(None)));
     }
     self.poll_flush(cx)
   }
 
-  fn start_send(&mut self, msg: G::Item) -> Result<(), SinkError<G::Item>> {
+  fn start_send(&mut self, msg: G::Item) -> Result<(), G::Error> {
     let Some(target) = &self.target else {
-      return Err(SinkError::Closed(Some(msg)));
+      return Err(G::closed(Some(msg)));
     };
     if self.held.is_some() {
-      return Err(SinkError::NotReady(msg));
+      return Err(G::not_ready(msg));
     }
     let lane = <G::Item as Routed>::lane(&msg);
     let index = target.resolve(lane);
     match target.try_take(index, lane) {
-      Ok(unit) => G::send(unit, msg).map_err(|SendError(msg)| SinkError::Closed(Some(msg))),
-      Err(TryReserveError::Full) => {
+      Ok(unit) => G::send(unit, msg).map_err(|msg| G::refused(Some(msg))),
+      Err(Untaken::Full) => {
         self.held = Some(Message {
           item: msg,
           index,
@@ -265,11 +318,11 @@ where
         });
         Ok(())
       }
-      Err(TryReserveError::Closed) => Err(SinkError::Closed(Some(msg))),
+      Err(Untaken::Refused) => Err(G::refused(Some(msg))),
     }
   }
 
-  fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), SinkError<G::Item>>> {
+  fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), G::Error>> {
     let (Some(target), Some(held)) = (&self.target, &self.held) else {
       return Poll::Ready(Ok(()));
     };
@@ -285,20 +338,20 @@ where
       }
       Poll::Ready(verdict) => verdict,
     };
-    // Granted or closed: the message is taken out, and committed or handed back, before the poll
+    // Granted or refused: the message is taken out, and committed or handed back, before the poll
     // returns.
     let Some(Message { item, .. }) = self.held.take() else {
       return Poll::Ready(Ok(()));
     };
     Poll::Ready(match verdict {
-      Ok(unit) => G::send(unit, item).map_err(|SendError(item)| SinkError::Closed(Some(item))),
-      Err(Closed) => Err(SinkError::Closed(Some(item))),
+      Ok(unit) => G::send(unit, item).map_err(|item| G::refused(Some(item))),
+      Err(Refused) => Err(G::refused(Some(item))),
     })
   }
 
-  fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), SinkError<G::Item>>> {
+  fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), G::Error>> {
     // What the sink holds first: the message is committed, as `poll_flush` commits it. Then the
-    // sender, whose drop closes the channel only where it was the last.
+    // target's handle, as a lane sink lets go of it.
     let flushed = match self.poll_flush(cx) {
       Poll::Pending => return Poll::Pending,
       Poll::Ready(flushed) => flushed,
@@ -478,6 +531,8 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for RoutedSink<T, L, Y> {
       .finish_non_exhaustive()
   }
 }
+
+pub(crate) mod broadcast;
 
 #[cfg(test)]
 mod tests;

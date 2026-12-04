@@ -1,6 +1,6 @@
 //! The names of a [`Broadcast`](crate::Broadcast): its permit, its reserve and the futures of its
-//! other doors, its subscribers' ids, and the errors of its doors, each a twin of the channel's
-//! name where there is one.
+//! other doors, its sinks under `futures-sink`, its subscribers' ids, and the errors of its doors,
+//! each a twin of the channel's name where there is one.
 //!
 //! The type itself is at the crate's root.
 
@@ -10,6 +10,9 @@ use crate::{lane::Lane, policy::Policy, sender::Sender};
 
 pub use self::doors::{ReserveUntil, Sending, SendingUntil};
 pub use self::shared::{Permit, Reserve, SubscriberId};
+#[cfg(feature = "futures-sink")]
+#[cfg_attr(docsrs, doc(cfg(feature = "futures-sink")))]
+pub use crate::sink::broadcast::{LaneSink, RoutedSink, SinkError};
 
 /// A [`Broadcast`](crate::Broadcast) has no subscriber: none yet, or every one has left.
 ///
