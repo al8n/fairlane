@@ -77,10 +77,10 @@ mod jobs {
   }
 }
 
-/// The traits the lane enum is ruled to derive.
+/// The traits the lane enum derives.
 fn ruled<L: Clone + Copy + PartialEq + Eq + Hash + Debug>(_: L) {}
 
-/// The lane enum is written as ruled: a lane for each variant, of a tuple, a struct or a unit
+/// The lane enum is written to this shape: a lane for each variant, of a tuple, a struct or a unit
 /// variant alike, named after it and numbered by its place, with the variants' words.
 #[test]
 fn the_lane_enum_is_written_as_ruled() {
@@ -540,4 +540,32 @@ enum Coded {
 #[test]
 fn a_lane_is_numbered_by_its_variants_place() {
   assert_eq!([Coded::A.lane().index(), Coded::B.lane().index()], [0, 1]);
+}
+
+/// A message whose variants take the names that the impls the derive writes use for their own
+/// associated types: `Lane`, the routed impl's, and `N`, the lane impl's. Each impl names a variant
+/// as `Self::Lane` or `Self::N` only in a pattern or an expression, where rustc reads the variant
+/// before an associated type.
+#[derive(Debug, PartialEq, Routed)]
+enum Named {
+  Lane(u8),
+  N,
+}
+
+/// A variant may take a name that the derive's impls use for an associated type: each message
+/// names its own lane, and a channel carries it there.
+#[test]
+fn a_variant_may_take_a_name_the_impls_use_for_a_type() {
+  assert_eq!(Named::Lane(1).lane(), NamedLane::Lane);
+  assert_eq!(Named::N.lane(), NamedLane::N);
+  let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(2).unwrap()));
+  let (tx, rx) = fairlane::channel::<Named, NamedLane>(options).unwrap();
+  for message in [Named::Lane(1), Named::N] {
+    let lane = message.lane();
+    tx.route_blocking(message).unwrap();
+    let received = rx.recv_blocking().unwrap();
+    assert_eq!(received.lane(), lane);
+  }
+  tx.route_blocking(Named::N).unwrap();
+  assert_eq!(rx.recv_blocking().unwrap().into_item(), Named::N);
 }

@@ -297,11 +297,12 @@ fn one_identifier(name: &LitStr, refusal: &str) -> syn::Result<Ident> {
 
 /// `crate = "…"`'s path, read as the emitted `use` takes it: identifiers, a raw one among them,
 /// joined by `::`, with no generic arguments. A path keyword stands only where Rust takes it:
-/// `crate` and `self` first, with no `::` before them, `super` first or after one of those two or
-/// another `super`, and `Self` nowhere; each is refused by name where it stands elsewhere. Any
-/// other keyword of any edition is refused by name too: the derive cannot know the caller's
-/// edition, so a segment such as `async` is written raw, `r#async`, and emitted raw. A segment of
-/// the reserved namespace is refused; any other failure is `crate`'s own refusal.
+/// `crate` and `self` first, with no `::` before them; `super` first, with no `::` before it, or
+/// after a `self` or `super` that leads the path; and `Self` nowhere. Each is refused by name where
+/// it stands elsewhere. Any other keyword of any edition is refused by name too: the derive cannot
+/// know the caller's edition, so a segment such as `async` is written raw, `r#async`, and emitted
+/// raw. A segment of the reserved namespace is refused; any other failure is `crate`'s own
+/// refusal.
 fn crate_path(value: &LitStr) -> syn::Result<Path> {
   let path = value
     .parse_with(|input: ParseStream<'_>| {

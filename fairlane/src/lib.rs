@@ -147,9 +147,12 @@ pub use fairlane_derive::Lane;
 /// assert!(JobLane::Control.is_express());
 /// ```
 ///
-/// Through the routed doors, a sender's [`route`](Sender::route) with its forms and a permit's
-/// [`route`](Permit::route), a lane receives only its own variant. The plain doors take the lane
-/// they are given.
+/// Through the routed doors, a lane receives only its own variant: a sender's
+/// [`route`](Sender::route) with its forms, a permit's [`route`](Permit::route) and
+/// `Sender::into_routed_sink`; and a broadcast's [`route`](Broadcast::route) with its forms, its
+/// permit's [`route`](crate::broadcast::Permit::route) and `Broadcast::into_routed_sink`, where the
+/// message's `Clone` keeps its variant, since every copy goes to the lane read from the original.
+/// The plain doors take the lane they are given.
 ///
 /// The lane enum:
 ///

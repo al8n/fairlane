@@ -23,11 +23,14 @@ struct Sub<T, L: Lane = Single, Y: Policy<L> = DefaultPolicy<L>> {
   rx: Receiver<T, L, Y>,
 }
 
+/// A law's broadcast, and its subscribers in the broadcast's order.
+type Fanout<T, L, Y> = (Broadcast<T, L, Y>, Vec<Sub<T, L, Y>>);
+
 /// A broadcast over two channels made by `make`, in the broadcast's order: the order a send
 /// reserves in.
 fn two_of<T, L: Lane, Y: Policy<L>>(
   make: impl Fn() -> (Sender<T, L, Y>, Receiver<T, L, Y>),
-) -> (Broadcast<T, L, Y>, Vec<Sub<T, L, Y>>) {
+) -> Fanout<T, L, Y> {
   let broadcast = Broadcast::<T, L, Y>::new();
   let mut ids = Vec::new();
   let mut subs = Vec::new();
