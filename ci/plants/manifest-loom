@@ -11,8 +11,10 @@ a-shut-lanes-wakes-are-dropped.patch models::channel::mc13_a_spent_lane_wakes_th
 a-fan-outs-list-keeps-the-order-of-subscribe.patch models::broadcast::mf1_two_fan_outs_that_share_subscribers_reserve_in_one_order a send waits for room in a subscriber, and nobody woke it
 a-closed-subscriber-refuses-the-fan-outs-reserve.patch models::broadcast::mf2_a_subscriber_that_dies_never_holds_a_reserve a subscriber that died refused the send
 a-subscriber-that-is-passed-over-keeps-its-unit.patch models::broadcast::mf3_a_commit_racing_an_unsubscribe_accounts_for_its_unit a subscriber that was passed over kept its unit
+a-fan-out-records-drop-forgets-its-prefix.patch models::broadcast::mf4_a_reserve_with_a_limit_racing_its_grant_keeps_every_unit a reserve with a limit lost a unit
 a-change-of-the-fan-outs-set-wakes-nobody.patch models::broadcast::mf5_an_unsubscribe_wakes_the_send_that_waits_there a send waits at a subscriber that was taken out, and nobody woke it
 a-fan-out-wait-reads-the-version-before-the-lock.patch models::broadcast::mf5_an_unsubscribe_wakes_the_send_that_waits_there a send waits at a subscriber that was taken out, and nobody woke it
 unsubscribe-builds-its-list-before-the-lock.patch models::broadcast::mf6_a_subscribe_and_an_unsubscribe_that_overlap_lose_no_subscriber a list was installed that was built from a stale one
 a-fan-out-records-drop-forgets-its-prefix.patch models::broadcast::mf7_a_reserve_dropped_at_a_signal_racing_its_grant_loses_no_room a dropped reserve lost a unit
 a-fan-out-answers-full-of-a-channel-that-left.patch models::broadcast::mf8_a_reserve_that_never_waits_answers_full_of_no_channel_that_left a reserve that never waits answered `Full` of a channel that had left
+a-closed-subscriber-refuses-the-fan-outs-reserve.patch models::broadcast::mf9_a_subscriber_that_dies_never_holds_a_send_that_blocks a subscriber that died refused the send
