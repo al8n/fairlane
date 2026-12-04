@@ -1,8 +1,8 @@
-diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
-index a5dedbf..4b3d3ee 100644
---- a/fairlane/src/sender.rs
-+++ b/fairlane/src/sender.rs
-@@ -1317,7 +1317,7 @@ impl<F: Future + Unpin> Limit<F> {
+diff --git a/fairlane/src/until.rs b/fairlane/src/until.rs
+index 281cefc..fb575bf 100644
+--- a/fairlane/src/until.rs
++++ b/fairlane/src/until.rs
+@@ -55,7 +55,7 @@ impl<F: Future + Unpin> Limit<F> {
      if self.done {
        return true;
      }

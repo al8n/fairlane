@@ -462,3 +462,23 @@ fn a_sink_that_unwinds_while_granted_holds_nothing() {
     "a later `poll_ready` reserves"
   );
 }
+
+/// S-14: a sink reaches the channel only through its two values, a wait that owns its handle and a
+/// unit. The text of `sink.rs` names none of a lane's raw doors, mints no unit of its own, and has
+/// no `Drop` of its own: a wait's leave and a unit's give-back are those values' own drops, and no
+/// path of a sink can forget them.
+#[test]
+fn a_sink_names_no_raw_door_of_the_channel() {
+  let source = include_str!("../sink.rs");
+  for word in [
+    "poll_reserve",
+    "leave_reserve",
+    ".release(",
+    ".commit(",
+    "lane_at(",
+    "Unit::granted",
+    "Drop for",
+  ] {
+    assert!(!source.contains(word), "`sink.rs` names `{word}`");
+  }
+}

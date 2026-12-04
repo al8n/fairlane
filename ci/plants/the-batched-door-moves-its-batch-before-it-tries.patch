@@ -1,0 +1,35 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index 8d35c1c..f016b4b 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -1433,23 +1433,19 @@ impl<'a, T, L: Lane, Y: Policy<L>> Door for RecvManyDoor<'a, T, L, Y> {
+     &self,
+     stage: &mut Stage<Batch<'a, T, L>, RecvMany<'a, T, L, Y>>,
+   ) -> Option<Self::Output> {
+-    let Stage::Start(batch) = &mut *stage else {
++    let Stage::Start(Batch { into, quota }) = mem::replace(stage, Stage::Answered) else {
+       return None;
+     };
+-    let answer = match self.receiver.try_recv_many(&mut *batch.into, &batch.quota) {
+-      Err(error) => Err(RecvManyTimeoutError::from(error)),
++    match self.receiver.try_recv_many(into, &quota) {
++      Err(error) => Some(Err(RecvManyTimeoutError::from(error))),
+       Ok(held) => match NonZeroUsize::new(held) {
+-        Some(held) => Ok(held),
++        Some(held) => Some(Ok(held)),
+         None => {
+-          if let Stage::Start(Batch { into, quota }) = mem::replace(stage, Stage::Answered) {
+-            *stage = Stage::Waiting(self.receiver.recv_many(into, quota));
+-          }
+-          return None;
++          *stage = Stage::Waiting(self.receiver.recv_many(into, quota));
++          None
+         }
+       },
+-    };
+-    *stage = Stage::Answered;
+-    Some(answer)
++    }
+   }
+ 
+   fn wait(wait: &mut RecvMany<'a, T, L, Y>, cx: &mut Context<'_>) -> Poll<Self::Output> {

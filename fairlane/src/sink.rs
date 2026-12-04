@@ -399,17 +399,18 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for LaneSink<T, L, Y> {
 /// `start_send` reads the message's lane once. Where the lane has room it commits there and then,
 /// as [`Permit::send`](crate::Permit::send) does: it never waits for capacity, and may spin, then
 /// yield, for a cell that a receiver is still freeing. Where the lane has no room, the sink keeps
-/// the message, and its next `poll_ready`, `poll_flush` or `poll_close` waits for room in that
-/// lane and commits it. The sink holds one message at most, and reserves in no other lane: a full
-/// lane holds back this sink's later messages, and no sender of another lane. A grant its wait was
-/// given is that lane's room, as any reserve's grant is: other senders of the lane find it taken
-/// until the sink commits the message through it, at its next `poll_ready`, `poll_flush` or
-/// `poll_close`, or is dropped, which passes the grant on. A close of the lane also settles a grant
-/// the sink's wait has not collected. `start_send` while a message is held is refused by name,
-/// [`SinkError::NotReady`].
+/// the message, and its next `poll_ready`, `poll_flush` or `poll_close` waits for room in that lane
+/// and commits it, or hands it back in [`Closed`](SinkError::Closed) where the lane has closed. The
+/// sink holds one message at most, and reserves in no other lane: a full lane holds back this
+/// sink's later messages, and no sender of another lane. A grant its wait was given is that lane's
+/// room, as any reserve's grant is: other senders of the lane find it taken until the sink commits
+/// the message through it, at its next `poll_ready`, `poll_flush` or `poll_close`, or is dropped,
+/// which passes the grant on. A close of the lane also settles a grant the sink's wait has not
+/// collected. `start_send` while a message is held is refused by name, [`SinkError::NotReady`].
 ///
-/// `poll_close` commits the message the sink holds, waiting for room as `poll_flush` does, and then
-/// lets go of its sender. It does not close the channel: the channel closes where that sender was
+/// `poll_close` commits the message the sink holds, waiting for room as `poll_flush` does, or hands
+/// it back in [`Closed`](SinkError::Closed) where its lane has closed; then it lets go of its
+/// sender, all the same. It does not close the channel: the channel closes where that sender was
 /// the last, as always. After it, [`get_ref`](Self::get_ref) answers `None`, `poll_ready` and
 /// `start_send` answer [`Closed`](SinkError::Closed), and `poll_flush` and `poll_close` are ready.
 ///

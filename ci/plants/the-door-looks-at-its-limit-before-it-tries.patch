@@ -1,12 +1,12 @@
-diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
-index 8a1a183..f061e1b 100644
---- a/fairlane/src/sender.rs
-+++ b/fairlane/src/sender.rs
-@@ -1375,6 +1375,7 @@ impl<'a, T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for ReserveUntil<'a
-       // The first poll: the `try_` door, then the limit, and only then the wait, which joins the
+diff --git a/fairlane/src/until.rs b/fairlane/src/until.rs
+index 281cefc..183990a 100644
+--- a/fairlane/src/until.rs
++++ b/fairlane/src/until.rs
+@@ -116,6 +116,7 @@ impl<S, W, F: Future + Unpin> Until<S, W, F> {
+       // The first poll: the `try_` door, then the limit, and only then the wait, which joins its
        // line.
        Stage::Start(_) => {
-+        let _ = this.limit.poll_done(cx);
-         if let Some(answer) = this.try_once() {
++        let _ = self.limit.poll_done(cx);
+         if let Some(answer) = door.try_once(&mut self.stage) {
            return Poll::Ready(answer);
          }

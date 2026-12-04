@@ -1,0 +1,16 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index 8d35c1c..178593c 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -774,7 +774,10 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
+       Some(verdict) => verdict.map_err(RecvManyTimeoutError::from),
+       // The deadline was seen passed: the wait's drop, at the end of this call, leaves the lines
+       // and gives again a notice it held.
+-      None => Err(RecvManyTimeoutError::Timeout),
++      None => {
++        mem::forget(recv_many);
++        Err(RecvManyTimeoutError::Timeout)
++      }
+     }
+   }
+ 

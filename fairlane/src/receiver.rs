@@ -1425,24 +1425,31 @@ impl<'a, T, L: Lane, Y: Policy<L>> Door for RecvManyDoor<'a, T, L, Y> {
   type Wait = RecvMany<'a, T, L, Y>;
   type Output = Result<NonZeroUsize, RecvManyTimeoutError>;
 
-  /// The `try_` door refuses an empty quota.
+  /// The `try_` door refuses an empty quota. It tries through a reborrow of the batch, which
+  /// leaves the stage only where the door must wait: a try that unwinds, as where the policy's
+  /// `owed` panics, leaves the batch in the stage, and the door can be polled again, as a
+  /// `recv_many` can.
   fn try_once(
     &self,
     stage: &mut Stage<Batch<'a, T, L>, RecvMany<'a, T, L, Y>>,
   ) -> Option<Self::Output> {
-    let Stage::Start(Batch { into, quota }) = mem::replace(stage, Stage::Answered) else {
+    let Stage::Start(batch) = &mut *stage else {
       return None;
     };
-    match self.receiver.try_recv_many(into, &quota) {
-      Err(error) => Some(Err(RecvManyTimeoutError::from(error))),
+    let answer = match self.receiver.try_recv_many(&mut *batch.into, &batch.quota) {
+      Err(error) => Err(RecvManyTimeoutError::from(error)),
       Ok(held) => match NonZeroUsize::new(held) {
-        Some(held) => Some(Ok(held)),
+        Some(held) => Ok(held),
         None => {
-          *stage = Stage::Waiting(self.receiver.recv_many(into, quota));
-          None
+          if let Stage::Start(Batch { into, quota }) = mem::replace(stage, Stage::Answered) {
+            *stage = Stage::Waiting(self.receiver.recv_many(into, quota));
+          }
+          return None;
         }
       },
-    }
+    };
+    *stage = Stage::Answered;
+    Some(answer)
   }
 
   fn wait(wait: &mut RecvMany<'a, T, L, Y>, cx: &mut Context<'_>) -> Poll<Self::Output> {

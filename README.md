@@ -237,7 +237,8 @@ dropped, or lets it go at `poll_close`. A close of the lane also settles a grant
 not collected. A routed sink reserves in no other lane, so it holds back no sender of another lane.
 An item given to a sink's `send` or `feed` future is that future's until `start_send` takes it, and
 a future dropped before then drops it. Once a routed sink holds the message, a dropped `send`
-future leaves it in the sink, and a later flush delivers it.
+future leaves it in the sink, and a later flush delivers it, or hands it back in `Closed` where its
+lane has closed.
 
 **Cancel safety.** Every awaited door's documentation says what its future leaves behind when it is
 dropped while it waits, as the loser of a `select!` is: no unit and no notice is lost, and only a

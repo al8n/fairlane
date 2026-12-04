@@ -18,8 +18,8 @@ use std::{panic::catch_unwind, time::Instant};
 
 use super::*;
 use crate::{
-  RecvManyTimeoutError, RecvTimeoutError, ReserveTimeoutError, Routed, SendTimeoutError,
-  park::Deadline,
+  LaneOptions, LaneView, Options, Policy, RecvManyTimeoutError, RecvTimeoutError,
+  ReserveTimeoutError, Routed, SendTimeoutError, channel_with, park::Deadline, testing::Three,
 };
 
 /// What a script counts, read by the test while the script is out with a door.
@@ -197,6 +197,22 @@ impl Routed for Slow {
   fn lane(&self) -> Single {
     std::thread::sleep(self.0);
     Single
+  }
+}
+
+/// A policy of three lanes whose `owed` panics while armed.
+struct OwedPanics(AtomicBool);
+
+impl Policy<Three> for OwedPanics {
+  type Stamp = ();
+
+  fn stamp(&self) {}
+
+  fn owed(&self, _: &LaneView<Three, ()>) -> Option<Three> {
+    if self.0.load(SeqCst) {
+      panic!("a policy that panics");
+    }
+    None
   }
 }
 
@@ -1015,6 +1031,35 @@ fn a_limit_whose_output_panics_as_it_drops_is_not_polled_again() {
       "no send waits in the lane"
     );
   }
+}
+
+/// T-19: a batched door with a limit whose first poll unwinds can be polled again, as `recv_many`
+/// can. Two lanes hold an item each, so the try asks the policy, whose `owed` panics while armed:
+/// the first poll unwinds out of the try. Polled again, with the policy quiet, the door tries again
+/// and appends both items, and its limit was never looked at.
+#[test]
+fn a_batched_door_whose_first_poll_unwinds_can_be_polled_again() {
+  let options = Options::from_fn(|_| LaneOptions::new(cap(2)));
+  let (tx, rx) = channel_with::<u32, Three, _>(options, OwedPanics(AtomicBool::new(true))).unwrap();
+  tx.try_send(Three::B, 1).unwrap();
+  tx.try_send(Three::C, 2).unwrap();
+  let tally = Tally::default();
+  let (_, waker) = Probe::new();
+  let mut into = Vec::new();
+  let mut door = rx.recv_many_until(&mut into, 4, Scripted::never(&tally));
+  let unwound = catch_unwind(AssertUnwindSafe(|| poll_with(&mut door, &waker)));
+  rx.policy().0.store(false, SeqCst);
+  assert!(
+    unwound.is_err(),
+    "the policy's `owed` unwound out of the first poll"
+  );
+  assert!(
+    matches!(poll_with(&mut door, &waker), Poll::Ready(Ok(_))),
+    "the next poll tries again"
+  );
+  drop(door);
+  assert_eq!(into.len(), 2, "both items were appended");
+  assert_eq!(tally.looks.get(), 0, "the limit was never looked at");
 }
 
 /// T-1, blocking: with room, or an item, each of the five doors answers at once, with no look at
