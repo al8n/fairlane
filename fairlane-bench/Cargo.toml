@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "fairlane's benches against flume, crossbeam-channel, async-channel, kanal and tokio's mpsc. A member of its own, so that none of them enters fairlane's test, loom or miri builds."
+description = "fairlane's benches against flume, crossbeam-channel, async-channel, kanal, and tokio's mpsc and broadcast. A member of its own, so that none of them enters fairlane's test, loom or miri builds."
 
 [dependencies]
 fairlane = { workspace = true, features = ["derive"] }
@@ -35,4 +35,8 @@ harness = false
 
 [[bench]]
 name = "latency"
+harness = false
+
+[[bench]]
+name = "broadcast"
 harness = false
