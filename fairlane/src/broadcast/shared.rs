@@ -77,10 +77,16 @@ pub struct SubscriberId(u64);
 pub(super) fn take_id(counter: &core::sync::atomic::AtomicU64) -> Option<SubscriberId> {
   use core::sync::atomic::Ordering::Relaxed;
 
-  counter
-    .fetch_update(Relaxed, Relaxed, |next| next.checked_add(1))
-    .ok()
-    .map(SubscriberId)
+  // `fetch_update`'s own loop, written out: Rust deprecates `fetch_update` in favour of
+  // `try_update`, which is newer than the crate's MSRV.
+  let mut seen = counter.load(Relaxed);
+  loop {
+    let next = seen.checked_add(1)?;
+    match counter.compare_exchange_weak(seen, next, Relaxed, Relaxed) {
+      Ok(_) => return Some(SubscriberId(seen)),
+      Err(now) => seen = now,
+    }
+  }
 }
 
 /// A fresh id. One counter serves every broadcast of the process, so an id of one broadcast is no
