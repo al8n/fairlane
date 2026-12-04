@@ -460,8 +460,10 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// through it, and must not call a fairlane channel operation, from `wake`, `wake_by_ref`,
   /// `clone` or `drop` (the crate's documentation, "Wakers, policies and items"); here the channel
   /// is every subscriber's, and the broadcast with them. If one this send runs panics anyway, the
-  /// panic unwinds out of the poll, as it does out of `send`'s. Where the door gives up and a
-  /// waker that the wait's drop runs panics, the item goes with that unwind.
+  /// panic unwinds out of the poll, as it does out of `send`'s. One that panics in the first poll's
+  /// try takes the item with the unwind where the try did not commit it, and the door answers
+  /// `Pending` from then on, with no unit lost. Where the door gives up and a waker that the wait's
+  /// drop runs panics, the item goes with that unwind.
   ///
   /// A limit that panics unwinds out of the poll; the item stays in the door's future, which gives
   /// back its room when it is dropped. So does a limit's output whose drop panics, after the door

@@ -5,16 +5,25 @@ use std::{rc::Rc, sync::Arc};
 
 use crate::lane::Lane;
 
-/// A message that names its own lane: the item of a channel whose routed doors send it there.
+/// A message that names its own lane: the item of a channel, or of a broadcast, whose routed doors
+/// send it there.
 ///
 /// The routed doors are a sender's [`route`](crate::Sender::route), with its `try_` and
 /// `_blocking` forms and its forms with a limit ([`route_until`](crate::Sender::route_until),
 /// [`route_timeout_blocking`](crate::Sender::route_timeout_blocking) and
 /// [`route_deadline_blocking`](crate::Sender::route_deadline_blocking)); a permit's
 /// [`route`](crate::Permit::route), borrowed or owned; and the routed sink,
-/// `Sender::into_routed_sink`, behind the `futures-sink` feature. Through them, a lane receives
-/// only the messages that name it. The plain doors, such as `send(lane, item)` and a
-/// permit's `send`, take the lane they are given and do not read the message.
+/// `Sender::into_routed_sink`, behind the `futures-sink` feature. A broadcast has the same six
+/// doors, [`route`](crate::Broadcast::route), [`try_route`](crate::Broadcast::try_route),
+/// [`route_blocking`](crate::Broadcast::route_blocking),
+/// [`route_until`](crate::Broadcast::route_until),
+/// [`route_timeout_blocking`](crate::Broadcast::route_timeout_blocking) and
+/// [`route_deadline_blocking`](crate::Broadcast::route_deadline_blocking); its permit's
+/// [`route`](crate::broadcast::Permit::route); and its routed sink, `Broadcast::into_routed_sink`.
+/// Through them, a lane receives only the messages that name it: through a broadcast, where the
+/// message's `Clone` keeps its lane, since every copy goes to the lane read from the original. The
+/// plain doors, such as `send(lane, item)` and a permit's `send`, take the lane they are given and
+/// do not read the message.
 ///
 /// `#[derive(Routed)]` (the `derive` feature) implements it for an enum, and writes the enum of
 /// its lanes beside it: one lane for each variant. A hand-written implementation may route by any
@@ -65,7 +74,7 @@ use crate::lane::Lane;
 /// - [`lane`](Routed::lane) answers the same lane every time it is asked about the same message;
 /// - it reads the message and nothing else: no clock, counter or thread state;
 /// - it must not block, and must not call into fairlane. It runs once at a routed door's entry,
-///   and inside a permit's `route`, while that permit holds its unit (the crate's documentation,
+///   and inside a permit's `route`, while that permit holds its room (the crate's documentation,
 ///   "Wakers, policies and items").
 ///
 /// A routed door reads the message's lane once and carries that lane's index from there, so an

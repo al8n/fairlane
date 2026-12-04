@@ -243,9 +243,10 @@ fn refuses_a_valued_express() {
   assert_eq!(message, "`express` takes no value");
 }
 
-/// The lane enum is written with the ruled derives, each by its full path, with the message's
-/// visibility, a doc line on the enum and on each variant, and no generic parameter. Its
-/// `impl Lane` has no where clause, whatever the message's says.
+/// The lane enum is written with `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash` and `Debug` derived,
+/// each by its full path, with the message's visibility, a doc line on the enum and on each
+/// variant, and no generic parameter. Its `impl Lane` has no where clause, whatever the message's
+/// says.
 #[test]
 fn writes_the_lane_enum_as_ruled() {
   let out = routed_expansion(parse_quote! {
@@ -1078,11 +1079,12 @@ fn lane_row(input: DeriveInput, expected: &[&str]) -> Row {
 /// parameter named like the message, while one named like the lane enum or a relative crate path's
 /// first segment is accepted. A word or helper attribute written raw reads as its word; a
 /// string with a suffix is refused, and so is a keyword as the lane enum's name, while its raw form
-/// is accepted. Codex's counterexamples of rounds A1 to A8 are rows.
+/// is accepted.
 #[test]
 fn every_refusal_is_reported_word_by_word() {
   let rows: Vec<Row> = vec![
-    // Codex A1.
+    // Two words in one attribute, each refused by its name; then a wrong value of `lane`, in its
+    // short form and in its long one.
     routed_row(
       parse_quote! { #[fairlane(first, second)] enum Job { One } },
       &[&on_the_enum("first"), &on_the_enum("second")],
@@ -1099,17 +1101,17 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { #[fairlane(lane(type = 7))] enum Job { One } },
       &[LONG],
     ),
-    // Codex A2: a value with tokens after its string, then a word.
+    // A value with tokens after its string, then a word.
     routed_row(
       parse_quote! { #[fairlane(lane = "Tier".len(), later)] enum Job { One } },
       &[SHORT, &on_the_enum("later")],
     ),
-    // Codex A2: a word given twice, its first value refused.
+    // A word given twice, its first value refused.
     routed_row(
       parse_quote! { #[fairlane(lane = 7, lane = "Tier")] enum Job { One } },
       &[SHORT, &twice("lane")],
     ),
-    // Codex A2: a word given twice, its second value read all the same.
+    // A word given twice, its second value read all the same.
     routed_row(
       parse_quote! { #[fairlane(lane = "Tier", lane(first, second))] enum Job { One } },
       &[
@@ -1119,12 +1121,12 @@ fn every_refusal_is_reported_word_by_word() {
         LANE_LIST,
       ],
     ),
-    // Codex A2: `type` checked as it is read, then the next word.
+    // `type` checked as it is read, then the next word.
     routed_row(
       parse_quote! { #[fairlane(lane(type = "a::b", typo))] enum Job { One } },
       &[LONG, &in_lane("typo")],
     ),
-    // Codex A2: misplaced words, each by its name.
+    // Misplaced words, each by its name.
     routed_row(
       parse_quote! { enum Job { One(#[fairlane(first, second)] u8) } },
       &[&on_a_field("first"), &on_a_field("second")],
@@ -1158,7 +1160,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { #[fairlane(crate = "not a path")] enum Job { One } },
       &[CRATE],
     ),
-    // Codex A3: a path with generic arguments, which no `use` takes; then a word.
+    // A path with generic arguments, which no `use` takes; then a word.
     routed_row(
       parse_quote! { #[fairlane(crate = "api::<u8>", later)] enum Job { One } },
       &[CRATE, &on_the_enum("later")],
@@ -1167,7 +1169,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { #[fairlane(crate = "api<u8>::fairlane")] enum Job { One } },
       &[CRATE],
     ),
-    // Codex A4: a path keyword where Rust takes none, then a word; and each place Rust takes one.
+    // A path keyword where Rust takes none, then a word; and each place Rust takes one.
     routed_row(
       parse_quote! { #[fairlane(crate = "api::crate", later)] enum Job { One } },
       &[&misplaced_keyword("crate"), &on_the_enum("later")],
@@ -1208,7 +1210,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { #[fairlane(crate = "super::super::api")] enum Job { One } },
       &[],
     ),
-    // Codex A4: any other keyword, by its name with its raw form, then a word; the raw form; `_`;
+    // Any other keyword, by its name with its raw form, then a word; the raw form; `_`;
     // and a segment of the reserved namespace, wherever it stands.
     routed_row(
       parse_quote! { #[fairlane(crate = "async")] enum Job { One } },
@@ -1238,7 +1240,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { #[fairlane(crate = "api::__fairlane::fairlane")] enum Job { One } },
       &[&reserved("__fairlane")],
     ),
-    // Codex A8: a relative path that begins with the lane enum's name, by default or by `lane`,
+    // A relative path that begins with the lane enum's name, by default or by `lane`,
     // would read the lane enum in its place; from the crate root, `::JobLane`, it is accepted.
     routed_row(
       parse_quote! { #[fairlane(crate = "JobLane")] enum Job { A } },
@@ -1252,7 +1254,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { #[fairlane(lane = "Tier", crate = "Tier")] enum Job { A } },
       &[&crate_like_the_lane_enum("Tier", "Tier")],
     ),
-    // Codex A9: the suggestion keeps a raw segment raw, so that it parses.
+    // The suggestion keeps a raw segment raw, so that it parses.
     routed_row(
       parse_quote! { #[fairlane(crate = "JobLane::r#type")] enum Job { A } },
       &[&crate_like_the_lane_enum("JobLane::r#type", "JobLane")],
@@ -1265,7 +1267,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { #[fairlane(lane = "Tier", crate = "JobLane")] enum Job { A } },
       &[],
     ),
-    // Codex A7: each reserved segment is refused by its own name.
+    // Each reserved segment is refused by its own name.
     routed_row(
       parse_quote! { #[fairlane(crate = "__fairlane_one::__fairlane_two")] enum Job { One } },
       &[&reserved("__fairlane_one"), &reserved("__fairlane_two")],
@@ -1287,7 +1289,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { #[fairlane(lane = "a::b")] enum Job { One } },
       &[SHORT],
     ),
-    // Codex A3: a keyword of any edition, refused by its name in either form, then a word; `_`,
+    // A keyword of any edition, refused by its name in either form, then a word; `_`,
     // which is no identifier; and a keyword's raw form, which names a type in every edition.
     routed_row(
       parse_quote! { #[fairlane(lane = "gen")] enum Job { One } },
@@ -1348,7 +1350,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { enum Job { #[fairlane(name = "")] One } },
       &[EMPTY_NAME],
     ),
-    // Codex A3: a string with a suffix, for every word that takes a string; then a word.
+    // A string with a suffix, for every word that takes a string; then a word.
     routed_row(
       parse_quote! { enum Job { #[fairlane(name = "bulk"suffix)] One } },
       &[&suffixed("name", "suffix")],
@@ -1453,7 +1455,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { #[fairlane(lane = "A",)] enum Job { One } },
       &[],
     ),
-    // Codex A2: a parameter, or the lane word, in the reserved namespace of the derive's names.
+    // A parameter, or the lane word, in the reserved namespace of the derive's names.
     routed_row(
       parse_quote! { enum Job<__fairlane_Lane> { Work(__fairlane_Lane) } },
       &[&reserved("__fairlane_Lane")],
@@ -1483,7 +1485,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { enum Job<const __fairlane_N: usize> { One([u8; __fairlane_N]) } },
       &[&reserved("__fairlane_N")],
     ),
-    // Codex A4: a field's name, raw or not.
+    // A field's name, raw or not.
     routed_row(
       parse_quote! { enum Job { Work { __fairlane_value: u8 } } },
       &[&reserved("__fairlane_value")],
@@ -1492,7 +1494,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { enum Job { Work { value: u8, r#__fairlane_x: u8 } } },
       &[&reserved("__fairlane_x")],
     ),
-    // Codex A6: the reserved prefix is read only where a derive declares a name from the input. A
+    // The reserved prefix is read only where a derive declares a name from the input. A
     // reserved name elsewhere, in a type or an expression, breaches the contract and is not read.
     routed_row(
       parse_quote! { enum Job<T: __fairlane_Bound> { Work(crate::__fairlane_Type) } },
@@ -1503,9 +1505,9 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { enum Job<T> where T: Into<fn(#[fairlane(first)] u8)> { Work(T) } },
       &[&in_the_generics("fairlane")],
     ),
-    // Codex A5: an attribute inside what a derive copies onto its impl, a bound or the where
+    // An attribute inside what a derive copies onto its impl, a bound or the where
     // clause, is refused by name. A default is not copied, and in a field's type it stays the
-    // caller's own. Since Codex A6 the copied syntax is read as syn parses it.
+    // caller's own. The copied syntax is read as syn parses it.
     routed_row(
       parse_quote! { enum Job<T: From<fn(#[tag] u8)>> { A(T) } },
       &[&in_the_generics("tag")],
@@ -1516,7 +1518,7 @@ fn every_refusal_is_reported_word_by_word() {
       &[&in_the_generics("tag")],
     ),
     routed_row(parse_quote! { enum Job { A(fn(#[tag] u8)) } }, &[]),
-    // Codex A7: a binding's own arguments, of an associated type, an associated const and a
+    // A binding's own arguments, of an associated type, an associated const and a
     // constraint, are copied too, and syn's visitor reads them. An expression is copied verbatim
     // and not read, an attribute in a block in an array's length among it.
     routed_row(
@@ -1545,13 +1547,13 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { enum Job<T: From<fn(#[allow(__fairlane_probe)] u8)>> { A(T) } },
       &[&in_the_generics("allow")],
     ),
-    // Codex A2: a parameter named like the message, which the impl's header names inside the
+    // A parameter named like the message, which the impl's header names inside the
     // message's generics.
     routed_row(
       parse_quote! { enum Job<Job> { Work(Job) } },
       &[&hides_the_message("Job")],
     ),
-    // Codex A2: a parameter named like the lane enum, or like a relative path's first segment, is
+    // A parameter named like the lane enum, or like a relative path's first segment, is
     // accepted: the impl reaches the lane enum and fairlane's private module through names bound
     // outside the message's generics.
     routed_row(parse_quote! { enum Job<JobLane> { Work(JobLane) } }, &[]),
@@ -1579,7 +1581,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { enum Job<Lane, Routed> { Work(Lane, Routed) } },
       &[],
     ),
-    // Codex A4: a const parameter named like the lane enum, by default or by `lane`, which the
+    // A const parameter named like the lane enum, by default or by `lane`, which the
     // lane enum would replace where a type argument names it bare; one named otherwise; and a
     // refused `lane`, which leaves no name to check against.
     routed_row(
@@ -1600,7 +1602,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { #[fairlane(lane = 7)] enum Job<const JobLane: usize> { Work([u8; JobLane]) } },
       &[SHORT],
     ),
-    // Codex A3: the helper attribute and its words, each written raw, read as their words.
+    // The helper attribute and its words, each written raw, read as their words.
     routed_row(
       parse_quote! { #[r#fairlane(first, second)] enum Job { One } },
       &[&on_the_enum("first"), &on_the_enum("second")],
@@ -1613,7 +1615,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { #[fairlane(lane(r#type = 7))] enum Job { One } },
       &[LONG],
     ),
-    // Codex A8: a word's path ends where no identifier follows `::`, so a suffix after it is
+    // A word's path ends where no identifier follows `::`, so a suffix after it is
     // refused by the word's own name.
     routed_row(
       parse_quote! { enum Job { #[fairlane(express::<u8>)] One } },
@@ -1623,7 +1625,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { #[fairlane(crate::<u8> = "a")] enum Job { One } },
       &[CRATE],
     ),
-    // Codex A6: a refused path keeps its leading `::`, so `::express` is not called `express`.
+    // A refused path keeps its leading `::`, so `::express` is not called `express`.
     routed_row(
       parse_quote! { enum Job { #[fairlane(::express)] One } },
       &[&on_a_variant("::express")],
@@ -1653,7 +1655,7 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { #[fairlane(lane = "X")] enum Urgency { One } },
       &[&on_the_lanes("lane")],
     ),
-    // Codex A4: the lane derive reads a parameter's and a field's words beside its refusal of
+    // The lane derive reads a parameter's and a field's words beside its refusal of
     // parameters and of fields, each word by its name, and a parameter's name.
     lane_row(
       parse_quote! { enum Urgency<#[fairlane(first)] T> { One(#[fairlane(second)] T) } },
