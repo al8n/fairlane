@@ -377,8 +377,8 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// On a channel of routed messages, the lane given is used as it is: the message's own lane is
   /// not read.
   ///
-  /// The limit here is complete already, as no timer is, and the door is polled once by hand. It
-  /// tries, finds the lane full, and hands the item back:
+  /// The limit here is complete already, and the door is polled once by hand. It tries, finds the
+  /// lane full, and hands the item back:
   ///
   /// ```
   /// use core::{
