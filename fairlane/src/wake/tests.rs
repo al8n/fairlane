@@ -7,7 +7,7 @@ use std::{
 use super::*;
 use crate::testing::Faults;
 
-/// P-4: `wake_into` runs every waker kept through the caller's `Wakes`, and raises nothing. Three
+/// `wake_into` runs every waker kept through the caller's `Wakes`, and raises nothing. Three
 /// wakers are kept, and the second's `wake` panics: the call returns, each waker was woken once,
 /// and the panic is the caller's to raise, by its `finish`.
 #[test]

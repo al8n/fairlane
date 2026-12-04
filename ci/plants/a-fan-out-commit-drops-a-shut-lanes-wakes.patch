@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 51a58dd..3b55000 100644
+index 73e0a02..bb51c8c 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1035,7 +1035,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1114,7 +1114,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      staged.wake_into(&mut wakes);
      for (entry, slot) in paired(entries(&self.snapshot), &mut slots) {
        if let Some(shut) = slot.shut.take() {

@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 51a58dd..34510af 100644
+index 73e0a02..927b281 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1023,6 +1023,9 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1102,6 +1102,9 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
        None
      };
  

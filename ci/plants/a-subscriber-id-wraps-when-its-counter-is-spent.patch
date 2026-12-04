@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 73e0a02..27a1c89 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -78,7 +78,7 @@ pub(super) fn take_id(counter: &core::sync::atomic::AtomicU64) -> Option<Subscri
+   use core::sync::atomic::Ordering::Relaxed;
+ 
+   counter
+-    .fetch_update(Relaxed, Relaxed, |next| next.checked_add(1))
++    .fetch_update(Relaxed, Relaxed, |next| Some(next.wrapping_add(1)))
+     .ok()
+     .map(SubscriberId)
+ }

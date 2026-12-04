@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 51a58dd..e6b7571 100644
+index 73e0a02..94c780d 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -956,7 +956,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1035,7 +1035,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      for _ in 1..list.len() {
        slots.push(item.clone());
      }

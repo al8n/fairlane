@@ -131,3 +131,5 @@ a-fan-out-reserve-has-a-drop-of-its-own.patch broadcast::tests::the_fan_out_reac
 a-fan-out-commit-calls-the-channels-commit.patch broadcast::tests::the_fan_out_reaches_a_channel_through_its_doors_alone
 subscriber-ids-are-counted-in-each-broadcast.patch broadcast::tests::an_id_of_another_broadcast_names_nobody_here
 a-change-forgets-the-list-it-replaced.patch channel::tests::handles::a_subscription_is_one_sender
+a-fan-out-calls-a-subscriber-senders-own-door.patch broadcast::tests::the_fan_out_reaches_a_channel_through_its_doors_alone
+a-subscriber-id-wraps-when-its-counter-is-spent.patch broadcast::tests::a_subscriber_id_is_given_once

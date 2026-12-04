@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 51a58dd..592a471 100644
+index 73e0a02..25429a5 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -255,10 +255,7 @@ fn joined<T, L: Lane, Y: Policy<L>>(
+@@ -290,10 +290,7 @@ fn joined<T, L: Lane, Y: Policy<L>>(
    entry: Entry<T, L, Y>,
  ) -> List<T, L, Y> {
    let address = entry.address();

@@ -170,9 +170,9 @@ fn mp5_a_release_and_a_reserve_about_to_wait() {
   });
 }
 
-/// A reserve granted and dropped before it was told, a newcomer, and a later waiter (Codex round
-/// 1's second scenario). The grant is the dropped reserve's until it passes it on, so the later
-/// waiter is granted, and the lane keeps its one unit.
+/// A reserve granted and dropped before it was told, a newcomer, and a later waiter. The grant is
+/// the dropped reserve's until it passes it on, so the later waiter is granted, and the lane keeps
+/// its one unit.
 #[test]
 fn mp7_a_dropped_grant_passes_on_to_a_later_waiter() {
   model(|| {

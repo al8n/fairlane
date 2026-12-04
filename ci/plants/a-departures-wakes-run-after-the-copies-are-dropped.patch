@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 51a58dd..16d1d6e 100644
+index 73e0a02..03f3c4b 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1029,9 +1029,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1108,9 +1108,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      // given back were granted to; then what each shut lane left owed, to the channel that shut
      // it.
      let mut wakes = Wakes::new();
@@ -12,7 +12,7 @@ index 51a58dd..16d1d6e 100644
      staged.wake_into(&mut wakes);
      for (entry, slot) in paired(entries(&self.snapshot), &mut slots) {
        if let Some(shut) = slot.shut.take() {
-@@ -1044,6 +1041,9 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1123,6 +1120,9 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      // The copies that were not delivered are dropped as a `Vec` drops its items, under no catch:
      // every waker has run, and no waker's panic is raised yet.
      drop(slots);

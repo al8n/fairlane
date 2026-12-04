@@ -1,17 +1,17 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 51a58dd..7c07b77 100644
+index 73e0a02..c891ec5 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -768,7 +768,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -851,7 +851,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      };
-     let version = *version;
+     let version = version_of(list);
      let Some(key) = self.listed.take() else {
 -      return self.shared.version.load(Ordering::SeqCst) == version;
 +      return true;
      };
      let (current, stored) = {
        let mut subscribers = lock(&self.shared.subscribers);
-@@ -780,7 +780,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -863,7 +863,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      let mut wakes = Wakes::new();
      wakes.discard(stored);
      wakes.finish();

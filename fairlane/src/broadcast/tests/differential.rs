@@ -1,4 +1,4 @@
-//! F-15: the fan-out, differentially. A broadcast and a sequential model of it are driven by the
+//! The fan-out, differentially. A broadcast and a sequential model of it are driven by the
 //! same seeded steps on one thread, and must agree after each.
 //!
 //! The model is one of the channel's reference models for each channel, the set of subscribers,

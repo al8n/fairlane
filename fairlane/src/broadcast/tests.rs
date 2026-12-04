@@ -115,7 +115,7 @@ impl Clone for Counted {
   }
 }
 
-/// F-1: every subscriber takes every item. Three subscribers of capacities 1, 2 and 4, and three
+/// Every subscriber takes every item. Three subscribers of capacities 1, 2 and 4, and three
 /// items on one lane of three, each by `try_reserve` and `send`, with a receive at each subscriber
 /// between. Each permit's index is its lane's. Each subscriber receives each item once, in that
 /// lane, with its own ordinals 0, 1 and 2. And the item's `Clone` ran twice for each item: two
@@ -169,7 +169,7 @@ fn every_subscriber_takes_every_item() {
   }
 }
 
-/// F-2: all or nothing, without waiting. Three subscribers, the last one full. `try_reserve`
+/// All or nothing, without waiting. Three subscribers, the last one full. `try_reserve`
 /// answers `Full`, and at every subscriber nothing was committed, nothing is held, and what
 /// remains is what remained before.
 #[test]
@@ -199,7 +199,7 @@ fn a_reserve_that_never_waits_takes_all_or_nothing() {
   assert_eq!(broadcast.waiting(), 0, "it never waits");
 }
 
-/// F-3: the slowest paces. A, B and C, with B full. A reserve polled once waits: it holds its unit
+/// The slowest paces. A, B and C, with B full. A reserve polled once waits: it holds its unit
 /// in A, none in C, and stands in B's line. One receive at B wakes it. Polled, it is a permit, and
 /// sent, every subscriber holds the item.
 #[test]
@@ -239,7 +239,7 @@ fn the_slowest_subscriber_paces_the_send() {
   }
 }
 
-/// F-4, never polled: a reserve that was made and dropped took nothing, and leaves nothing.
+/// Never polled: a reserve that was made and dropped took nothing, and leaves nothing.
 #[test]
 fn a_reserve_dropped_unpolled_leaves_nothing() {
   let (broadcast, subs) = fanout::<u32>(&[1, 1]);
@@ -250,7 +250,7 @@ fn a_reserve_dropped_unpolled_leaves_nothing() {
   assert_eq!(broadcast.waiting(), 0);
 }
 
-/// F-4, queued at B: a reserve that holds A and waits in B's line, dropped. Its unit in A is back,
+/// Queued at B: a reserve that holds A and waits in B's line, dropped. Its unit in A is back,
 /// B's line is empty, and its place in the list of waiting sends is given back.
 #[test]
 fn a_reserve_dropped_in_line_leaves_nothing() {
@@ -272,7 +272,7 @@ fn a_reserve_dropped_in_line_leaves_nothing() {
   );
 }
 
-/// F-4, queued at B, through the form a sink holds: an owned reserve leaves as the future does.
+/// Queued at B, through the form a sink holds: an owned reserve leaves as the future does.
 /// Polled again after it was granted, it answers `Pending`.
 #[test]
 fn an_owned_reserve_dropped_in_line_leaves_nothing() {
@@ -313,7 +313,7 @@ fn an_owned_reserve_dropped_in_line_leaves_nothing() {
   drop(permit);
 }
 
-/// F-4, granted at B and not polled again: a reserve that holds A, was granted its unit in B, and
+/// Granted at B and not polled again: a reserve that holds A, was granted its unit in B, and
 /// is dropped before it looks. The grant passes to the reserve behind it in B's line, whose waker
 /// is woken; A's unit is back; nothing of it is left.
 #[test]
@@ -349,7 +349,7 @@ fn a_reserve_dropped_with_a_grant_passes_the_grant_on() {
   assert_eq!(broadcast.waiting(), 0);
 }
 
-/// F-4, B's lane closed while it waited: the close wakes the send, and it is dropped before it
+/// B's lane closed while it waited: the close wakes the send, and it is dropped before it
 /// looks. A's unit is back, and nothing of it is left in B's line or in the list. The subscriber
 /// is still counted: the next send that meets it records its departure.
 #[test]
@@ -378,7 +378,7 @@ fn a_reserve_dropped_at_a_closed_lane_leaves_nothing() {
   drop(permit);
 }
 
-/// F-4, woken by a change and not polled again: its snapshot is out of date, and what it holds is
+/// Woken by a change and not polled again: its snapshot is out of date, and what it holds is
 /// real all the same. Dropped, A's unit is back, B's line is left, and the place a change
 /// notified is given back.
 #[test]
@@ -403,7 +403,7 @@ fn a_reserve_dropped_after_a_change_leaves_nothing() {
   assert_eq!(broadcast.waiting(), 0);
 }
 
-/// F-4, granted everywhere: a permit dropped unsent gives every unit back, each to its lane's
+/// Granted everywhere: a permit dropped unsent gives every unit back, each to its lane's
 /// oldest waiting reserve first.
 #[test]
 fn a_permit_dropped_unsent_gives_every_unit_back() {
@@ -422,7 +422,7 @@ fn a_permit_dropped_unsent_gives_every_unit_back() {
   }
 }
 
-/// F-4, after the commit: a permit that was sent holds nothing, and gives nothing back. Each
+/// After the commit: a permit that was sent holds nothing, and gives nothing back. Each
 /// subscriber's one unit is its item's room.
 #[test]
 fn a_sent_permit_gives_nothing_back() {
@@ -527,7 +527,7 @@ impl Drop for Tracked {
   }
 }
 
-/// F-5 (a): a `Clone` that panics commits nothing. Three subscribers and a permit; the item's
+/// A `Clone` that panics commits nothing. Three subscribers and a permit; the item's
 /// second clone panics. No subscriber holds the item, and every unit is back. The one copy made,
 /// and then the item, were each dropped once, by the unwind, and every unit was back by then.
 #[test]
@@ -605,7 +605,7 @@ fn join_three<T>(
   Sub { id, tx, rx }
 }
 
-/// F-5 (b): a `stamp` that panics commits nothing. Three subscribers, each under its own policy,
+/// A `stamp` that panics commits nothing. Three subscribers, each under its own policy,
 /// and a permit; the second subscriber's `stamp` panics. The first's was read, and no subscriber
 /// holds the item: every stamp is read before the first push. Every unit is back, and each copy
 /// was dropped once.
@@ -648,8 +648,9 @@ fn a_stamp_that_panics_commits_nothing() {
 
 type TrackedPermit = super::Permit<Tracked, Single, DefaultPolicy<Single>>;
 
-/// The set of F-5 (c), (d) and (e): three subscribers and a permit, whose first two subscribers
-/// are unsubscribed. A send delivers the original to the third, and the two copies come back.
+/// The set of the three tests that follow: three subscribers and a permit, whose first two
+/// subscribers are unsubscribed. A send delivers the original to the third, and the two copies
+/// come back.
 fn two_copies_come_back() -> (Broadcast<Tracked>, Vec<Sub<Tracked>>, TrackedPermit) {
   let (broadcast, subs) = fanout::<Tracked>(&[1, 1, 1]);
   let permit = broadcast.try_reserve(Single).unwrap();
@@ -658,7 +659,7 @@ fn two_copies_come_back() -> (Broadcast<Tracked>, Vec<Sub<Tracked>>, TrackedPerm
   (broadcast, subs, permit)
 }
 
-/// F-5 (c): a copy is dropped as a `Vec` drops its items. The first copy's `Drop` panics: that
+/// A copy is dropped as a `Vec` drops its items. The first copy's `Drop` panics: that
 /// panic comes out of `send`, the second copy is still dropped, the third subscriber holds the
 /// item, and every unit is accounted for.
 #[test]
@@ -699,7 +700,8 @@ fn a_copy_whose_drop_panics_takes_no_other_copy_with_it() {
   assert_eq!(take(&subs[2]).map(|item| item.copy), Some(0));
 }
 
-/// F-5 (d): the wakers run before the copies are dropped. As (c), with a receive in line at the
+/// The wakers run before the copies are dropped. As
+/// `a_copy_whose_drop_panics_takes_no_other_copy_with_it`, with a receive in line at the
 /// third subscriber, whose waker panics too. One panic comes out, the copy's; both copies were
 /// dropped; and when the first copy's destructor ran, that waker had been woken.
 #[test]
@@ -747,7 +749,7 @@ fn the_wakers_run_before_the_copies_are_dropped() {
   assert_eq!(received.item().copy, 0);
 }
 
-/// F-5 (e): a copy's destructor never runs inside a waker's unwind. As (c)'s set, with no drop
+/// A copy's destructor never runs inside a waker's unwind. On the same set, with no drop
 /// that panics, and a receive in line at the third subscriber whose waker panics. That panic
 /// comes out of `send`, and each copy that was not delivered was dropped before it was raised:
 /// its destructor read the thread as not unwinding.
@@ -784,7 +786,7 @@ fn a_copy_is_never_dropped_inside_a_wakers_unwind() {
   assert_eq!(received.item().copy, 0);
 }
 
-/// F-6, closed before the reserve: a dead subscriber never holds the producer. The reserve meets
+/// Closed before the reserve: a dead subscriber never holds the producer. The reserve meets
 /// it, records its departure, and goes on: the send answers `Ok`, and the other holds the item.
 /// The departure is named once; the count fell; the dead channel's room is whole; and nothing of
 /// it lingers in the fan-out: its channel is down to the sender the law kept.
@@ -807,7 +809,7 @@ fn a_subscriber_closed_before_the_reserve_departs() {
   assert_eq!(broadcast.order(), [subs[0].id]);
 }
 
-/// F-6, closed while the reserve waits at it: the close wakes the send, which records the
+/// Closed while the reserve waits at it: the close wakes the send, which records the
 /// departure and is granted in the same poll, with no room given in the dead subscriber.
 #[test]
 fn a_subscriber_closed_under_a_waiting_reserve_departs() {
@@ -846,7 +848,7 @@ fn a_subscriber_closed_under_a_waiting_reserve_departs() {
   );
 }
 
-/// F-6, closed after the grant: the commit's push is refused there. The send answers `Ok`, the
+/// Closed after the grant: the commit's push is refused there. The send answers `Ok`, the
 /// other subscriber holds the item, and the dead one departs at the commit: named once, its unit
 /// back once, and nothing of it left in the fan-out.
 #[test]
@@ -882,7 +884,7 @@ fn a_subscriber_closed_after_the_grant_departs_at_the_commit() {
   );
 }
 
-/// F-6 (d): a commit that shuts a subscriber's lane wakes that lane's waiters. A subscriber of one
+/// A commit that shuts a subscriber's lane wakes that lane's waiters. A subscriber of one
 /// lane of capacity 2, its positions spent, beside one subscriber more. The law holds one of its
 /// units in a plain permit, and the broadcast's permit the other; a plain reserve and a `closed()`
 /// future stand in its lines. The broadcast's send finds the positions spent there and shuts the
@@ -935,7 +937,7 @@ fn a_commit_that_shuts_a_lane_wakes_its_waiters() {
   assert_eq!(spent.tx.snapshot().remaining(Single), 2);
 }
 
-/// F-7: no subscriber. `try_reserve` and `reserve` are refused by name, and that reserve, polled
+/// No subscriber. `try_reserve` and `reserve` are refused by name, and that reserve, polled
 /// once more, answers `Pending`. A permit whose subscribers have all been unsubscribed hands back
 /// the item it was given, the original and no copy. And the refusal is not final: after a
 /// `subscribe`, a send lands.
@@ -984,7 +986,7 @@ fn a_broadcast_with_no_subscriber_refuses_by_name() {
   assert_eq!(take(&third).map(|item| item.copy), Some(0));
 }
 
-/// F-8 (a): the grant fixes a send's subscribers. A permit over A and B; C joins; a second
+/// The grant fixes a send's subscribers. A permit over A and B; C joins; a second
 /// permit, over all three, sends y; then the first sends x. A and B hold y and then x, and C
 /// holds y alone: it joined after the first permit was granted.
 #[test]
@@ -1008,7 +1010,7 @@ fn a_subscriber_that_joins_after_the_grant_is_not_reached() {
   );
 }
 
-/// F-8 (b): a subscriber unsubscribed after the grant is passed over. A permit over A and B;
+/// A subscriber unsubscribed after the grant is passed over. A permit over A and B;
 /// `unsubscribe(B)`; the send. B holds nothing, and its unit is back.
 #[test]
 fn a_subscriber_unsubscribed_after_the_grant_is_passed_over() {
@@ -1034,7 +1036,7 @@ fn a_subscriber_unsubscribed_after_the_grant_is_passed_over() {
   );
 }
 
-/// F-8 (c): the grant is the last read of the version. A and B, with B full. The reserve's waker,
+/// The grant is the last read of the version. A and B, with B full. The reserve's waker,
 /// cloned at B, the last subscriber, takes B's item out and subscribes C: a change between the
 /// last unit and the grant. The reserve does not answer over A and B: it takes room in C too, and
 /// its permit's send reaches C.
@@ -1075,7 +1077,7 @@ fn a_join_between_the_last_unit_and_the_grant_is_seen() {
   }
 }
 
-/// F-9: each producer's own order, and no more. One producer sends x and then y, while another's
+/// Each producer's own order, and no more. One producer sends x and then y, while another's
 /// permit, granted before x, is sent between the two: x is before y at every subscriber. And two
 /// permits of one producer, sent in the opposite order of their grants, arrive in the order of
 /// their sends: when a permit was granted does not count.
@@ -1105,7 +1107,7 @@ fn each_producers_items_arrive_in_its_order() {
   }
 }
 
-/// F-10: a channel joins once. A second sender of a subscriber's channel is refused, with the id
+/// A channel joins once. A second sender of a subscriber's channel is refused, with the id
 /// the channel has and the sender given, and nothing changes. After `unsubscribe` the id names
 /// nobody, and the channel joins again as a new subscriber, under a new id.
 #[test]
@@ -1138,7 +1140,7 @@ fn a_channel_joins_once() {
   assert_eq!(broadcast.subscriber_count(), 1);
 }
 
-/// F-10, on an id that has left: `unsubscribe` of a subscriber that departed, or that was
+/// On an id that has left: `unsubscribe` of a subscriber that departed, or that was
 /// unsubscribed before, answers `false`, changes nothing, and wakes no send that waits.
 #[test]
 fn an_id_that_left_names_nobody_and_wakes_nobody() {
@@ -1175,7 +1177,7 @@ fn an_id_that_left_names_nobody_and_wakes_nobody() {
   assert_eq!(broadcast.waiting(), 1);
 }
 
-/// F-11: the order is the address order, whatever the order of `subscribe`. Two channels,
+/// The order is the address order, whatever the order of `subscribe`. Two channels,
 /// subscribed in each order, with the later one by address full. A reserve polled once holds its
 /// one unit in the earlier, and waits in the later.
 #[test]
@@ -1220,7 +1222,7 @@ fn a_send_reserves_in_address_order() {
   }
 }
 
-/// F-16, a leave: a reconcile gives back only what it must. A reserve holds A and B and waits at
+/// A leave: a reconcile gives back only what it must. A reserve holds A and B and waits at
 /// C, with a plain reserve behind it in C's line; `unsubscribe(B)` wakes it. At its next poll only
 /// B's unit goes back, and it keeps its place at C: one receive at C grants it, not the reserve
 /// behind it.
@@ -1260,7 +1262,7 @@ fn a_leave_costs_a_waiting_send_one_unit() {
   assert_eq!((take(&subs[0]), take(&subs[1])), (Some(7), None));
 }
 
-/// F-16, a join: a reserve holds A and C and waits at D; X subscribes, full, and between A and C
+/// A join: a reserve holds A and C and waits at D; X subscribes, full, and between A and C
 /// by address. The send is woken. At its next poll C's unit goes back, since it must not hold C
 /// while it waits below it; D's line is left; and it waits at X, holding A alone.
 #[test]
@@ -1291,7 +1293,7 @@ fn a_join_costs_a_waiting_send_the_units_above_the_newcomer() {
   assert_eq!(broadcast.waiting(), 1);
 }
 
-/// F-17 (a): `unsubscribe` reaches a send that waits. A and B of capacity 1, with B full; a
+/// `unsubscribe` reaches a send that waits. A and B of capacity 1, with B full; a
 /// reserve holds A and waits at B. `unsubscribe(B)` wakes it, and polled, it is a permit, with no
 /// receive at B: this is how a producer stops being paced by a subscriber that is stuck.
 #[test]
@@ -1321,7 +1323,7 @@ fn an_unsubscribe_frees_the_send_that_waits_there() {
   );
 }
 
-/// F-17 (b): a change elsewhere costs a waiting send nothing. A, B and C; the reserve waits at B,
+/// A change elsewhere costs a waiting send nothing. A, B and C; the reserve waits at B,
 /// and a plain reserve joins B's line behind it. `unsubscribe(C)` wakes it. Polled, it still waits
 /// at B, and it never left the line: one receive at B grants it, not the reserve behind it.
 #[test]
@@ -1478,7 +1480,7 @@ fn spied(seen: &Seen) -> Spied {
   channel_with(options, SpyPolicy(seen.clone())).unwrap()
 }
 
-/// F-18 (a): none of the caller's code runs under the fan-out's lock. An item's `Clone` and
+/// None of the caller's code runs under the fan-out's lock. An item's `Clone` and
 /// `Drop`, a waker's `wake`, `clone` and `drop`, and a policy's `stamp` each write down whether
 /// the lock is free when they run. They run over: a reserve that waits; a `subscribe` and an
 /// `unsubscribe` with a send waiting; a departure at a reserve, and one at a commit; and an
@@ -1565,7 +1567,7 @@ fn none_of_the_callers_code_runs_under_the_lock() {
   }
 }
 
-/// F-19 (a): a waker whose drop panics loses no unit. A reserve holds A and waits at B, with a
+/// A waker whose drop panics loses no unit. A reserve holds A and waits at B, with a
 /// waker whose drop panics; a second reserve waits at A. The first is dropped: the panic comes
 /// out of the drop, and A's unit went to the second reserve first, whose waker was woken.
 #[test]
@@ -1597,7 +1599,7 @@ fn a_dropped_reserve_gives_its_units_back_before_its_wakers_run() {
   assert_eq!(broadcast.waiting(), 0);
 }
 
-/// F-19 (b): a waker that panics after a commit costs no unit and no item. Three subscribers, a
+/// A waker that panics after a commit costs no unit and no item. Three subscribers, a
 /// receive in line at each, and the first one's waker panics. The panic comes out of `send`;
 /// every subscriber holds the item; every other waker ran; and each lane's item and room add up
 /// to its capacity.
@@ -1637,7 +1639,7 @@ fn a_waker_that_panics_after_a_commit_costs_nothing() {
   drop((first, second, third));
 }
 
-/// F-19 (c): a reconcile switches its record after its give-back, and before its wakers. A, B and
+/// A reconcile switches its record after its give-back, and before its wakers. A, B and
 /// C of capacity 1; a reserve holds A and B and waits at C; a plain reserve waits at B, with a
 /// waker whose `wake` panics. `unsubscribe(B)`, and the reserve is polled: its reconcile gives B's
 /// unit to the plain reserve, whose waker panics out of the poll. The reserve is dropped. B's unit
@@ -1685,7 +1687,7 @@ fn a_reconcile_whose_waker_panics_gives_no_unit_back_twice() {
   assert_eq!(broadcast.waiting(), 0);
 }
 
-/// F-21 (a): the wait touches no place that a change has notified. A, B and C, with B full; a
+/// The wait touches no place that a change has notified. A, B and C, with B full; a
 /// reserve sleeps at B, in the list. It is polled with another waker, whose `clone` unsubscribes
 /// C: a change between the poll's first read of the version and its wait. No assertion trips. The
 /// reserve reconciles in that same poll, and lets go of C; it is in the list again; and a later
@@ -1729,7 +1731,7 @@ fn the_wait_reads_the_version_before_it_touches_its_place() {
   assert_eq!(broadcast.waiting(), 0);
 }
 
-/// F-21 (b): a change's wakes run right after its lock. A reserve sleeps, in the list. Another
+/// A change's wakes run right after its lock. A reserve sleeps, in the list. Another
 /// producer's permit loses a subscriber after its grant, and is sent: the commit marks the
 /// departure, and the copy that came back panics in its `Drop`. The sleeping reserve was woken
 /// all the same: the mark's wakes ran before the copy was dropped.
@@ -1776,7 +1778,7 @@ fn chain(faults: &StdArc<Faults>, mut steps: VecDeque<Box<dyn FnOnce() + Send>>)
   }));
 }
 
-/// F-22: each call of the channel's reserve poll has a `Spare` of its own. Three subscribers,
+/// Each call of the channel's reserve poll has a `Spare` of its own. Three subscribers,
 /// each full when the walk first looks; the waker's `clone` takes an item out of the subscriber
 /// the walk stands at, so that each call keeps one waker it no longer needs. The walk holds three
 /// units, and no assertion trips: no call was handed another call's wakers.
@@ -1802,7 +1804,7 @@ fn each_reserve_of_a_walk_keeps_its_own_spare_wakers() {
   drop(permit);
 }
 
-/// F-23: the handles cross threads where a `Sender` does, the reserve is `Unpin`, and the permit
+/// The handles cross threads where a `Sender` does, the reserve is `Unpin`, and the permit
 /// and the reserve show themselves. A law of the compiler's: it holds where this compiles. It is
 /// of std's build: loom's stand-ins for the locks and the counts promise no auto trait.
 #[cfg(not(loom))]
@@ -1824,11 +1826,13 @@ fn the_handles_cross_threads_where_a_sender_does() {
   shows::<Reserve>();
 }
 
-/// F-24: `shared.rs` reaches a channel only through the channel's doors that answer their wakers,
+/// `shared.rs` reaches a channel only through the channel's doors that answer their wakers,
 /// and gives back through one `Drop`. Read from the file's text: it names none of the values
 /// whose drop runs a waker inside a give-back or a leave, a channel's permit, an owned wait, a
 /// unit; it calls neither the channel's commit nor the free `wake`; and "Drop for" stands in it
-/// once.
+/// once. And it reaches a subscriber's sender only for its channel's shared state, or to ask
+/// whether two senders are of one channel: a sender's own doors make those same values, which a
+/// call need not name.
 #[test]
 fn the_fan_out_reaches_a_channel_through_its_doors_alone() {
   let source = include_str!("shared.rs");
@@ -1865,9 +1869,18 @@ fn the_fan_out_reaches_a_channel_through_its_doors_alone() {
     1,
     "`broadcast/shared.rs` has one `Drop`: the record's"
   );
+  // Read with the white space taken out, so that a call broken over lines is read as one.
+  let dense: String = source.split_whitespace().collect();
+  for after in dense.split(".sender.").skip(1) {
+    let door: String = after.chars().take(24).collect();
+    assert!(
+      after.starts_with("shared()") || after.starts_with("same_channel("),
+      "`broadcast/shared.rs` calls a door of a subscriber's sender: `.sender.{door}`"
+    );
+  }
 }
 
-/// F-25: an id of another broadcast is no subscriber here. Two broadcasts, one subscriber each:
+/// An id of another broadcast is no subscriber here. Two broadcasts, one subscriber each:
 /// neither takes the other's subscriber out by its id.
 #[test]
 fn an_id_of_another_broadcast_names_nobody_here() {
@@ -1906,7 +1919,7 @@ fn a_subscriber_id_is_given_once() {
   assert_eq!(take_id(&counter), None, "and it stays spent");
 }
 
-/// F-26: a commit pairs each subscriber with its own stamp. Two subscribers of three lanes, each
+/// A commit pairs each subscriber with its own stamp. Two subscribers of three lanes, each
 /// under its own policy value, which counts its stamps. Lane B is express in one, and takes
 /// stamps in the other. One item is sent on B: both hold it; the policy of the subscriber whose
 /// B takes stamps made one stamp, and the other none. Each stamp was read from the policy of the

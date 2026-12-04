@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 51a58dd..dccc1a8 100644
+index 73e0a02..68e514e 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -988,9 +988,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1067,9 +1067,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
          staged.keep(channel.lane_at(index).release());
          continue;
        };
