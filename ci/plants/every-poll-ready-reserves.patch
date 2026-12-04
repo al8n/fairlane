@@ -1,10 +1,10 @@
 diff --git a/fairlane/src/sink.rs b/fairlane/src/sink.rs
-index 8c2540b..8d97163 100644
+index 5100d4a..fb1c677 100644
 --- a/fairlane/src/sink.rs
 +++ b/fairlane/src/sink.rs
-@@ -159,8 +159,8 @@ impl<G: Target> LaneCore<G> {
+@@ -210,8 +210,8 @@ impl<G: Target> LaneCore<G> {
      let Some(target) = &self.target else {
-       return Poll::Ready(Err(SinkError::Closed(None)));
+       return Poll::Ready(Err(G::closed(None)));
      };
 -    if let Held::Ready(_) = self.held {
 -      return Poll::Ready(Ok(()));

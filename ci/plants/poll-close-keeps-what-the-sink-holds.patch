@@ -1,11 +1,11 @@
 diff --git a/fairlane/src/sink.rs b/fairlane/src/sink.rs
-index 8c2540b..1d63d2b 100644
+index 5100d4a..16b9bb1 100644
 --- a/fairlane/src/sink.rs
 +++ b/fairlane/src/sink.rs
-@@ -203,7 +203,6 @@ impl<G: Target> LaneCore<G> {
-     // What the sink holds first: a unit gives itself back, and a wait leaves its line and passes
-     // on a grant it was given. Then the sender, whose drop closes the channel only where it was
-     // the last.
+@@ -237,7 +237,6 @@ impl<G: Target> LaneCore<G> {
+     // What the sink holds first: room gives itself back, and a wait leaves its line and passes on
+     // a grant it was given. Then the target's handle: a sender, whose drop closes the channel only
+     // where it was the last, or a broadcast, which lets go of its subscribers only with its last.
 -    self.held = Held::Nothing;
      self.target = None;
      Poll::Ready(Ok(()))

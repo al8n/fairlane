@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/sink.rs b/fairlane/src/sink.rs
-index 8c2540b..73661ad 100644
+index 5100d4a..121e52d 100644
 --- a/fairlane/src/sink.rs
 +++ b/fairlane/src/sink.rs
-@@ -165,20 +165,22 @@ impl<G: Target> LaneCore<G> {
+@@ -216,20 +216,22 @@ impl<G: Target> LaneCore<G> {
      // The wait is out of the state while it is polled, and goes back only on `Pending`: a grant
      // puts the unit in its place, a close leaves nothing, and an unwind drops the wait as a local,
      // so that the sink holds nothing.
@@ -26,10 +26,10 @@ index 8c2540b..73661ad 100644
          self.held = Held::Ready(unit);
          Poll::Ready(Ok(()))
        }
--      Poll::Ready(Err(Closed)) => Poll::Ready(Err(SinkError::Closed(None))),
-+      Poll::Ready(Err(Closed)) => {
+-      Poll::Ready(Err(Refused)) => Poll::Ready(Err(G::refused(None))),
++      Poll::Ready(Err(Refused)) => {
 +        self.held = Held::Nothing;
-+        Poll::Ready(Err(SinkError::Closed(None)))
++        Poll::Ready(Err(G::refused(None)))
 +      }
      }
    }

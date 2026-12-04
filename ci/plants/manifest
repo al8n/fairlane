@@ -155,3 +155,14 @@ a-fan-out-commit-that-lands-nowhere-answers-ok.patch broadcast::tests::doors::a_
 a-departures-wakes-run-at-the-end-of-the-send.patch broadcast::tests::doors::a_departure_at_a_try_send_wakes_the_sends_that_wait
 a-fan-out-door-has-a-drop-of-its-own.patch broadcast::tests::doors::the_doors_name_no_raw_door_of_a_channel
 a-fan-out-send-error-converts-to-timeout.patch broadcast::tests::doors::the_doors_errors_say_why_by_name
+every-poll-ready-reserves.patch sink::tests::broadcast::a_lane_sink_holds_exactly_one_unit
+a-fan-out-records-drop-forgets-its-prefix.patch sink::tests::broadcast::a_dropped_lane_sink_gives_back_what_it_holds
+start-send-takes-room-itself.patch sink::tests::broadcast::start_send_with_no_room_held_is_refused_by_name
+a-sink-drops-the-item-in-its-error.patch sink::tests::broadcast::a_refusal_hands_the_item_back
+a-routed-sink-takes-room-in-the-first-lane.patch sink::tests::broadcast::a_routed_sink_routes
+a-fan-out-records-drop-forgets-its-prefix.patch sink::tests::broadcast::a_dropped_routed_sink_leaves_its_line
+a-fan-out-commit-reads-each-stamp-at-its-push.patch sink::tests::broadcast::a_sink_gives_its_unit_back_exactly_once
+poll-close-keeps-what-the-sink-holds.patch sink::tests::broadcast::poll_close_settles_what_the_sink_holds
+the-sink-polls-its-wait-in-place.patch sink::tests::broadcast::a_sink_that_unwinds_while_granted_holds_nothing
+a-fan-out-sink-reads-no-subscribers-as-closed.patch sink::tests::broadcast::a_sink_with_no_subscriber_refuses_until_one_joins
+a-fan-out-sink-has-a-drop-of-its-own.patch sink::tests::broadcast::a_sink_names_no_raw_door_of_the_channel
