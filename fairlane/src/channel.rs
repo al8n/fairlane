@@ -474,9 +474,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   ///
   /// The unit is the commit's from the call on, and the refund guard is made here: no caller
   /// holds a value whose drop gives a unit back with a waker run inside. [`commit`](Self::commit)
-  /// is this with the stamp read under the guard, and the wakers run; beside it, only the laws
-  /// call this yet.
-  #[cfg_attr(not(test), allow(dead_code))]
+  /// is this with the stamp read under the guard, and the wakers run. A broadcast's commit calls
+  /// it once for each subscriber, with the stamps of all read first.
   pub(crate) fn land(
     &self,
     index: usize,

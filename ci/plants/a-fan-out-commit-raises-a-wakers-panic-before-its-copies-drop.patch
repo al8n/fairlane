@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..b58ff5c 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1043,11 +1043,11 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+     let original = if landed { None } else { slots.last.item.take() };
+     // The copies that were not delivered are dropped as a `Vec` drops its items, under no catch:
+     // every waker has run, and no waker's panic is raised yet.
++    wakes.finish();
+     drop(slots);
+     // The record, which holds no unit now, with its snapshot; and the list the marks replaced.
+     drop(self);
+     drop(replaced);
+-    wakes.finish();
+     match original {
+       Some(original) => Err(SendError(original)),
+       None => Ok(()),

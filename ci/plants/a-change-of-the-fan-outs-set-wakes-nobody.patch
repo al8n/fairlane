@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..9af278c 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -284,7 +284,6 @@ impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
+   fn install(&mut self, shared: &Shared<T, L, Y>, next: List<T, L, Y>) -> List<T, L, Y> {
+     let old = mem::replace(&mut self.list, next);
+     shared.version.fetch_add(1, Ordering::SeqCst);
+-    self.waiting.notify_all();
+     old
+   }
+ 

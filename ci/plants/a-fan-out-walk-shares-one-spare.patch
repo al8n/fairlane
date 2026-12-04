@@ -1,0 +1,28 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..6172111 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -680,14 +680,11 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+       if list.is_empty() {
+         return Poll::Ready(Err(NoSubscribers));
+       }
++      let mut spare = Spare::new();
+       let found = loop {
+         let Some(entry) = list.get(self.held) else {
+           break Found::Every;
+         };
+-        // A `Spare` of its own for each call of the reserve's poll, which keeps two wakers at
+-        // most: one for the whole walk would take a third, and drop it where it stands, under
+-        // the line's lock or between a unit taken and its count.
+-        let mut spare = Spare::new();
+         let polled = entry
+           .sender
+           .shared()
+@@ -698,7 +695,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+           Poll::Ready(Ok(())) => {
+             self.held += 1;
+             self.wait = Wait::Start;
+-            drop(spare);
+           }
+           Poll::Ready(Err(Closed)) => {
+             self.wait = Wait::Start;

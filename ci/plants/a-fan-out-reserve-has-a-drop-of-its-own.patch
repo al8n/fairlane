@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..5be79aa 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1233,6 +1233,12 @@ pub struct Reserve<'a, T, L: Lane, Y: Policy<L>> {
+ /// No field is pinned.
+ impl<T, L: Lane, Y: Policy<L>> Unpin for Reserve<'_, T, L, Y> {}
+ 
++impl<T, L: Lane, Y: Policy<L>> Drop for Reserve<'_, T, L, Y> {
++  fn drop(&mut self) {
++    drop(self.record.take());
++  }
++}
++
+ impl<T, L: Lane, Y: Policy<L>> Future for Reserve<'_, T, L, Y> {
+   type Output = Result<Permit<T, L, Y>, NoSubscribers>;
+ 

@@ -2,6 +2,7 @@
 //! cells, within a preemption bound. Run them with
 //! `RUSTFLAGS="--cfg loom" cargo test -p fairlane --features loom --release --lib models`.
 
+mod broadcast;
 mod channel;
 mod lanes;
 mod ring;

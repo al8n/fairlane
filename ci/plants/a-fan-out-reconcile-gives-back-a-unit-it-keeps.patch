@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..ae06c9e 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -902,7 +902,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+     for mine in before.iter().take(held).skip(from) {
+       let kept = present
+         .iter()
+-        .take(keep)
++        .take(keep.saturating_sub(1))
+         .any(|entry| Arc::ptr_eq(entry, mine));
+       if !kept {
+         staged.keep(mine.sender.shared().lane_at(index).release());

@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..44430dd 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -979,11 +979,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+       let channel = entry.sender.shared();
+       // The mark is read once, beside the push. A subscriber that has left is passed over, and
+       // its copy stays in its slot.
+-      let copy = if entry.left.load(Ordering::SeqCst) {
+-        None
+-      } else {
+-        slot.item.take()
+-      };
++      let copy = slot.item.take();
+       let Some(copy) = copy else {
+         staged.keep(channel.lane_at(index).release());
+         continue;

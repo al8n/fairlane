@@ -12,9 +12,11 @@ name: plants
 #
 # The laws it runs are unit tests of the `fairlane` crate (`ci/plants/manifest`), the laws of
 # fairlane's futures in `tokio::select!`, a test target of `fairlane-bench`
-# (`ci/plants/manifest-bench`), and loom models (`ci/plants/manifest-loom`). A model is run under
-# `--cfg loom`, in release, as `loom.yml` runs its groups, and its line also names the panic that
-# its plant predicts: the line passes only where the model failed with that panic.
+# (`ci/plants/manifest-bench`), the cases of `fairlane`'s `panic_hook` target
+# (`ci/plants/manifest-hook`), and loom models (`ci/plants/manifest-loom`). A model is run under
+# `--cfg loom`, in release, as `loom.yml` runs its groups. A line of a model, or of a case of the
+# hook's target, also names the panic that its plant predicts: the line passes only where the test
+# failed with that panic.
 #
 # No `-Dwarnings`, unlike `ci.yml`: a plant may leave a name unused, and that must not keep its law
 # from running.

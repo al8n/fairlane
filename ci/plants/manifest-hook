@@ -1,0 +1,7 @@
+# One plant per line, as in `manifest-loom`, for the cases of `fairlane`'s `panic_hook` target: a
+# patch of this directory, the name of one case, and then, to the end of the line, the panic that
+# the plant predicts. The target has no test harness, since a panic hook is process-wide: its
+# `main` prints libtest's line for each case it runs. `ci/plants.sh` runs it with the case's name
+# alone. The line passes only where the binary printed that case as FAILED and the output holds
+# that text: a case fails where any of its assertions does, and one of them is its plant's red.
+subscribe-panics-under-the-lock-where-it-refuses.patch a_panic_hook_never_waits_on_a_broadcasts_lock a panic ran under a broadcast's lock: the hook's `unsubscribe` waited

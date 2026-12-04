@@ -1,0 +1,15 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..dccc1a8 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -988,9 +988,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+         staged.keep(channel.lane_at(index).release());
+         continue;
+       };
+-      let (pushed, Settled { waker, shut }) = channel.land(index, copy, slot.stamp);
+-      staged.keep(waker);
+-      slot.shut = shut;
++      let pushed = channel.commit(index, copy);
+       match pushed {
+         Ok(()) => landed = true,
+         // The channel refused: it closed after the grant, or the lane has spent its positions.

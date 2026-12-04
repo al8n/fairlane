@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..254263f 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -707,6 +707,12 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+           }
+           Poll::Pending => {
+             drop(spare);
++            while self.from < self.held {
++              if let Some(mine) = list.get(self.from) {
++                drop(mine.sender.shared().lane_at(self.index).release());
++              }
++              self.from += 1;
++            }
+             break Found::Waiting;
+           }
+         }

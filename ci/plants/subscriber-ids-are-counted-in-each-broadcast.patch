@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..70f3cc6 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -390,7 +390,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+         // A refusal changes nothing. The sender is handed back once the lock is let go.
+         Some(id) => (Err(AlreadySubscribed::new(id, sender)), None),
+         None => {
+-          let id = next_id();
++          let id = SubscriberId(shared.version.load(Ordering::SeqCst));
+           let entry = Arc::new(Subscriber {
+             id,
+             sender,

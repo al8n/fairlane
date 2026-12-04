@@ -1,0 +1,16 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..279b8af 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -992,7 +992,10 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+       staged.keep(waker);
+       slot.shut = shut;
+       match pushed {
+-        Ok(()) => landed = true,
++        Ok(()) => {
++          landed = true;
++          break;
++        }
+         // The channel refused: it closed after the grant, or the lane has spent its positions.
+         // The settle gave the unit back, and the copy came home.
+         Err(copy) => {

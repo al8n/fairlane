@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..972af3d 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1374,7 +1374,11 @@ impl<T, L: Lane, Y: Policy<L>> Permit<T, L, Y> {
+     // and the reserves they are granted to are woken. Then the copies made so far are dropped,
+     // and the item after them.
+     let mut slots: Slots<T, Y::Stamp> = Slots::new(entries(&self.record.snapshot).len());
+-    let record = self.record;
++    let mut record = self.record;
++    let present = lock(&record.shared.subscribers).list.clone();
++    if let Some((list, _)) = &mut record.snapshot {
++      *list = present;
++    }
+     record.prepare(&item, &mut slots);
+     // The prepare is over: from here to the last push, nothing of the caller's runs.
+     slots.last.item = Some(item);

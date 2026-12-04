@@ -1,0 +1,16 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 51a58dd..592a471 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -255,10 +255,7 @@ fn joined<T, L: Lane, Y: Policy<L>>(
+   entry: Entry<T, L, Y>,
+ ) -> List<T, L, Y> {
+   let address = entry.address();
+-  let before = list
+-    .iter()
+-    .take_while(|present| present.address() < address)
+-    .count();
++  let before = list.len();
+   let mut next = Vec::with_capacity(list.len() + 1);
+   next.extend(list.iter().take(before).cloned());
+   next.push(entry);
