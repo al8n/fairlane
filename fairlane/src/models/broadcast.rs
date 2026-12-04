@@ -26,7 +26,9 @@ use loom::{
 use super::{Fuse, model_with_branches};
 use crate::{
   Broadcast, DefaultPolicy, Receiver, Sender, Single, bounded,
-  broadcast::{NoSubscribers, Permit, SubscriberId, TryReserveError, shared::OwnedReserve},
+  broadcast::{
+    NoSubscribers, Permit, ReserveTimeoutError, SubscriberId, TryReserveError, shared::OwnedReserve,
+  },
 };
 
 /// A reserve that its actor can hand back to the main thread: the form that borrows nothing.
@@ -244,6 +246,63 @@ fn mf3_a_commit_racing_an_unsubscribe_accounts_for_its_unit() {
   });
 }
 
+/// A reserve in every subscriber with a limit, racing its grant. A and B of capacity 1; the later
+/// one in the order is full. W waits with a fuse as its limit, and drops a permit it gets; R
+/// receives the item of the full subscriber, which grants W where W is in its line; F fires the
+/// fuse. W answers a permit or `Timeout`. Wherever the firing lands, before W's first poll, between
+/// a poll and the sleep, or between the grant and the poll that would take it, every unit comes
+/// back: both lanes have their room, no reserve is left in a line, and the list of waiting sends
+/// is empty.
+///
+/// W parks while it waits: R's receive grants it, or F's firing ends its limit, and both always
+/// run.
+#[test]
+fn mf4_a_reserve_with_a_limit_racing_its_grant_keeps_every_unit() {
+  model_with_branches(20_000, || {
+    let (broadcast, [open, full]) = fanout::<2>();
+    full.tx.try_send(Single, 0).unwrap();
+    let Sub {
+      tx: full_tx,
+      rx: full_rx,
+      ..
+    } = full;
+    let fuse = Fuse::new();
+    let waiter = {
+      let (broadcast, limit) = (broadcast.clone(), fuse.clone());
+      // A permit it gets is dropped at once.
+      thread::spawn(move || block_on(broadcast.reserve_until(Single, limit)).map(drop))
+    };
+    let receiver = thread::spawn(move || {
+      let got = take(&full_rx);
+      (got, full_rx)
+    });
+    let firer = thread::spawn(move || fuse.fire());
+    let reserved = waiter.join().unwrap();
+    firer.join().unwrap();
+    let (got, full_rx) = receiver.join().unwrap();
+
+    assert!(
+      matches!(reserved, Ok(()) | Err(ReserveTimeoutError::Timeout)),
+      "a reserve with a limit answered neither a permit nor `Timeout`"
+    );
+    assert_eq!(got, Some(0), "the full subscriber held its item");
+    for tx in [&open.tx, &full_tx] {
+      let snapshot = tx.snapshot();
+      assert_eq!(
+        (snapshot.remaining(Single), snapshot.senders_waiting(Single)),
+        (1, 0),
+        "a reserve with a limit lost a unit, or is still counted as waiting"
+      );
+    }
+    assert_eq!(
+      broadcast.waiting(),
+      0,
+      "a reserve with a limit kept its place in the list of waiting sends"
+    );
+    drop(full_rx);
+  });
+}
+
 /// `unsubscribe` reaches a send that waits. A and B of capacity 1; the later one in the order is
 /// full, and is never drained. S polls its reserve once, with a waker that sets a flag; R
 /// unsubscribes the full subscriber. Once both are joined: S's poll was a permit, taken on the set
@@ -451,5 +510,55 @@ fn mf8_a_reserve_that_never_waits_answers_full_of_no_channel_that_left() {
       "the channel holds the item of the send that filled it, and no other"
     );
     assert_eq!(broadcast.subscriber_count(), 0);
+  });
+}
+
+/// `mf2`'s race, through `send_blocking`: the door that reserves and commits in one call, trying
+/// first and waiting only where the try finds no room. A and B of capacity 1; the later one in the
+/// order is full. S sends 7; D drops the full subscriber's last receiver, which closes its channel.
+/// Wherever the close lands, before the try, between the try and the wait, or during the wait, the
+/// send answers `Ok`: the dead subscriber leaves, and never holds the producer. The other holds 7;
+/// the departure is named once; the survivor's unit is its item's room; and the list of waiting
+/// sends is empty.
+///
+/// S parks while it waits: D always closes the channel S waits in, and that close wakes it.
+#[test]
+fn mf9_a_subscriber_that_dies_never_holds_a_send_that_blocks() {
+  model_with_branches(20_000, || {
+    let (broadcast, [alive, dead]) = fanout::<2>();
+    dead.tx.try_send(Single, 0).unwrap();
+    let Sub {
+      id: dead_id,
+      tx: dead_tx,
+      rx: dead_rx,
+    } = dead;
+    let sender = {
+      let broadcast = broadcast.clone();
+      thread::spawn(move || broadcast.send_blocking(Single, 7))
+    };
+    let dropper = thread::spawn(move || drop(dead_rx));
+    let sent = sender.join().unwrap();
+    dropper.join().unwrap();
+
+    assert_eq!(sent, Ok(()), "a subscriber that died refused the send");
+    let snapshot = alive.tx.snapshot();
+    assert_eq!(
+      (snapshot.queued(Single), snapshot.reserved(Single)),
+      (1, 0),
+      "the survivor's unit is its item's room"
+    );
+    assert_eq!(take(&alive.rx), Some(7));
+    assert_eq!(
+      (broadcast.take_departed(), broadcast.take_departed()),
+      (Some(dead_id), None),
+      "the dead subscriber's departure is named once"
+    );
+    assert_eq!(broadcast.subscriber_count(), 1);
+    assert_eq!(
+      broadcast.waiting(),
+      0,
+      "a send that ended kept its place in the list of waiting sends"
+    );
+    drop(dead_tx);
   });
 }
