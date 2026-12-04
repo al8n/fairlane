@@ -72,11 +72,30 @@ const SLOTS_INLINE: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubscriberId(u64);
 
+/// Takes the next id of `counter`, or none where the counter is spent. A spent counter stays
+/// spent: it never wraps onto an id that it gave before.
+pub(super) fn take_id(counter: &core::sync::atomic::AtomicU64) -> Option<SubscriberId> {
+  use core::sync::atomic::Ordering::Relaxed;
+
+  counter
+    .fetch_update(Relaxed, Relaxed, |next| next.checked_add(1))
+    .ok()
+    .map(SubscriberId)
+}
+
 /// A fresh id. One counter serves every broadcast of the process, so an id of one broadcast is no
-/// subscriber of another. A plain std atomic: it is part of no model.
+/// subscriber of another, and no id is given twice. A plain std atomic: it is part of no model.
+///
+/// # Panics
+///
+/// Where the process has spent its ids, 2^64 − 1 of them, as std's `ThreadId` does. So it is
+/// called with no lock held.
 fn next_id() -> SubscriberId {
   static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-  SubscriberId(NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed))
+  let Some(id) = take_id(&NEXT) else {
+    panic!("fairlane: the process has spent every subscriber id");
+  };
+  id
 }
 
 /// A fan-out: an item sent through it is committed to every subscriber that is alive, or to none.
@@ -397,11 +416,19 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   ///
   /// [`AlreadySubscribed`] where the channel is a subscriber already, whichever of its senders is
   /// given: it carries the id the channel has, and hands the sender back. Nothing is changed.
+  ///
+  /// # Panics
+  ///
+  /// Where the process has given every subscriber id it has, 2^64 − 1 of them: no id is given
+  /// twice. The panic is raised before anything is changed.
   pub fn subscribe(
     &self,
     sender: Sender<T, L, Y>,
   ) -> Result<SubscriberId, AlreadySubscribed<T, L, Y>> {
     let shared = &*self.shared;
+    // Taken before the lock: where the ids are spent this panics, and no panic is raised under
+    // the lock. An id taken for a channel that is then refused is never used.
+    let fresh = next_id();
     let (answer, old) = {
       let mut subscribers = lock(&shared.subscribers);
       let present = subscribers
@@ -413,15 +440,14 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
         // A refusal changes nothing. The sender is handed back once the lock is let go.
         Some(id) => (Err(AlreadySubscribed::new(id, sender)), None),
         None => {
-          let id = next_id();
           let entry = Arc::new(Subscriber {
-            id,
+            id: fresh,
             sender,
             left: AtomicBool::new(false),
           });
           let next = joined(&subscribers.list, entry);
           shared.count.fetch_add(1, Ordering::Relaxed);
-          (Ok(id), Some(subscribers.install(shared, next)))
+          (Ok(fresh), Some(subscribers.install(shared, next)))
         }
       }
     };
