@@ -17,7 +17,10 @@ use std::{
   },
 };
 
-use super::{NoSubscribers, SendError, SubscriberId, TryReserveError, shared::OwnedReserve};
+use super::{
+  NoSubscribers, SendError, SubscriberId, TryReserveError,
+  shared::{OwnedReserve, take_id},
+};
 use crate::{
   Broadcast, Closed, DefaultPolicy, Ended, LaneOptions, LaneView, Options, Policy, Receiver,
   Sender, Single, Strict, bounded, channel_with,
@@ -1884,6 +1887,23 @@ fn an_id_of_another_broadcast_names_nobody_here() {
     (first.subscriber_count(), second.subscriber_count()),
     (1, 1)
   );
+}
+
+/// A subscriber's id is given once. Two steps of a counter give two ids. A counter gives its last
+/// id, and then none, however often it is asked: it never wraps onto an id that it gave before.
+#[test]
+fn a_subscriber_id_is_given_once() {
+  use core::sync::atomic::AtomicU64;
+
+  let counter = AtomicU64::new(0);
+  let first = take_id(&counter);
+  let second = take_id(&counter);
+  assert!(first.is_some() && second.is_some());
+  assert_ne!(first, second, "two steps give two ids");
+  let counter = AtomicU64::new(u64::MAX - 1);
+  assert!(take_id(&counter).is_some(), "the last id is given");
+  assert_eq!(take_id(&counter), None, "a spent counter gives no id");
+  assert_eq!(take_id(&counter), None, "and it stays spent");
 }
 
 /// F-26: a commit pairs each subscriber with its own stamp. Two subscribers of three lanes, each
