@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+index 9f32fd2..8eded72 100644
+--- a/fairlane/src/channel.rs
++++ b/fairlane/src/channel.rs
+@@ -565,7 +565,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+     }
+     Shut {
+       index,
+-      sealed,
++      sealed: true,
+       last,
+       #[cfg(debug_assertions)]
+       channel: self.address(),

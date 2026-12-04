@@ -4,6 +4,10 @@
 //!
 //! Beside them, the laws of the two values a sink holds, an owned wait and a unit: each leaves its
 //! line or gives its room back as a dropped reserve or permit does, once.
+//!
+//! And the law of a commit that is refused: its unit goes back once, and where it closes its lane,
+//! the lane's waiters are woken. Beside it, the laws of the forms that answer their wakers and run
+//! none: the lane's leave, and the push with its settle.
 
 use core::{
   panic::AssertUnwindSafe,
@@ -18,8 +22,10 @@ use crate::{
   lane::Lane,
   permit::Unit,
   remaining::free,
+  reserves::Wait,
   sender::OwnedWait,
   testing::{Faults, Three},
+  wake::{Spare, Wakes},
 };
 
 /// A lane whose `index` answers from a switch: it passes the round trip at construction and
@@ -664,4 +670,322 @@ fn a_unit_goes_back_exactly_once_or_becomes_an_items_room() {
     drop(unit);
     assert_eq!(raw(rx.shared(), 0), 1, "the unit went back");
   }
+}
+
+/// P-1: a refused commit gives its unit back once. (a) A permit sent after the channel closed hands
+/// its item back, and the lane's raw room reads its capacity, not one more. (b) A lane whose
+/// positions are spent, with both its units out in two permits, a reserve in its line and a
+/// receive in its line. The first send finds the positions spent, and closes the lane: it hands
+/// its item back, its unit goes back once, and the reserve and the receive are woken, to read
+/// `Closed` and `Ended`. The second send finds the lane closed by the first: it hands its item
+/// back, and its unit goes back once.
+#[test]
+fn a_refused_commit_gives_its_unit_back_once() {
+  use crate::ring::LAST;
+
+  {
+    let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+    let permit = tx.try_reserve(Single).unwrap();
+    assert!(tx.close());
+    assert_eq!(permit.send(7), Err(SendError(7)));
+    assert_eq!(raw(tx.shared(), 0), 1, "the unit went back once");
+  }
+  {
+    let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+    tx.shared().lane_at(0).ring.skip_to(LAST + 1);
+    let first = tx.try_reserve(Single).unwrap();
+    let second = tx.try_reserve(Single).unwrap();
+    let (reserve_probe, reserve_waker) = Probe::new();
+    let mut reserve = tx.reserve(Single);
+    assert!(
+      poll_with(&mut reserve, &reserve_waker).is_pending(),
+      "the reserve joins its line"
+    );
+    let (receive_probe, receive_waker) = Probe::new();
+    let mut receive = rx.recv();
+    assert!(
+      poll_with(&mut receive, &receive_waker).is_pending(),
+      "the receive joins its line"
+    );
+
+    assert_eq!(first.send(1), Err(SendError(1)));
+    assert_eq!(raw(tx.shared(), 0), 1, "the first unit went back once");
+    assert!(
+      reserve_probe.take(),
+      "the send that closed the lane woke the reserve in its line"
+    );
+    assert!(
+      receive_probe.take(),
+      "the send that closed the lane woke the receive in its line"
+    );
+    assert!(matches!(
+      poll_with(&mut reserve, &reserve_waker),
+      Poll::Ready(Err(Closed))
+    ));
+    assert!(matches!(
+      poll_with(&mut receive, &receive_waker),
+      Poll::Ready(Err(Ended))
+    ));
+
+    assert_eq!(second.send(2), Err(SendError(2)));
+    assert_eq!(raw(tx.shared(), 0), 2, "the second unit went back once");
+  }
+}
+
+/// P-2: the lane's leave answers its wakers, and runs none. (a) A wait in line, whose waker's
+/// `drop` panics. The leave returns, and the wait is counted as waiting no more; the waker it
+/// answers is the wait's own, still alive, and its drop panics in the caller's hands. (b) Two
+/// waits in line, and a receive that grants the first. The first's leave passes the grant on: it
+/// answers the second's waker, and does not wake it. Run by the caller, the waker is woken, and
+/// the second is granted.
+#[test]
+fn the_lanes_leave_answers_its_wakers_and_runs_none() {
+  {
+    let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+    let _permit = tx.try_reserve(Single).unwrap();
+    let state = tx.shared().lane_at(0);
+    let faults = StdArc::new(Faults::default());
+    let faulty = faults.waker();
+    let mut wait = Wait::Start;
+    let mut spare = Spare::new();
+    assert!(
+      state
+        .poll_reserve(&mut wait, &faulty, &mut spare, tx.shared().address())
+        .is_pending(),
+      "the wait joins its line"
+    );
+    drop(spare);
+    assert_eq!(tx.snapshot().senders_waiting(Single), 1);
+
+    faults.drop_panics.store(true, SeqCst);
+    let left = catch_unwind(AssertUnwindSafe(|| state.leave_reserve(&mut wait)));
+    faults.drop_panics.store(false, SeqCst);
+    let Ok(left) = left else {
+      panic!("the lane's leave ran a waker: its drop unwound out of the leave");
+    };
+    assert_eq!(
+      tx.snapshot().senders_waiting(Single),
+      0,
+      "the wait left its line"
+    );
+    assert!(left.granted.is_none(), "it held no grant to pass on");
+    let Some(stored) = left.stored else {
+      panic!("the leave answers the waker its place held");
+    };
+    stored.wake_by_ref();
+    assert_eq!(
+      faults.wakes.load(SeqCst),
+      1,
+      "the waker is the wait's own, still alive"
+    );
+    faults.drop_panics.store(true, SeqCst);
+    let dropped = catch_unwind(AssertUnwindSafe(move || drop(stored)));
+    faults.drop_panics.store(false, SeqCst);
+    assert!(dropped.is_err(), "its drop panics in the caller's hands");
+  }
+  {
+    let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+    tx.try_send(Single, 0).unwrap();
+    let state = tx.shared().lane_at(0);
+    let (_, first_waker) = Probe::new();
+    let mut first = Wait::Start;
+    let mut spare = Spare::new();
+    assert!(
+      state
+        .poll_reserve(&mut first, &first_waker, &mut spare, tx.shared().address())
+        .is_pending(),
+      "the first wait joins its line"
+    );
+    drop(spare);
+    let (second_probe, second_waker) = Probe::new();
+    let mut second = tx.reserve(Single);
+    assert!(
+      poll_with(&mut second, &second_waker).is_pending(),
+      "a reserve joins behind it"
+    );
+    assert!(
+      rx.try_recv().unwrap().is_some(),
+      "a receive grants the first wait"
+    );
+
+    let left = state.leave_reserve(&mut first);
+    assert!(
+      left.stored.is_none(),
+      "the grant took the first wait's waker out"
+    );
+    assert!(
+      left.granted.is_some(),
+      "the leave answers the waker of the reserve its grant passed to"
+    );
+    assert!(!second_probe.take(), "and does not wake it");
+    let mut wakes = Wakes::new();
+    left.run(&mut wakes);
+    wakes.finish();
+    assert!(
+      second_probe.take(),
+      "run by the caller, the waker is the second reserve's"
+    );
+    assert!(
+      matches!(poll_with(&mut second, &second_waker), Poll::Ready(Ok(_))),
+      "the grant is the second reserve's"
+    );
+  }
+}
+
+/// P-3: a push and its settle answer their wakers, and run none. (a) A receive in line, a unit
+/// taken, and a `land`. The item is committed and the lane is not shut; the settle answers the
+/// receive's waker, which is woken only once the caller wakes it. (b) P-1 (b)'s lane, through
+/// `land`. The item comes back, the unit goes back once, and nobody in the lane's lines is woken.
+/// The settle answers what the lane it shut left owed, by the call that sealed its room and closed
+/// the channel's last lane; `dispatch_lane` then wakes the reserve and the receive.
+#[test]
+fn a_push_and_its_settle_answer_their_wakers_and_run_none() {
+  use crate::ring::LAST;
+
+  {
+    let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+    let shared = tx.shared();
+    let (probe, waker) = Probe::new();
+    let mut receive = rx.recv();
+    assert!(
+      poll_with(&mut receive, &waker).is_pending(),
+      "the receive joins its line"
+    );
+    shared.lane_at(0).try_reserve().unwrap();
+
+    let (verdict, settled) = shared.land(0, 7, shared.stamp(0));
+    assert_eq!(verdict, Ok(()));
+    assert!(!probe.take(), "the land wakes nobody: its caller does");
+    assert!(settled.shut.is_none(), "the lane is open");
+    let Some(notified) = settled.waker else {
+      panic!("the settle answers the waker of the receive it notified");
+    };
+    notified.wake();
+    assert!(probe.take(), "the waker is the receive's");
+    assert!(
+      matches!(poll_with(&mut receive, &waker), Poll::Ready(Ok(_))),
+      "the receive takes the item"
+    );
+    assert_eq!(raw(shared, 0), 2, "the item's room came back with it");
+  }
+  {
+    let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+    let shared = tx.shared();
+    let state = shared.lane_at(0);
+    state.ring.skip_to(LAST + 1);
+    state.try_reserve().unwrap();
+    state.try_reserve().unwrap();
+    let (reserve_probe, reserve_waker) = Probe::new();
+    let mut reserve = tx.reserve(Single);
+    assert!(
+      poll_with(&mut reserve, &reserve_waker).is_pending(),
+      "the reserve joins its line"
+    );
+    let (receive_probe, receive_waker) = Probe::new();
+    let mut receive = rx.recv();
+    assert!(
+      poll_with(&mut receive, &receive_waker).is_pending(),
+      "the receive joins its line"
+    );
+
+    let (verdict, settled) = shared.land(0, 1, shared.stamp(0));
+    assert_eq!(verdict, Err(1), "the item comes back");
+    assert_eq!(raw(shared, 0), 1, "the unit went back once");
+    assert!(
+      !reserve_probe.take(),
+      "the land wakes no reserve of the lane it shut: its caller does"
+    );
+    assert!(
+      !receive_probe.take(),
+      "the land wakes no receive of the lane it shut: its caller does"
+    );
+    assert!(
+      settled.waker.is_none(),
+      "a unit given back to a sealed room grants nobody"
+    );
+    let Some(shut) = settled.shut else {
+      panic!("the settle answers what the lane it shut left owed");
+    };
+    assert!(shut.sealed, "this call sealed the lane's room");
+    assert!(shut.last, "and the lane was the channel's last one open");
+    let mut wakes = Wakes::new();
+    shared.dispatch_lane(shut, &mut wakes);
+    wakes.finish();
+    assert!(
+      reserve_probe.take(),
+      "the dispatch woke the reserve in the lane's line"
+    );
+    assert!(
+      receive_probe.take(),
+      "the dispatch woke the receive in the lane's line"
+    );
+    assert!(matches!(
+      poll_with(&mut reserve, &reserve_waker),
+      Poll::Ready(Err(Closed))
+    ));
+    assert!(matches!(
+      poll_with(&mut receive, &receive_waker),
+      Poll::Ready(Err(Ended))
+    ));
+  }
+}
+
+/// P-3 (c): a shut lane's sealing reaches its caller. Both units are out on a lane whose positions
+/// are spent. The first `land` shuts the lane and seals its room, and this thread then stands as
+/// that closer, paused inside the reserve line's lock before it has delivered. The second unit's
+/// `land`, and the dispatch of what it answers, run on another thread. That call found the room
+/// sealed: it owes the line's reserves nothing, and takes no lock of the line. On real threads,
+/// under a timeout.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_land_on_a_lane_another_call_sealed_takes_no_lock_of_its_line() {
+  use std::{
+    thread,
+    time::{Duration, Instant},
+  };
+
+  use crate::ring::LAST;
+
+  let (tx, _rx) = bounded::<u32>(cap(2)).unwrap();
+  let shared = tx.shared();
+  let state = shared.lane_at(0);
+  state.ring.skip_to(LAST + 1);
+  state.try_reserve().unwrap();
+  state.try_reserve().unwrap();
+  let (verdict, settled) = shared.land(0, 1, shared.stamp(0));
+  assert_eq!(verdict, Err(1), "the first item comes back");
+  let Some(first) = settled.shut else {
+    panic!("the first land shut the lane");
+  };
+  let (verdict, waited) = thread::scope(|scope| {
+    // This thread is the closer that sealed: it has not let the line's lock go.
+    let held = state.reserves.hold();
+    let running = scope.spawn(|| {
+      let (verdict, settled) = shared.land(0, 2, shared.stamp(0));
+      let mut wakes = Wakes::new();
+      wakes.wake(settled.waker);
+      if let Some(shut) = settled.shut {
+        shared.dispatch_lane(shut, &mut wakes);
+      }
+      wakes.finish();
+      verdict
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !running.is_finished() && Instant::now() < deadline {
+      thread::sleep(Duration::from_millis(1));
+    }
+    let waited = !running.is_finished();
+    // Let go, so that a land that did wait can end, and the scope can join it.
+    drop(held);
+    (running.join().unwrap(), waited)
+  });
+  assert!(
+    !waited,
+    "a land on a lane that another call sealed waited for its reserve line's lock"
+  );
+  assert_eq!(verdict, Err(2), "the second item comes back");
+  assert_eq!(raw(shared, 0), 2, "both units went back, once each");
+  let mut wakes = Wakes::new();
+  shared.dispatch_lane(first, &mut wakes);
+  wakes.finish();
 }

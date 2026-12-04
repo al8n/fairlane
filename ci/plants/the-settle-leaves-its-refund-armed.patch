@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+index ed45538..8421a2a 100644
+--- a/fairlane/src/channel.rs
++++ b/fairlane/src/channel.rs
+@@ -516,7 +516,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+         (Ok(()), Settled { waker, shut: None })
+       }
+       Err(Refused::Closed(item)) => {
+-        let waker = refund.give_back();
++        let waker = refund.0.release();
+         (Err(item), Settled { waker, shut: None })
+       }
+       Err(Refused::Exhausted(item)) => {

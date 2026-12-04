@@ -148,10 +148,11 @@ impl Staged {
     }
   }
 
-  /// Wakes every waker kept, each under its own catch, and raises the first panic again once all
-  /// have run, unless the thread is already unwinding. It is empty again after.
-  pub(crate) fn wake(&mut self) {
-    let mut wakes = Wakes::new();
+  /// Wakes every waker kept through the caller's `wakes`, each under its own catch, and raises
+  /// nothing: a waker's panic is `wakes`'s to hold, and is raised where its holder finishes it. So
+  /// a caller with more to let go after its wakers raises their panic at its very end. It is empty
+  /// again after.
+  pub(crate) fn wake_into(&mut self, wakes: &mut Wakes) {
     for slot in &mut self.inline[..self.filled] {
       wakes.wake(slot.take());
     }
@@ -159,6 +160,13 @@ impl Staged {
     for waker in self.more.drain(..) {
       wakes.wake(Some(waker));
     }
+  }
+
+  /// Wakes every waker kept, each under its own catch, and raises the first panic again once all
+  /// have run, unless the thread is already unwinding. It is empty again after.
+  pub(crate) fn wake(&mut self) {
+    let mut wakes = Wakes::new();
+    self.wake_into(&mut wakes);
     wakes.finish();
   }
 }
@@ -215,3 +223,6 @@ impl Drop for Spare {
     wakes.finish();
   }
 }
+
+#[cfg(test)]
+mod tests;

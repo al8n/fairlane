@@ -82,3 +82,15 @@ a-sent-unit-keeps-its-drop-armed.patch sink::tests::a_sink_gives_its_unit_back_e
 poll-close-keeps-what-the-sink-holds.patch sink::tests::poll_close_settles_what_the_sink_holds
 the-sink-polls-its-wait-in-place.patch sink::tests::a_sink_that_unwinds_while_granted_holds_nothing
 a-sink-has-a-drop-of-its-own.patch sink::tests::a_sink_names_no_raw_door_of_the_channel
+the-settle-leaves-its-refund-armed.patch channel::tests::contracts::a_refused_commit_gives_its_unit_back_once
+a-spent-lanes-settle-leaves-its-refund-armed.patch channel::tests::contracts::a_refused_commit_gives_its_unit_back_once
+a-shut-lanes-wakes-are-dropped.patch channel::tests::contracts::a_refused_commit_gives_its_unit_back_once
+the-leave-runs-its-own-wakers.patch channel::tests::contracts::the_lanes_leave_answers_its_wakers_and_runs_none
+a-dropped-reserve-wakes-nobody.patch channel::tests::limit::a_reserve_granted_then_given_up_passes_its_grant_on_awaited
+land-runs-what-it-settled.patch channel::tests::contracts::a_push_and_its_settle_answer_their_wakers_and_run_none
+a-shut-lane-always-owes-its-reserves.patch channel::tests::contracts::a_land_on_a_lane_another_call_sealed_takes_no_lock_of_its_line
+wake-into-raises-at-once.patch wake::tests::wake_into_runs_every_waker_and_raises_nothing
+the-leave-wakes-the-reserve-its-grant-passed-to.patch channel::tests::contracts::the_lanes_leave_answers_its_wakers_and_runs_none
+land-dispatches-the-lane-it-shut.patch channel::tests::contracts::a_push_and_its_settle_answer_their_wakers_and_run_none
+the-commit-reads-its-stamp-before-its-guard.patch channel::tests::contracts::a_stamp_that_panics_gives_the_room_back
+the-stamp-is-read-without-asking-the-ring.patch channel::tests::contracts::a_send_after_the_close_calls_no_stamp

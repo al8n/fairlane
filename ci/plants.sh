@@ -3,17 +3,24 @@
 # Runs each plant of `ci/plants`: one deliberate defect, applied alone, and the one law it must
 # turn red.
 #
-#   ci/plants.sh [MANIFEST...]   by default ci/plants/manifest, then ci/plants/manifest-bench
+#   ci/plants.sh [MANIFEST...]   by default ci/plants/manifest, ci/plants/manifest-bench, then
+#                                ci/plants/manifest-loom
 #
 # Each line of a manifest names a patch of `ci/plants`, and the full path of one test. The lines of
 # `manifest` name unit tests of the `fairlane` crate, run with every feature but `loom`; the lines
 # of `manifest-bench` name tests of `fairlane-bench`'s `select` target, the laws of fairlane's
-# futures in `tokio::select!`. For each line the patch is applied to a clean tree, that one test is
-# run, and the patch is taken back out. The line passes only where
-# libtest printed `test <path> ... FAILED`: a law that never ran was not seen red. A patch that no
-# longer applies, or that does not compile, fails its line, and any failed line fails the run. A
-# plant that must turn two laws red stands on two lines. Blank lines and lines that start with `#`
-# are skipped.
+# futures in `tokio::select!`; the lines of `manifest-loom` name loom models of the `fairlane`
+# crate, run under `--cfg loom`, in release, as `loom.yml` runs its groups. For each line the patch
+# is applied to a clean tree, that one test is run, and the patch is taken back out. The line
+# passes only where libtest printed `test <path> ... FAILED`: a law that never ran was not seen
+# red. A patch that no longer applies, or that does not compile, fails its line, and any failed
+# line fails the run. A plant that must turn two laws red stands on two lines. Blank lines and
+# lines that start with `#` are skipped.
+#
+# A line of `manifest-loom` goes on after the model's path, to its end, with the panic that its
+# plant predicts, and passes only where the output holds that text too. loom fails a model for
+# more than its plant: one that runs past its branch limit is printed `FAILED` as well, and that
+# is not the plant's red.
 #
 # No warning is denied here: a plant may leave a name unused, and that must not keep its law from
 # running.
@@ -87,7 +94,7 @@ features=derive,either,futures-core,futures-sink,serde,test-util
 
 manifests=("$@")
 if [ "${#manifests[@]}" -eq 0 ]; then
-  manifests=(ci/plants/manifest ci/plants/manifest-bench)
+  manifests=(ci/plants/manifest ci/plants/manifest-bench ci/plants/manifest-loom)
 fi
 
 # Runs the one test `$2` of the manifest `$1`, with libtest's output on stdout.
@@ -95,6 +102,11 @@ run_law() {
   case "$1" in
     *manifest-bench)
       cargo test -p fairlane-bench --test select -- "$2" --exact --color never < /dev/null 2>&1
+      ;;
+    *manifest-loom)
+      RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 \
+        cargo test -p fairlane --features loom,test-util --release --lib \
+        -- "$2" --exact --color never < /dev/null 2>&1
       ;;
     *)
       cargo test -p fairlane --lib --features "$features" -- "$2" --exact --color never \
@@ -121,6 +133,20 @@ for manifest in "${manifests[@]}"; do
       '' | '#'*) continue ;;
     esac
     lines=$((lines + 1))
+    # A loom line goes on with the panic that its plant predicts: the rest of the line.
+    predicted=""
+    case "$manifest" in
+      *manifest-loom)
+        predicted=${rest:-}
+        rest=""
+        if [ -z "${test:-}" ] || [ -z "$predicted" ]; then
+          echo "::error::$manifest: \`$patch\` must be followed by one test path, and then" \
+            "by the panic its plant predicts"
+          failed=1
+          continue
+        fi
+        ;;
+    esac
     if [ -z "${test:-}" ] || [ -n "${rest:-}" ]; then
       echo "::error::$manifest: \`$patch\` must be followed by exactly one test path"
       failed=1
@@ -150,11 +176,15 @@ for manifest in "${manifests[@]}"; do
       echo "::error::$patch could not be taken back out"
       exit 1
     fi
-    if grep -qxF "test $test ... FAILED" <<<"$output"; then
-      echo "$patch: \`$test\` was seen red"
-    else
+    if ! grep -qxF "test $test ... FAILED" <<<"$output"; then
       echo "::error::$patch: libtest did not print \`test $test ... FAILED\` (cargo exited $status)"
       failed=1
+    elif [ -n "$predicted" ] && ! grep -qF -- "$predicted" <<<"$output"; then
+      echo "::error::$patch: \`$test\` failed, and not with the panic its line predicts:" \
+        "$predicted"
+      failed=1
+    else
+      echo "$patch: \`$test\` was seen red"
     fi
     echo "::endgroup::"
   done < "$manifest"

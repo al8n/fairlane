@@ -23,7 +23,7 @@ use crate::{
   sync::{self, Arc, Weak},
   until::{Door, Stage, Until},
   waiters::Key,
-  wake::Spare,
+  wake::{Spare, Wakes},
 };
 
 /// The sending half of a channel. Clones share the channel; the last one dropped closes it, and
@@ -1079,8 +1079,11 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for WeakSender<T, L, Y> {
 impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// Polls the reserve at `wait`, of lane `index`, to its verdict. Wakers it no longer needs go to
   /// `spare`, which the caller drops once it owns the verdict.
+  ///
+  /// A caller outside this module keeps the wait itself, and leaves its line through the lane's
+  /// own leave, which answers its wakers.
   #[inline]
-  fn poll_reserve(
+  pub(crate) fn poll_reserve(
     &self,
     index: usize,
     wait: &mut Wait,
@@ -1092,10 +1095,17 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       .poll_reserve(wait, cx.waker(), spare, self.address())
   }
 
-  /// A reserve dropped: one that waits leaves the line, passing on a grant it holds.
+  /// A reserve dropped: one that waits leaves the line, passing on a grant it holds. The lane's
+  /// leave answers its wakers and runs none, so they run here, after it: the waker the place held
+  /// is dropped, then the reserve the grant passed to is woken.
+  ///
+  /// It is this module's alone, for its three drops, which have no other state to change first.
   #[inline]
   fn leave_reserve(&self, index: usize, wait: &mut Wait) {
-    self.lane_at(index).leave_reserve(wait);
+    let left = self.lane_at(index).leave_reserve(wait);
+    let mut wakes = Wakes::new();
+    left.run(&mut wakes);
+    wakes.finish();
   }
 }
 

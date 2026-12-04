@@ -17,7 +17,7 @@ use crate::{
   policy::{DefaultPolicy, Policy},
   receiver::Receiver,
   remaining::{Refusal, Remaining, Sealed, free},
-  reserves::{Reserves, Wait},
+  reserves::{Left, Reserves, Wait},
   ring::{Refused, Ring},
   sender::Sender,
   snapshot::{Reading, Snapshot},
@@ -152,10 +152,12 @@ impl<T, S> LaneState<T, S> {
     self.reserves.release(&self.remaining)
   }
 
-  /// A reserve dropped: one that waits leaves the line, passing on a grant it holds.
+  /// A reserve dropped: one that waits leaves the line, passing on a grant it holds. It runs no
+  /// waker: it answers the waker its place held and the waker of the reserve its grant passed to,
+  /// for the caller to run once its own state changes are done.
   #[inline]
-  pub(crate) fn leave_reserve(&self, wait: &mut Wait) {
-    self.reserves.leave(&self.remaining, wait);
+  pub(crate) fn leave_reserve(&self, wait: &mut Wait) -> Left {
+    self.reserves.leave(&self.remaining, wait)
   }
 }
 
@@ -219,15 +221,69 @@ impl<T, S: Copy> LaneState<T, S> {
   }
 }
 
-/// A permit's unit while its commit runs: given back when dropped, as on a refused push or an
-/// unwind out of the policy's `stamp`, and forgotten once the push claims its position, where the
-/// unit becomes the item's room.
+/// A permit's unit while its commit runs. Dropped, as on an unwind out of the policy's `stamp`, it
+/// gives the unit back, and wakes the reserve the unit is granted to.
+///
+/// A settle takes it by value instead, and consumes it by one of its two forms. So no path of a
+/// settle has an armed guard beside a give-back, which would be one unit given back twice, and a
+/// lane over its capacity.
 struct Refund<'a, T, S>(&'a LaneState<T, S>);
+
+impl<T, S> Refund<'_, T, S> {
+  /// The push claimed its position: the unit is the item's room now, and nothing goes back.
+  #[inline]
+  fn spend(self) {
+    mem::forget(self);
+  }
+
+  /// The push was refused: the one give-back. The guard is disarmed first, and the unit released
+  /// only then, so that not even an unwind out of the release finds the guard armed. Answers the
+  /// waker of a reserve the unit was granted to, for the caller to wake.
+  #[inline]
+  #[must_use = "the granted reserve's waker is to be woken"]
+  fn give_back(self) -> Option<Waker> {
+    let state = self.0;
+    mem::forget(self);
+    state.release()
+  }
+}
 
 impl<T, S> Drop for Refund<'_, T, S> {
   fn drop(&mut self) {
     wake(self.0.release());
   }
+}
+
+/// What a settle leaves its caller to run, once the caller's own state changes are done. No waker
+/// ran in the settle.
+#[must_use = "the waker is to be woken, and a shut lane's wakes dispatched"]
+pub(crate) struct Settled {
+  /// The waker of the receive the landing notified, or of a reserve the give-back granted: to be
+  /// woken.
+  pub(crate) waker: Option<Waker>,
+  /// What the lane left owed, where the settle shut it, its positions spent: to be dispatched.
+  pub(crate) shut: Option<Shut>,
+}
+
+/// What the close of one lane left owed: the lane, whether this call sealed its room, and whether
+/// it read every lane closed and ran the channel's `finish`. [`Shared::dispatch_lane`] delivers
+/// it.
+#[must_use = "a shut lane's wakes are to be dispatched"]
+pub(crate) struct Shut {
+  index: usize,
+  /// This call sealed the lane's room, so it owes the wakes of the reserves in the lane's line. A
+  /// call that found the room sealed owes none, and takes no lock of that line.
+  sealed: bool,
+  /// This call read every lane closed, and ran `finish`: it owes the `closed()` futures their
+  /// wakes. Two calls can both read it, where one marks its lane and another marks the last lane
+  /// before the first looks. Each then runs `finish`, which changes nothing a second time, and
+  /// each delivers the wakes it finds owed.
+  last: bool,
+  /// The channel that shut the lane, checked in debug builds where the token is dispatched. A
+  /// token dispatched on another channel would wake that channel's lines, and leave its own
+  /// lane's waiters asleep.
+  #[cfg(debug_assertions)]
+  channel: usize,
 }
 
 pub(crate) struct Shared<T, L: Lane, Y: Policy<L>> {
@@ -366,49 +422,140 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     &self.policy
   }
 
+  /// The stamp a commit to lane `index` takes: the policy's, where the lane's ring takes stamps
+  /// and its positions are open, and none where a push now would take none. It is a commit's one
+  /// call into the policy, which is the caller's code and may panic: a commit makes it before its
+  /// push, with the item still its own.
+  #[inline]
+  pub(crate) fn stamp(&self, index: usize) -> Option<Y::Stamp> {
+    self
+      .lane_at(index)
+      .ring
+      .takes_stamp()
+      .then(|| self.policy.stamp())
+  }
+
   /// Commits `item` through a permit of lane `index`, or hands it back where the lane closed after
   /// the permit was granted, or has spent its positions; the permit's room is let go then, and
   /// also where the policy's `stamp` unwinds before the commit.
+  ///
+  /// It is the commit's halves in their order: the refund guard, the stamp, the push and the
+  /// settle, and then the wakers the settle answered, once every state change is made. Where the
+  /// lane has spent its positions, the settle shuts it and gives the unit back, and the wakes this
+  /// commit delivers come after both. A wake is delivered by the thread that took it from its
+  /// waiter's place, so a concurrent close may wake one of the lane's waiters before the unit has
+  /// gone back.
   pub(crate) fn commit(&self, index: usize, item: T) -> Result<(), T> {
-    let state = self.lane_at(index);
     // Declared after `item`, so that an unwind out of `stamp` gives the room back, and grants it,
     // before the item is dropped, as a refund after a commit does.
-    let refund = Refund(state);
-    // Taken here, before the item moves into the push, for the same reason. The push calls its
-    // closure only where this found the ring taking stamps, so its fallback never runs.
-    let stamp = state.ring.takes_stamp().then(|| self.policy.stamp());
-    match state
-      .ring
-      .push(item, move || stamp.unwrap_or_else(|| self.policy.stamp()))
-    {
+    let refund = Refund(self.lane_at(index));
+    // Read here, before the item moves into the push, for the same reason.
+    let stamp = self.stamp(index);
+    let pushed = self.push(index, item, stamp);
+    let (verdict, Settled { waker, shut }) = self.settle(index, refund, pushed);
+    match shut {
+      // The landing, and a refusal by a closed lane: no `Wakes` is made where there is no waker.
+      None => wake(waker),
+      Some(shut) => {
+        let mut wakes = Wakes::new();
+        wakes.wake(waker);
+        self.dispatch_lane(shut, &mut wakes);
+        wakes.finish();
+      }
+    }
+    verdict
+  }
+
+  /// The push and the settle of one unit that the caller holds in lane `index`, with the stamp it
+  /// read through [`stamp`](Self::stamp): a commit for a caller that runs the wakers itself, after
+  /// state changes of its own. The item is committed, or handed back where the lane is closed or
+  /// has spent its positions, and the unit is then given back, once. No user code and no waker
+  /// runs here: what the settle left to run is answered.
+  ///
+  /// The unit is the commit's from the call on, and the refund guard is made here: no caller
+  /// holds a value whose drop gives a unit back with a waker run inside. [`commit`](Self::commit)
+  /// is this with the stamp read under the guard, and the wakers run; beside it, only the laws
+  /// call this yet.
+  #[cfg_attr(not(test), allow(dead_code))]
+  pub(crate) fn land(
+    &self,
+    index: usize,
+    item: T,
+    stamp: Option<Y::Stamp>,
+  ) -> (Result<(), T>, Settled) {
+    let refund = Refund(self.lane_at(index));
+    let pushed = self.push(index, item, stamp);
+    self.settle(index, refund, pushed)
+  }
+
+  /// The push half of a commit: `item` at the next position of lane `index`, with the stamp in
+  /// hand. It runs no user code, takes no lock and allocates nothing.
+  ///
+  /// The ring calls for a stamp only where [`stamp`](Self::stamp) read one: `takes_stamp` answered
+  /// `true` then, and a push that comes after an answer of `false` takes none. So the closure
+  /// answers the stamp in hand, and has no path into the policy.
+  #[inline]
+  fn push(&self, index: usize, item: T, stamp: Option<Y::Stamp>) -> Result<u64, Refused<T>> {
+    self.lane_at(index).ring.push(item, move || {
+      stamp.expect("a ring takes a stamp only where its commit read one")
+    })
+  }
+
+  /// The settle half of a commit: what a push's verdict owes its lane, as state changes only. It
+  /// runs no waker, and answers each for its caller to run. It consumes the refund guard, by
+  /// exactly one of three paths:
+  ///
+  /// - **the push landed:** the guard is spent, since the unit is the item's room now, and the
+  ///   lane's notice is given;
+  /// - **refused, the lane is closed:** the one give-back, which lands on a sealed room and grants
+  ///   nobody;
+  /// - **refused, the positions are spent:** the lane is shut first, so that the unit lands on a
+  ///   closed lane and grants nobody, and then given back, once. The shut lane's token is
+  ///   answered.
+  #[inline]
+  fn settle(
+    &self,
+    index: usize,
+    refund: Refund<'_, T, Y::Stamp>,
+    pushed: Result<u64, Refused<T>>,
+  ) -> (Result<(), T>, Settled) {
+    match pushed {
       Ok(_) => {
-        // The unit is the item's room now, and the receiver's waker runs after this.
-        mem::forget(refund);
-        wake(self.notify(index));
-        Ok(())
+        refund.spend();
+        let waker = self.notify(index);
+        (Ok(()), Settled { waker, shut: None })
       }
       Err(Refused::Closed(item)) => {
-        drop(refund);
-        Err(item)
+        let waker = refund.give_back();
+        (Err(item), Settled { waker, shut: None })
       }
       Err(Refused::Exhausted(item)) => {
-        // Closed before the refund, so that the room lands on a closed lane and grants nobody.
-        self.close_lane(index);
-        drop(refund);
-        Err(item)
+        let shut = self.shut_lane(index);
+        let waker = refund.give_back();
+        (
+          Err(item),
+          Settled {
+            waker,
+            shut: Some(shut),
+          },
+        )
       }
     }
   }
 
-  /// Closes lane `index` alone, its ring's positions spent: its room, its ring's mark, the reserves
-  /// in its line and the receivers in its line, as a close does each lane. The push that found
-  /// the positions spent marked nothing, so the lane closes here, its room sealed first. Every
-  /// push that finds the lane so runs it, so the lane's waiters never wait on the thread that
-  /// spent its last position.
+  /// Every state change of the close of lane `index` alone, its ring's positions spent: its room
+  /// sealed, its ring marked and the receivers in its line notified, as a close does each lane. No
+  /// waker runs: each wake is left owed in its waiter's place, and the token answers what this
+  /// call owes, for [`dispatch_lane`](Self::dispatch_lane).
   ///
-  /// The channel stays open, unless this lane was the last one open: a channel is closed once
-  /// every lane is, so the call that closes the last one finishes the channel's close too.
-  fn close_lane(&self, index: usize) {
+  /// The push that found the positions spent marked nothing, so the lane closes here, its room
+  /// sealed first. Every push that finds the lane so runs it, so the lane's waiters never wait on
+  /// the thread that spent its last position.
+  ///
+  /// The channel stays open, unless every lane is closed by then: a channel is closed once every
+  /// lane is, so a call that reads them all closed finishes the channel's close too, and owes the
+  /// `closed()` futures their wakes.
+  fn shut_lane(&self, index: usize) -> Shut {
     let state = self.lane_at(index);
     let sealed = state.close();
     state.arrivals.close();
@@ -416,17 +563,38 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     if last {
       self.finish();
     }
-    let mut wakes = Wakes::new();
+    Shut {
+      index,
+      sealed,
+      last,
+      #[cfg(debug_assertions)]
+      channel: self.address(),
+    }
+  }
+
+  /// Wakes every waiter the close of one lane left owed: the reserves in its line, where the
+  /// token's call sealed the lane's room; the receivers in its line; and the `closed()` futures,
+  /// where that call ran the channel's `finish`. Each chunk of wakers is taken out under its
+  /// line's lock, and woken after it, through the caller's `wakes`.
+  pub(crate) fn dispatch_lane(&self, shut: Shut, wakes: &mut Wakes) {
+    // Under no lock: the token is checked before any line is touched.
+    #[cfg(debug_assertions)]
+    debug_assert_eq!(
+      shut.channel,
+      self.address(),
+      "a shut lane's token is dispatched by the channel that shut the lane"
+    );
+    let state = self.lane_at(shut.index);
     // The reserves' wakes are the sealing call's: another push that found the lane spent, or a
-    // close of the channel, may have sealed it first, and delivers them.
-    if sealed {
-      state.reserves.dispatch(&mut wakes);
+    // close of the channel, may have sealed it first, and delivers them. Their line's lock is not
+    // taken here then.
+    if shut.sealed {
+      state.reserves.dispatch(wakes);
     }
-    state.arrivals.dispatch(&mut wakes);
-    if last {
-      waiters::dispatch(&self.closers, &mut wakes);
+    state.arrivals.dispatch(wakes);
+    if shut.last {
+      waiters::dispatch(&self.closers, wakes);
     }
-    wakes.finish();
   }
 
   /// Gives lane `index`'s notice to the oldest receive in its line that holds none, and answers
