@@ -17,11 +17,15 @@
 //!   lets the lock go.
 //! - **A change's wakes run right after its lock,** each under its own catch, before any of the
 //!   caller's code that the same call runs next.
-//! - **A send's subscribers are the entries of its snapshot:** a list, and the version it was
-//!   taken at. The send reserves in them in the list's order, and holds one unit of its lane in
-//!   each entry before its place in the walk, and none elsewhere. So what it holds lies below the
-//!   channel it waits in, whatever the present list is, and two fan-outs that share subscribers
-//!   never each hold what the other waits for.
+//! - **The set's version is the present list's address,** and no count: nothing in it can wrap. A
+//!   send compares it with the address of its own snapshot, which it keeps alive. No other list
+//!   is at that address meanwhile, and a list that was replaced is never installed again. So the
+//!   two are equal only while the send's snapshot is the present list.
+//! - **A send's subscribers are the entries of its snapshot:** a list, which it keeps alive. The
+//!   send reserves in them in the list's order, and holds one unit of its lane in each entry
+//!   before its place in the walk, and none elsewhere. So what it holds lies below the channel it
+//!   waits in, whatever the present list is, and two fan-outs that share subscribers never each
+//!   hold what the other waits for.
 //! - **One record holds what a send took,** and the record's drop is the one give-back of all of
 //!   it: a reserve, a permit and a commit are that record, and add no drop of their own.
 //! - **A step has one order:** every state change first, with no waker run and none of the
@@ -50,7 +54,7 @@ use crate::{
   policy::{DefaultPolicy, Policy},
   reserves::Wait,
   sender::Sender,
-  sync::{self, Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering, lock},
+  sync::{self, Arc, AtomicBool, AtomicUsize, Mutex, Ordering, lock},
   waiters::{Key, Waiters},
   wake::{Spare, Staged, Wakes},
 };
@@ -211,8 +215,9 @@ type List<T, L, Y> = Arc<[Entry<T, L, Y>]>;
 struct Shared<T, L: Lane, Y: Policy<L>> {
   /// The fan-out's one lock.
   subscribers: Mutex<Subscribers<T, L, Y>>,
-  /// Moved under the lock whenever the list is replaced, and read without it.
-  version: AtomicU64,
+  /// The set's version: the address of the present list ([`version_of`]). Moved under the lock
+  /// whenever the list is replaced, and read without it.
+  version: AtomicUsize,
   /// The present subscribers: `subscriber_count`.
   count: AtomicUsize,
   /// The departures nobody has taken yet: `take_departed`'s first read. Moved under the lock.
@@ -249,6 +254,17 @@ impl<T, L: Lane, Y: Policy<L>> Subscriber<T, L, Y> {
   }
 }
 
+/// The version of the set that `list` is: the list's address, which nothing is read through.
+///
+/// A list that is alive shares its address with no other. Every change of the set installs a
+/// list made while the one it replaces was alive, and installs no list a second time. So the
+/// set's version is equal to the address of a list that someone holds only while that list is
+/// the present one, however many changes come between.
+#[inline]
+fn version_of<T, L: Lane, Y: Policy<L>>(list: &List<T, L, Y>) -> usize {
+  Arc::as_ptr(list).cast::<()>().addr()
+}
+
 /// `list` with `entry` at its address's place: built by one insertion, so nothing is sorted.
 fn joined<T, L: Lane, Y: Policy<L>>(
   list: &[Entry<T, L, Y>],
@@ -281,9 +297,14 @@ impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
   /// Installs `next` as the list, moves the version and notifies every send that waits: the last
   /// steps of a change, in the hold of the lock that checked it and built `next`. Answers the old
   /// list, for the caller to drop once the lock is let go.
+  ///
+  /// `next` is a list made in this hold, with the list it replaces still alive: the version moves
+  /// to a value that no send's snapshot has.
   fn install(&mut self, shared: &Shared<T, L, Y>, next: List<T, L, Y>) -> List<T, L, Y> {
     let old = mem::replace(&mut self.list, next);
-    shared.version.fetch_add(1, Ordering::SeqCst);
+    shared
+      .version
+      .store(version_of(&self.list), Ordering::SeqCst);
     self.waiting.notify_all();
     old
   }
@@ -312,13 +333,15 @@ impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
 
 impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   fn new() -> Self {
+    let list: List<T, L, Y> = sync::arc_slice(Vec::new());
+    let version = AtomicUsize::new(version_of(&list));
     Self {
       subscribers: Mutex::new(Subscribers {
-        list: sync::arc_slice(Vec::new()),
+        list,
         departed: VecDeque::new(),
         waiting: Waiters::new(),
       }),
-      version: AtomicU64::new(0),
+      version,
       count: AtomicUsize::new(0),
       recorded: AtomicUsize::new(0),
     }
@@ -596,8 +619,8 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Broadcast<T, L, Y> {
 }
 
 /// The entries of a snapshot, and none where no snapshot was taken yet.
-fn entries<T, L: Lane, Y: Policy<L>>(snapshot: &Option<(List<T, L, Y>, u64)>) -> &[Entry<T, L, Y>] {
-  let Some((list, _)) = snapshot else {
+fn entries<T, L: Lane, Y: Policy<L>>(snapshot: &Option<List<T, L, Y>>) -> &[Entry<T, L, Y>] {
+  let Some(list) = snapshot else {
     return &[];
   };
   list
@@ -629,9 +652,9 @@ struct Record<T, L: Lane, Y: Policy<L>> {
   index: usize,
   /// The lane as the caller named it, for the permit's `lane`.
   lane: L,
-  /// The send's subscribers: a list, and the version it was taken at. `None` until the first
-  /// poll, where the send begins.
-  snapshot: Option<(List<T, L, Y>, u64)>,
+  /// The send's subscribers: a list, which the record keeps alive, so that the set's version
+  /// can be compared with its address. `None` until the first poll, where the send begins.
+  snapshot: Option<List<T, L, Y>>,
   /// The send holds one unit of its lane in each entry of `from..held`, and none elsewhere. A
   /// reserve counts `held` up from the front, one for each unit it takes. A commit counts `from`
   /// up, one for each unit it takes over: that unit is the push's from then on.
@@ -660,10 +683,10 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
     }
   }
 
-  /// Whether the send's snapshot was taken at `version`: false too where it has not begun.
+  /// Whether the send's snapshot is the list of `version`: false too where it has not begun.
   #[inline]
-  fn taken_at(&self, version: u64) -> bool {
-    matches!(&self.snapshot, Some((_, taken)) if *taken == version)
+  fn taken_at(&self, version: usize) -> bool {
+    matches!(&self.snapshot, Some(list) if version_of(list) == version)
   }
 
   /// A reserve's poll: the walk over the send's subscribers, in the list's order, to one unit in
@@ -773,10 +796,10 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
   /// of them. A send in the list of waiting sends leaves the list in the hold of the lock that
   /// reads the version.
   fn granted(&mut self) -> bool {
-    let Some((_, version)) = &self.snapshot else {
+    let Some(list) = &self.snapshot else {
       return false;
     };
-    let version = *version;
+    let version = version_of(list);
     let Some(key) = self.listed.take() else {
       return self.shared.version.load(Ordering::SeqCst) == version;
     };
@@ -803,10 +826,10 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
   /// version, and one that comes after it finds the send in the list. And a place that a change
   /// has notified is never brought up to date: every notice comes with a move of the version.
   fn listen(&mut self, waker: &Waker) -> bool {
-    let Some((_, version)) = &self.snapshot else {
+    let Some(list) = &self.snapshot else {
       return false;
     };
-    let version = *version;
+    let version = version_of(list);
     let shared = &*self.shared;
     let mut wakes = Wakes::new();
     // A clone is user code, so it is made with the lock let go. A send that is not in the list
@@ -870,8 +893,9 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
     let (from, held) = (self.from, self.held);
 
     // State, under the lock: the send leaves the list of waiting sends; the mark, where there is
-    // one, with the list made without the subscriber; and the present list with its version.
-    let (present, version, stored, replaced) = {
+    // one, with the list made without the subscriber; and the present list, whose address is
+    // the version in this hold.
+    let (present, stored, replaced) = {
       let mut subscribers = lock(&shared.subscribers);
       let stored = match self.listed.take() {
         Some(key) => subscribers.waiting.remove(key).1,
@@ -888,12 +912,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
       } else {
         None
       };
-      (
-        subscribers.list.clone(),
-        shared.version.load(Ordering::SeqCst),
-        stored,
-        replaced,
-      )
+      (subscribers.list.clone(), stored, replaced)
     };
 
     // State, by the old record: what the send keeps, what goes back, and its place in line.
@@ -934,7 +953,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
     }
 
     // The record switches.
-    let old = self.snapshot.replace((present, version));
+    let old = self.snapshot.replace(present);
     self.from = 0;
     self.held = keep;
 
@@ -1073,7 +1092,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
 /// snapshot is let go after them, and the first panic is raised last.
 impl<T, L: Lane, Y: Policy<L>> Drop for Record<T, L, Y> {
   fn drop(&mut self) {
-    let Some((list, _)) = self.snapshot.take() else {
+    let Some(list) = self.snapshot.take() else {
       // The send never began: it holds nothing.
       return;
     };
