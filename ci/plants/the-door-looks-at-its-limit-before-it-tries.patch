@@ -1,12 +1,12 @@
 diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
-index e215eba..bcd867d 100644
+index 8a1a183..f061e1b 100644
 --- a/fairlane/src/sender.rs
 +++ b/fairlane/src/sender.rs
-@@ -913,6 +913,7 @@ impl<'a, T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for ReserveUntil<'a
+@@ -1375,6 +1375,7 @@ impl<'a, T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for ReserveUntil<'a
        // The first poll: the `try_` door, then the limit, and only then the wait, which joins the
        // line.
        Stage::Start(_) => {
-+        let _ = Pin::new(&mut this.limit).poll(cx);
++        let _ = this.limit.poll_done(cx);
          if let Some(answer) = this.try_once() {
            return Poll::Ready(answer);
          }

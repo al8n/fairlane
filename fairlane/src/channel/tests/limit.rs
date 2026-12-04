@@ -485,7 +485,8 @@ fn a_send_with_a_limit_hands_its_item_back_awaited() {
 
 /// T-6: a close that comes with the limit answers the close. At the look after the wait joined,
 /// the test closes the channel, and the limit comes at the look after that. The reserve reads
-/// `Closed`, and the receive `Ended`, at the poll after the close, and neither looks again.
+/// `Closed`, and the receive and the batched receive `Ended`, at the poll after the close, and none
+/// looks again.
 #[test]
 fn a_close_that_comes_with_the_limit_answers_the_close_awaited() {
   let (_, waker) = Probe::new();
@@ -542,11 +543,40 @@ fn a_close_that_comes_with_the_limit_answers_the_close_awaited() {
       "the close answered before another look"
     );
   }
+  {
+    let tally = Tally::default();
+    let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+    let close = || {
+      tx.close();
+    };
+    let mut into = Vec::new();
+    let mut door = rx.recv_many_until(&mut into, 4, Scripted::with(&tally, 3, 2, close));
+    assert!(
+      poll_with(&mut door, &waker).is_pending(),
+      "the batched receive joins its lines"
+    );
+    assert!(
+      poll_with(&mut door, &waker).is_pending(),
+      "the close comes, and the limit not yet"
+    );
+    assert!(matches!(
+      poll_with(&mut door, &waker),
+      Poll::Ready(Err(RecvManyTimeoutError::Ended))
+    ));
+    drop(door);
+    assert_eq!(
+      tally.looks.get(),
+      2,
+      "the close answered before another look"
+    );
+    assert!(into.is_empty(), "nothing was appended");
+  }
 }
 
 /// T-7: the batched door. A quota that admits no lane is refused before any wait and any look. On
-/// a `Timeout` nothing was appended, and `into` is as long as it was. With items queued it answers
-/// how many it appended.
+/// a `Timeout` nothing was appended, and `into` is as long as it was: where the limit has come at
+/// the first look, and where the door waits and the limit comes at its next poll, after which no
+/// receive is in line. With items queued it answers how many it appended.
 #[test]
 fn the_batched_door_with_a_limit_awaited() {
   let (tx, rx) = bounded::<u32>(cap(4)).unwrap();
@@ -576,6 +606,26 @@ fn the_batched_door_with_a_limit_awaited() {
   ));
   drop(door);
   assert_eq!(into.len(), 1, "nothing was appended");
+
+  let waited = Tally::default();
+  let mut door = rx.recv_many_until(&mut into, 4, Scripted::at(&waited, 2));
+  assert!(
+    poll_with(&mut door, &waker).is_pending(),
+    "the batched receive waits"
+  );
+  assert_eq!(rx.snapshot().receivers_waiting(Single), 1);
+  assert!(matches!(
+    poll_with(&mut door, &waker),
+    Poll::Ready(Err(RecvManyTimeoutError::Timeout))
+  ));
+  drop(door);
+  assert_eq!(waited.looks.get(), 2);
+  assert_eq!(into.len(), 1, "nothing was appended");
+  assert_eq!(
+    rx.snapshot().receivers_waiting(Single),
+    0,
+    "no receive is in line"
+  );
 
   tx.try_send(Single, 2).unwrap();
   tx.try_send(Single, 3).unwrap();
@@ -757,7 +807,8 @@ fn a_dropped_door_leaves_its_line_awaited() {
 /// given by `as_mut()` to a reserve, and then to a receive. The reserve ends by its wait, and the
 /// limit's looks stay as they were; polled once more, the reserve answers `Pending`, and the looks
 /// still stay. The limit then comes, at the receive's first look, and the receive answers
-/// `Timeout`.
+/// `Timeout`. A send, a receive and a batched receive that answered at once each answer `Pending`
+/// when polled again, and none polls its limit.
 #[test]
 fn one_limit_bounds_two_doors_and_an_answered_door_polls_nothing() {
   let tally = Tally::default();
@@ -799,6 +850,36 @@ fn one_limit_bounds_two_doors_and_an_answered_door_polls_nothing() {
   ));
   drop(recv);
   assert_eq!(tally.looks.get(), 2);
+
+  // The other three futures: each answers at once, and polled again answers `Pending`.
+  let still = Tally::default();
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let mut send = tx.send_until(Single, 1, Scripted::never(&still));
+  assert!(matches!(poll_with(&mut send, &waker), Poll::Ready(Ok(()))));
+  assert!(
+    poll_with(&mut send, &waker).is_pending(),
+    "a send that has answered answers `Pending`"
+  );
+  drop(send);
+  assert_eq!(still.looks.get(), 0, "and polls no limit");
+  let mut recv = rx.recv_until(Scripted::never(&still));
+  assert!(matches!(poll_with(&mut recv, &waker), Poll::Ready(Ok(_))));
+  assert!(
+    poll_with(&mut recv, &waker).is_pending(),
+    "a receive that has answered answers `Pending`"
+  );
+  drop(recv);
+  assert_eq!(still.looks.get(), 0, "and polls no limit");
+  tx.try_send(Single, 2).unwrap();
+  let mut into = Vec::new();
+  let mut batch = rx.recv_many_until(&mut into, 4, Scripted::never(&still));
+  assert!(matches!(poll_with(&mut batch, &waker), Poll::Ready(Ok(_))));
+  assert!(
+    poll_with(&mut batch, &waker).is_pending(),
+    "a batched receive that has answered answers `Pending`"
+  );
+  drop(batch);
+  assert_eq!(still.looks.get(), 0, "and polls no limit");
 }
 
 /// T-15: a limit cannot take the door's waker. The limit puts a context of no task in place of the
@@ -1133,8 +1214,8 @@ fn a_send_with_a_deadline_hands_its_item_back_blocking() {
 
 /// T-6, blocking: a close that comes with the deadline answers the close. At the look after the
 /// wait joined, the test closes the channel, and the deadline passes at the look after that. The
-/// reserve reads `Closed`, and the receive `Ended`, at the poll after the close, and neither looks
-/// again.
+/// reserve reads `Closed`, and the receive and the batched receive `Ended`, at the poll after the
+/// close, and none looks again.
 #[test]
 fn a_close_that_comes_with_the_deadline_answers_the_close_blocking() {
   {
@@ -1174,11 +1255,32 @@ fn a_close_that_comes_with_the_deadline_answers_the_close_blocking() {
       "the close answered before another look"
     );
   }
+  {
+    let tally = Tally::default();
+    let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+    let close = || {
+      tx.close();
+    };
+    let deadline = Scripted::with(&tally, 3, 2, close);
+    let mut into = Vec::new();
+    assert_eq!(
+      rx.recv_many_parked(&mut into, Quota::up_to(4), &deadline),
+      Err(RecvManyTimeoutError::Ended)
+    );
+    drop(deadline);
+    assert_eq!(
+      tally.looks.get(),
+      2,
+      "the close answered before another look"
+    );
+    assert!(into.is_empty(), "nothing was appended");
+  }
 }
 
 /// T-7, blocking: the batched door. A quota that admits no lane is refused before any wait and
-/// any look. On a `Timeout` nothing was appended. With items queued it answers how many it
-/// appended.
+/// any look. On a `Timeout` nothing was appended: where the deadline has passed at the first look,
+/// and where the door waits and the deadline passes at the next look, after which no receive is in
+/// line. With items queued it answers how many it appended.
 #[test]
 fn the_batched_door_with_a_deadline_blocking() {
   let (tx, rx) = bounded::<u32>(cap(4)).unwrap();
@@ -1203,6 +1305,23 @@ fn the_batched_door_with_a_deadline_blocking() {
     Err(RecvManyTimeoutError::Timeout)
   );
   assert_eq!(into.len(), 1, "nothing was appended");
+
+  let waited = Tally::default();
+  assert_eq!(
+    rx.recv_many_parked(&mut into, Quota::up_to(4), &Scripted::at(&waited, 2)),
+    Err(RecvManyTimeoutError::Timeout)
+  );
+  assert_eq!(
+    waited.looks.get(),
+    2,
+    "the deadline passed once the receive waited"
+  );
+  assert_eq!(into.len(), 1, "nothing was appended");
+  assert_eq!(
+    rx.snapshot().receivers_waiting(Single),
+    0,
+    "no receive is in line"
+  );
 
   tx.try_send(Single, 2).unwrap();
   tx.try_send(Single, 3).unwrap();
