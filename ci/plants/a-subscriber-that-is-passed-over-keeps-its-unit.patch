@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 51a58dd..bccae10 100644
+index 73e0a02..956cc24 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -985,7 +985,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1064,7 +1064,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
          slot.item.take()
        };
        let Some(copy) = copy else {

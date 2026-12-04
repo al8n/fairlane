@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 51a58dd..05e9c0e 100644
+index 73e0a02..5f1e462 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -501,8 +501,10 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+@@ -574,8 +574,10 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
      lane: L,
    ) -> Result<Permit<T, L, Y>, TryReserveError> {
      let mut record = Record::new(self.shared.clone(), index, lane);

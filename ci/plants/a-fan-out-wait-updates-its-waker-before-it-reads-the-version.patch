@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 51a58dd..775747d 100644
+index 73e0a02..3712c05 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -809,7 +809,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -892,7 +892,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      let sleeps = loop {
        {
          let mut subscribers = lock(&shared.subscribers);

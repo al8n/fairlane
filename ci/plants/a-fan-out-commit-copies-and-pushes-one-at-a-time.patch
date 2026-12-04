@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 51a58dd..68f0b82 100644
+index 73e0a02..e450ce1 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -953,8 +953,10 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1032,8 +1032,10 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      T: Clone,
    {
      let list = entries(&self.snapshot);

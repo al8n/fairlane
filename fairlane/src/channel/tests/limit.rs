@@ -254,7 +254,7 @@ impl Routed for Job<'_> {
 /// An item with no `Debug`.
 struct Opaque;
 
-/// T-1: with room, or an item, a door with a limit answers at once: its door's success value, with
+/// With room, or an item, a door with a limit answers at once: its door's success value, with
 /// no look at the limit and no line joined. Each of the five doors, awaited.
 #[test]
 fn a_door_with_room_or_an_item_answers_at_once_awaited() {
@@ -302,7 +302,7 @@ fn a_door_with_room_or_an_item_answers_at_once_awaited() {
   assert_eq!(snapshot.receivers_waiting(Single), 0);
 }
 
-/// T-2: a limit that has come already joins no line. On a full lane, and on an empty channel,
+/// A limit that has come already joins no line. On a full lane, and on an empty channel,
 /// each door answers `Timeout` after exactly one look, and no wait is counted at that look or
 /// after it.
 #[test]
@@ -372,7 +372,7 @@ fn a_limit_that_has_come_joins_no_line_awaited() {
   assert_eq!(rx.snapshot().receivers_waiting(Single), 0);
 }
 
-/// T-3: a reserve that was granted and then gave up passes its grant on. Capacity 1, full: the
+/// A reserve that was granted and then gave up passes its grant on. Capacity 1, full: the
 /// door joins its line. At its next look a second reserve, W, joins behind it, and a receive
 /// grants the door's reserve; the limit comes at that same look. The door answers `Timeout`, and
 /// W is woken and granted, and the lane keeps its one unit.
@@ -415,7 +415,7 @@ fn a_reserve_granted_then_given_up_passes_its_grant_on_awaited() {
   );
 }
 
-/// T-4: a receive that was woken and then gave up gives its notice again. The door joins its
+/// A receive that was woken and then gave up gives its notice again. The door joins its
 /// lines. At its next look a second receive joins behind it, holding no notice, and a commit's
 /// notice goes to the door; the limit comes at that same look. The door answers `Timeout`, and the
 /// second receive is woken and takes the item.
@@ -454,7 +454,7 @@ fn a_receive_woken_then_given_up_gives_its_notice_again_awaited() {
   ));
 }
 
-/// T-5: a send with a limit hands its item back. On a full lane the limit comes at the first look,
+/// A send with a limit hands its item back. On a full lane the limit comes at the first look,
 /// before the send waits, and at a later one, once it waits; and the same for a route. Each
 /// `Timeout` carries its own item, and no item was dropped. The route read its message's lane
 /// once.
@@ -499,7 +499,7 @@ fn a_send_with_a_limit_hands_its_item_back_awaited() {
   );
 }
 
-/// T-6: a close that comes with the limit answers the close. At the look after the wait joined,
+/// A close that comes with the limit answers the close. At the look after the wait joined,
 /// the test closes the channel, and the limit comes at the look after that. The reserve reads
 /// `Closed`, and the receive and the batched receive `Ended`, at the poll after the close, and none
 /// looks again.
@@ -589,7 +589,7 @@ fn a_close_that_comes_with_the_limit_answers_the_close_awaited() {
   }
 }
 
-/// T-7: the batched door. A quota that admits no lane is refused before any wait and any look. On
+/// The batched door. A quota that admits no lane is refused before any wait and any look. On
 /// a `Timeout` nothing was appended, and `into` is as long as it was: where the limit has come at
 /// the first look, and where the door waits and the limit comes at its next poll, after which no
 /// receive is in line. With items queued it answers how many it appended.
@@ -655,7 +655,7 @@ fn the_batched_door_with_a_limit_awaited() {
   assert_eq!(into.len(), 3);
 }
 
-/// T-10: the errors' faces. Each `Display` reads as its sibling's, or its own words for
+/// The errors' faces. Each `Display` reads as its sibling's, or its own words for
 /// `Timeout`; `SendTimeoutError`'s `Debug` names its variant and leaves the item out; `into_inner`
 /// answers the item from either variant; and each `From` keeps its variant.
 #[test]
@@ -718,7 +718,7 @@ fn the_timeout_errors_faces() {
   );
 }
 
-/// T-11: the limit wakes the task. A send waits on a full lane; the limit completes and wakes,
+/// The limit wakes the task. A send waits on a full lane; the limit completes and wakes,
 /// and nothing else does: the task was woken, and its next poll answers `Timeout` with the item.
 #[test]
 fn the_limit_wakes_the_task_awaited() {
@@ -737,7 +737,7 @@ fn the_limit_wakes_the_task_awaited() {
   ));
 }
 
-/// T-12: the wait wins a tie. A reserve waits; it is granted, and the limit completes before the
+/// The wait wins a tie. A reserve waits; it is granted, and the limit completes before the
 /// next poll. That poll answers the permit, and does not poll the limit.
 #[test]
 fn the_wait_wins_a_tie_awaited() {
@@ -762,7 +762,7 @@ fn the_wait_wins_a_tie_awaited() {
   assert_eq!(limit.polls.get(), 1, "the limit was not polled again");
 }
 
-/// T-13: a dropped door leaves its line. A send that was granted, and a receive that was
+/// A dropped door leaves its line. A send that was granted, and a receive that was
 /// notified, each dropped while it waits: the grant passes on, the notice is given again, nothing
 /// stays in line, the limit is dropped once, and the send's item is dropped with the door.
 #[test]
@@ -819,7 +819,7 @@ fn a_dropped_door_leaves_its_line_awaited() {
   }
 }
 
-/// T-14: one limit bounds two doors, and a door that has answered polls nothing. A pinned limit is
+/// One limit bounds two doors, and a door that has answered polls nothing. A pinned limit is
 /// given by `as_mut()` to a reserve, and then to a receive. The reserve ends by its wait, and the
 /// limit's looks stay as they were; polled once more, the reserve answers `Pending`, and the looks
 /// still stay. The limit then comes, at the receive's first look, and the receive answers
@@ -898,7 +898,7 @@ fn one_limit_bounds_two_doors_and_an_answered_door_polls_nothing() {
   assert_eq!(still.looks.get(), 0, "and polls no limit");
 }
 
-/// T-15: a limit cannot take the door's waker. The limit puts a context of no task in place of the
+/// A limit cannot take the door's waker. The limit puts a context of no task in place of the
 /// one it is polled with, and never comes. At the first poll it is polled before the wait joins,
 /// and the wait still registers the door's own waker: the grant wakes it, and the next poll
 /// answers. One law for each of the four futures, as each polls its limit in its own poll.
@@ -920,7 +920,7 @@ fn the_reserve_registers_its_own_waker_whatever_its_limit_does() {
   assert!(matches!(poll_with(&mut door, &waker), Poll::Ready(Ok(_))));
 }
 
-/// T-15, the send: as the reserve's law. The grant wakes the door, and its next poll commits.
+/// The send: the grant wakes the door, and its next poll commits.
 #[test]
 fn the_send_registers_its_own_waker_whatever_its_limit_does() {
   let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
@@ -940,7 +940,7 @@ fn the_send_registers_its_own_waker_whatever_its_limit_does() {
   );
 }
 
-/// T-15, the receive: a commit's notice wakes the door, and its next poll takes the item.
+/// The receive: a commit's notice wakes the door, and its next poll takes the item.
 #[test]
 fn the_receive_registers_its_own_waker_whatever_its_limit_does() {
   let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
@@ -958,7 +958,8 @@ fn the_receive_registers_its_own_waker_whatever_its_limit_does() {
   ));
 }
 
-/// T-15, the batched receive: as the receive's law. Its next poll appends the item.
+/// The batched receive: as the receive, a commit's notice wakes the door. Its next poll appends
+/// the item.
 #[test]
 fn the_batched_receive_registers_its_own_waker_whatever_its_limit_does() {
   let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
@@ -979,7 +980,7 @@ fn the_batched_receive_registers_its_own_waker_whatever_its_limit_does() {
   assert_eq!(into.len(), 1);
 }
 
-/// T-16: a limit whose output panics as it is dropped is not polled again. A send waits on a full
+/// A limit whose output panics as it is dropped is not polled again. A send waits on a full
 /// lane; at its next poll the limit answers, and its output's drop unwinds out of the poll, which
 /// has recorded that the limit completed. Polled again, the door does not poll the limit: it
 /// answers as its wait answers, and no send waits in the lane. With the lane still full the wait
@@ -1033,7 +1034,7 @@ fn a_limit_whose_output_panics_as_it_drops_is_not_polled_again() {
   }
 }
 
-/// T-19: a batched door with a limit whose first poll unwinds can be polled again, as `recv_many`
+/// A batched door with a limit whose first poll unwinds can be polled again, as `recv_many`
 /// can. Two lanes hold an item each, so the try asks the policy, whose `owed` panics while armed:
 /// the first poll unwinds out of the try. Polled again, with the policy quiet, the door tries again
 /// and appends both items, and its limit was never looked at.
@@ -1062,7 +1063,7 @@ fn a_batched_door_whose_first_poll_unwinds_can_be_polled_again() {
   assert_eq!(tally.looks.get(), 0, "the limit was never looked at");
 }
 
-/// T-1, blocking: with room, or an item, each of the five doors answers at once, with no look at
+/// Blocking: with room, or an item, each of the five doors answers at once, with no look at
 /// its deadline and no line joined.
 #[test]
 fn a_door_with_room_or_an_item_answers_at_once_blocking() {
@@ -1096,7 +1097,7 @@ fn a_door_with_room_or_an_item_answers_at_once_blocking() {
   assert_eq!(snapshot.receivers_waiting(Single), 0);
 }
 
-/// T-2, blocking: a deadline that has passed already joins no line. On a full lane, and on an
+/// Blocking: a deadline that has passed already joins no line. On a full lane, and on an
 /// empty channel, each door answers `Timeout` after exactly one look, and no wait is counted at
 /// that look or after it.
 #[test]
@@ -1156,8 +1157,8 @@ fn a_deadline_that_has_passed_joins_no_line_blocking() {
   assert_eq!(rx.snapshot().receivers_waiting(Single), 0);
 }
 
-/// T-3, blocking: a reserve that was granted and then gave up passes its grant on. As the awaited
-/// law: at the look after the reserve joined its line, W joins behind it and a receive grants the
+/// Blocking: a reserve that was granted and then gave up passes its grant on. As the awaited
+/// form: at the look after the reserve joined its line, W joins behind it and a receive grants the
 /// door's reserve, and the deadline passes at that same look.
 #[test]
 fn a_reserve_granted_then_given_up_passes_its_grant_on_blocking() {
@@ -1193,8 +1194,8 @@ fn a_reserve_granted_then_given_up_passes_its_grant_on_blocking() {
   );
 }
 
-/// T-4, blocking: a receive that was woken and then gave up gives its notice again. As the awaited
-/// law: at the look after the receive joined its lines, a second receive joins behind it and a
+/// Blocking: a receive that was woken and then gave up gives its notice again. As the awaited
+/// form: at the look after the receive joined its lines, a second receive joins behind it and a
 /// commit's notice goes to the door, and the deadline passes at that same look.
 #[test]
 fn a_receive_woken_then_given_up_gives_its_notice_again_blocking() {
@@ -1226,7 +1227,7 @@ fn a_receive_woken_then_given_up_gives_its_notice_again_blocking() {
   ));
 }
 
-/// T-5, blocking: a send with a deadline hands its item back, where the deadline passes before the
+/// Blocking: a send with a deadline hands its item back, where the deadline passes before the
 /// send waits and once it waits; and the same for a route. Each `Timeout` carries its own item, and
 /// no item was dropped. The route read its message's lane once.
 #[test]
@@ -1257,7 +1258,7 @@ fn a_send_with_a_deadline_hands_its_item_back_blocking() {
   );
 }
 
-/// T-6, blocking: a close that comes with the deadline answers the close. At the look after the
+/// Blocking: a close that comes with the deadline answers the close. At the look after the
 /// wait joined, the test closes the channel, and the deadline passes at the look after that. The
 /// reserve reads `Closed`, and the receive and the batched receive `Ended`, at the poll after the
 /// close, and none looks again.
@@ -1322,7 +1323,7 @@ fn a_close_that_comes_with_the_deadline_answers_the_close_blocking() {
   }
 }
 
-/// T-7, blocking: the batched door. A quota that admits no lane is refused before any wait and
+/// Blocking: the batched door. A quota that admits no lane is refused before any wait and
 /// any look. On a `Timeout` nothing was appended: where the deadline has passed at the first look,
 /// and where the door waits and the deadline passes at the next look, after which no receive is in
 /// line. With items queued it answers how many it appended.
@@ -1378,7 +1379,7 @@ fn the_batched_door_with_a_deadline_blocking() {
   assert_eq!(into.len(), 3);
 }
 
-/// T-17, blocking: a zero timeout is the `try_` door. With room, or an item, each door answers at
+/// Blocking: a zero timeout is the `try_` door. With room, or an item, each door answers at
 /// once; on a full lane the reserve answers `Timeout`, and each send `Timeout` with its item; on an
 /// empty channel each receive answers `Timeout`, and the batched one appends nothing; once closed,
 /// each answers `Closed`, with the item, or `Ended`. The batched door refuses a quota that admits
@@ -1470,7 +1471,7 @@ fn a_zero_timeout_is_the_try_door_blocking() {
   );
 }
 
-/// T-18, blocking: a route takes its deadline before it reads its message's lane, so the time
+/// Blocking: a route takes its deadline before it reads its message's lane, so the time
 /// `lane` takes counts against the timeout. The lane is full, and `lane` sleeps three times the
 /// timeout: the deadline has passed once `lane` returns, so the route answers `Timeout`, with the
 /// message, and joins no line. A helper frees room only once it sees a send in line, as a route
@@ -1507,7 +1508,7 @@ fn a_route_takes_its_deadline_before_it_reads_its_lane_blocking() {
   assert_eq!(tx.snapshot().queued(Single), 1, "nothing was committed");
 }
 
-/// T-8: a timeout too large to add to now is no limit. A receive of `Duration::MAX` answers the
+/// A timeout too large to add to now is no limit. A receive of `Duration::MAX` answers the
 /// item queued; a reserve of `Duration::MAX` on a closed channel reads `Closed`, through the
 /// conversion of the error of the door without a limit.
 #[test]
@@ -1526,7 +1527,7 @@ fn a_timeout_too_large_to_add_is_no_limit() {
   );
 }
 
-/// T-9: real time, once. A receive on an empty channel answers `Timeout` no sooner than its
+/// Real time, once. A receive on an empty channel answers `Timeout` no sooner than its
 /// timeout after it began. No upper bound is asserted.
 #[test]
 #[cfg_attr(miri, ignore = "real time")]

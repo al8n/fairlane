@@ -106,7 +106,7 @@ impl Policy<Three> for Stamping {
   }
 }
 
-/// S-4: a lane sink's `poll_ready` holds exactly one unit. One unit is reserved after it, and a
+/// A lane sink's `poll_ready` holds exactly one unit. One unit is reserved after it, and a
 /// second `poll_ready` takes no more; `start_send` commits with no further step, to the sink's
 /// lane.
 #[test]
@@ -141,7 +141,7 @@ fn a_lane_sink_holds_exactly_one_unit() {
   );
 }
 
-/// S-5: a dropped lane sink gives back what it holds. Waiting, it leaves its line, and a grant it
+/// A dropped lane sink gives back what it holds. Waiting, it leaves its line, and a grant it
 /// was given goes to the reserve behind it; ready, its unit goes back.
 #[test]
 fn a_dropped_lane_sink_gives_back_what_it_holds() {
@@ -182,7 +182,7 @@ fn a_dropped_lane_sink_gives_back_what_it_holds() {
   assert_eq!(tx.snapshot().remaining(Single), 1, "the unit went back");
 }
 
-/// S-6: `start_send` with no room held is refused by name: `NotReady`, with the same item, and
+/// `start_send` with no room held is refused by name: `NotReady`, with the same item, and
 /// nothing committed.
 #[test]
 fn start_send_with_no_room_held_is_refused_by_name() {
@@ -192,7 +192,7 @@ fn start_send_with_no_room_held_is_refused_by_name() {
   assert_eq!(tx.snapshot().queued(Single), 0, "nothing was committed");
 }
 
-/// S-7: a close. After the grant, `start_send` answers `Closed` with the item; on a closed channel,
+/// A close. After the grant, `start_send` answers `Closed` with the item; on a closed channel,
 /// `poll_ready` answers `Closed(None)`.
 #[test]
 fn a_close_hands_the_item_back() {
@@ -212,7 +212,7 @@ fn a_close_hands_the_item_back() {
   ));
 }
 
-/// S-8: `poll_close` lets go of the sink's sender, and of no more. The sender count falls by one,
+/// `poll_close` lets go of the sink's sender, and of no more. The sender count falls by one,
 /// and another sender still sends. Where the sink held the last sender, the receiver reads `Ended`
 /// after the drain.
 #[test]
@@ -240,7 +240,7 @@ fn poll_close_lets_go_of_the_sinks_sender_and_of_no_more() {
   assert!(matches!(rx.try_recv(), Err(crate::Ended)));
 }
 
-/// S-9: a routed sink routes. Each message lands in its own lane, its lane read once. With room,
+/// A routed sink routes. Each message lands in its own lane, its lane read once. With room,
 /// `start_send` has committed when it returns. With the lane full the message is held: `poll_ready`
 /// and `poll_flush` are pending until room comes, and a second `start_send` meanwhile answers
 /// `NotReady` with its message; the sink reserves in no other lane. A close answers `Closed` with
@@ -309,7 +309,7 @@ fn a_routed_sink_routes() {
   assert_eq!(reads.get(), 3, "each message's lane was read once");
 }
 
-/// S-10: a dropped routed sink leaves its line. Holding a message and waiting, it is dropped; room
+/// A dropped routed sink leaves its line. Holding a message and waiting, it is dropped; room
 /// that then comes in that lane goes to the reserve behind it.
 #[test]
 fn a_dropped_routed_sink_leaves_its_line() {
@@ -336,7 +336,7 @@ fn a_dropped_routed_sink_leaves_its_line() {
   ));
 }
 
-/// S-11: a sink gives its unit back exactly once. A lane sink holds a unit of lane B, on a channel
+/// A sink gives its unit back exactly once. A lane sink holds a unit of lane B, on a channel
 /// of three lanes whose policy stamps, and `start_send` runs a `stamp` that panics: afterwards the
 /// lane's room reads its capacity, not one more; the sink still holds its sender; and a later
 /// `poll_ready` reserves afresh.
@@ -367,7 +367,7 @@ fn a_sink_gives_its_unit_back_exactly_once() {
   assert_eq!(tx.snapshot().remaining(Three::B), 1);
 }
 
-/// S-12: `poll_close` settles what the sink holds, and `get_ref` says so. A sink granted in line
+/// `poll_close` settles what the sink holds, and `get_ref` says so. A sink granted in line
 /// passes the grant on to the reserve behind it at the `poll_close`; a sink that holds a unit
 /// gives it back. Afterwards `get_ref` is `None`, `poll_ready` and `start_send` answer `Closed`,
 /// and `poll_flush` and `poll_close` are ready.
@@ -417,7 +417,7 @@ fn poll_close_settles_what_the_sink_holds() {
   assert_eq!(tx.snapshot().remaining(Single), 1, "the unit went back");
 }
 
-/// S-13: a sink that unwinds while it is granted holds nothing. A waiting `poll_ready` stores one
+/// A sink that unwinds while it is granted holds nothing. A waiting `poll_ready` stores one
 /// waker; a second `poll_ready`, with another waker, is granted while it clones that waker, and
 /// the clone's drop then panics. Afterwards the channel is open, the lane's room reads its
 /// capacity, and a later `poll_ready` reserves.
@@ -463,7 +463,7 @@ fn a_sink_that_unwinds_while_granted_holds_nothing() {
   );
 }
 
-/// S-14: a sink reaches the channel only through its two values, a wait that owns its handle and a
+/// A sink reaches the channel only through its two values, a wait that owns its handle and a
 /// unit. The text of `sink.rs` names none of a lane's raw doors and none of the commit's halves,
 /// mints no unit of its own, and has no `Drop` of its own: a wait's leave and a unit's give-back
 /// are those values' own drops, and no path of a sink can forget them.

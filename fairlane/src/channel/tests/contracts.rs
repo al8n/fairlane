@@ -479,7 +479,7 @@ fn raw<T, L: Lane, Y: Policy<L>>(shared: &Shared<T, L, Y>, index: usize) -> usiz
   free(shared.lane_at(index).remaining.load())
 }
 
-/// V-1: an owned wait leaves as a dropped reserve does, and counts as no sender. (a) Queued, then
+/// An owned wait leaves as a dropped reserve does, and counts as no sender. (a) Queued, then
 /// dropped, it is counted as waiting no more. (b) Granted, then dropped unpolled, it passes the
 /// grant to the reserve behind it, whose waker is woken. (c) Granted, its lane closed, then
 /// dropped, the lane's room is whole. (d) While it lives, the sender count is what it was. (e)
@@ -566,7 +566,7 @@ fn an_owned_wait_leaves_as_a_dropped_reserve_does() {
   }
 }
 
-/// V-2: a unit goes back exactly once, or becomes an item's room. (a) Dropped with nobody in line,
+/// A unit goes back exactly once, or becomes an item's room. (a) Dropped with nobody in line,
 /// the lane's raw room reads its capacity again; dropped with a reserve in line, that reserve is
 /// granted, and woken. (b) Sent, the item is queued, and the raw room stays where the take left
 /// it. (c) Sent with a `stamp` that panics, or after a close, the raw room reads the capacity, not
@@ -672,7 +672,7 @@ fn a_unit_goes_back_exactly_once_or_becomes_an_items_room() {
   }
 }
 
-/// P-1: a refused commit gives its unit back once. (a) A permit sent after the channel closed hands
+/// A refused commit gives its unit back once. (a) A permit sent after the channel closed hands
 /// its item back, and the lane's raw room reads its capacity, not one more. (b) A lane whose
 /// positions are spent, with both its units out in two permits, a reserve in its line and a
 /// receive in its line. The first send finds the positions spent, and closes the lane: it hands
@@ -732,7 +732,7 @@ fn a_refused_commit_gives_its_unit_back_once() {
   }
 }
 
-/// P-2: the lane's leave answers its wakers, and runs none. (a) A wait in line, whose waker's
+/// The lane's leave answers its wakers, and runs none. (a) A wait in line, whose waker's
 /// `drop` panics. The leave returns, and the wait is counted as waiting no more; the waker it
 /// answers is the wait's own, still alive, and its drop panics in the caller's hands. (b) Two
 /// waits in line, and a receive that grants the first. The first's leave passes the grant on: it
@@ -832,10 +832,11 @@ fn the_lanes_leave_answers_its_wakers_and_runs_none() {
   }
 }
 
-/// P-3: a push and its settle answer their wakers, and run none. (a) A receive in line, a unit
+/// A push and its settle answer their wakers, and run none. (a) A receive in line, a unit
 /// taken, and a `land`. The item is committed and the lane is not shut; the settle answers the
-/// receive's waker, which is woken only once the caller wakes it. (b) P-1 (b)'s lane, through
-/// `land`. The item comes back, the unit goes back once, and nobody in the lane's lines is woken.
+/// receive's waker, which is woken only once the caller wakes it. (b) The shut lane of
+/// `a_refused_commit_gives_its_unit_back_once`, through `land`. The item comes back, the unit goes
+/// back once, and nobody in the lane's lines is woken.
 /// The settle answers what the lane it shut left owed, by the call that sealed its room and closed
 /// the channel's last lane; `dispatch_lane` then wakes the reserve and the receive.
 #[test]
@@ -930,7 +931,7 @@ fn a_push_and_its_settle_answer_their_wakers_and_run_none() {
   }
 }
 
-/// P-3 (c): a shut lane's sealing reaches its caller. Both units are out on a lane whose positions
+/// A shut lane's sealing reaches its caller. Both units are out on a lane whose positions
 /// are spent. The first `land` shuts the lane and seals its room, and this thread then stands as
 /// that closer, paused inside the reserve line's lock before it has delivered. The second unit's
 /// `land`, and the dispatch of what it answers, run on another thread. That call found the room

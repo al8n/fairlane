@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 51a58dd..845a588 100644
+index 73e0a02..20d2564 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -910,7 +910,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -989,7 +989,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      }
      let mut left = None;
      if let Some(at) = before.get(held) {

@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 51a58dd..b365927 100644
+index 73e0a02..e62c1d7 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -975,7 +975,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1054,7 +1054,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      for (at, (entry, slot)) in paired(entries(&self.snapshot), &mut slots).enumerate() {
        // The record lets go of this one unit. From here it is the push's, or it goes back below:
        // a unit never has two owners, and never none.

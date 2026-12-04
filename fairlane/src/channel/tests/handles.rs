@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// C-1: the counts follow the handles: the clones and drops of both halves, the sender that a
+/// The counts follow the handles: the clones and drops of both halves, the sender that a
 /// pending owned reserve holds, and then the owned permit it resolves to, and the receiver that a
 /// stream holds. A weak sender is not counted. Read through a sender, the sender count is at least
 /// 1.
@@ -63,7 +63,7 @@ fn the_counts_follow_the_handles() {
   }
 }
 
-/// C-2: `same_channel` is identity: true for the clones of each half, and false for two channels
+/// `same_channel` is identity: true for the clones of each half, and false for two channels
 /// made from equal options.
 #[test]
 fn same_channel_is_identity() {
@@ -75,7 +75,7 @@ fn same_channel_is_identity() {
   assert!(!rx.same_channel(&other_rx));
 }
 
-/// W-1: a weak sender does not hold the channel open. The last sender's drop closes it, whatever
+/// A weak sender does not hold the channel open. The last sender's drop closes it, whatever
 /// weak senders exist, and `upgrade` answers `None` from then on: while the receiver keeps the
 /// channel's state alive, and once it has gone too.
 #[test]
@@ -93,7 +93,7 @@ fn a_weak_sender_does_not_hold_the_channel_open() {
   assert!(weak.upgrade().is_none(), "the channel's state is gone");
 }
 
-/// W-2: `upgrade` gives a counted sender. Dropping an upgraded sender leaves the channel to the
+/// `upgrade` gives a counted sender. Dropping an upgraded sender leaves the channel to the
 /// sender it came from; an upgraded sender holds the channel open after that sender has gone, and
 /// sends; its drop, the last sender's, closes the channel.
 #[test]
@@ -120,7 +120,7 @@ fn an_upgrade_gives_a_counted_sender() {
   assert!(matches!(rx.try_recv(), Err(Ended)));
 }
 
-/// W-3: an owned permit is a strong sender. With every `Sender` gone and one `OwnedPermit` out,
+/// An owned permit is a strong sender. With every `Sender` gone and one `OwnedPermit` out,
 /// `upgrade` answers `Some`; once the permit is sent and the upgraded sender dropped, the channel
 /// is closed.
 #[test]
@@ -150,7 +150,7 @@ fn an_owned_permit_is_a_strong_sender() {
   assert_eq!(rx.try_recv().unwrap().unwrap().into_item(), 7);
 }
 
-/// W-4: `Some` is not "open". After `close()` the senders are alive, so `upgrade` answers `Some`,
+/// `Some` is not "open". After `close()` the senders are alive, so `upgrade` answers `Some`,
 /// and that sender reads `is_closed()`: an upgrade opens nothing again.
 #[test]
 fn an_upgrade_after_a_close_is_a_sender_of_a_closed_channel() {
@@ -167,7 +167,7 @@ fn an_upgrade_after_a_close_is_a_sender_of_a_closed_channel() {
   ));
 }
 
-/// C-1, for a subscription: a broadcast's subscriber is one sender of its channel. With every other
+/// For a subscription: a broadcast's subscriber is one sender of its channel. With every other
 /// `Sender` gone, `upgrade` answers `Some` while the subscription lives. After `unsubscribe`, with
 /// no send in flight, the broadcast holds no sender of the channel: the count fell, `upgrade`
 /// answers `None`, and the receiver reads `Ended`.

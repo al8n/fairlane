@@ -15,3 +15,4 @@ a-change-of-the-fan-outs-set-wakes-nobody.patch models::broadcast::mf5_an_unsubs
 a-fan-out-wait-reads-the-version-before-the-lock.patch models::broadcast::mf5_an_unsubscribe_wakes_the_send_that_waits_there a send waits at a subscriber that was taken out, and nobody woke it
 unsubscribe-builds-its-list-before-the-lock.patch models::broadcast::mf6_a_subscribe_and_an_unsubscribe_that_overlap_lose_no_subscriber a list was installed that was built from a stale one
 a-fan-out-records-drop-forgets-its-prefix.patch models::broadcast::mf7_a_reserve_dropped_at_a_signal_racing_its_grant_loses_no_room a dropped reserve lost a unit
+a-fan-out-answers-full-of-a-channel-that-left.patch models::broadcast::mf8_a_reserve_that_never_waits_answers_full_of_no_channel_that_left a reserve that never waits answered `Full` of a channel that had left

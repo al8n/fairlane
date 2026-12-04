@@ -19,7 +19,7 @@ fn next<S: Stream + Unpin>(stream: &mut S, waker: &core::task::Waker) -> Poll<Op
   Pin::new(stream).poll_next(&mut core::task::Context::from_waker(waker))
 }
 
-/// S-1: a stream is `recv`, again and again. Items come as a receive takes them, express first,
+/// A stream is `recv`, again and again. Items come as a receive takes them, express first,
 /// each with its lane and its ordinal; an open channel that is only empty answers `Pending`. After
 /// the close and the drain the stream answers `None`, and `None` again, and `is_terminated` is
 /// then true.
@@ -69,7 +69,7 @@ fn a_stream_is_recv_again_and_again() {
   assert!(stream.is_terminated());
 }
 
-/// S-2: a pending stream is in line. It is counted as a waiting receiver on every lane; a commit
+/// A pending stream is in line. It is counted as a waiting receiver on every lane; a commit
 /// wakes its waker; and its next poll yields the item.
 #[test]
 fn a_pending_stream_is_in_line() {
@@ -95,7 +95,7 @@ fn a_pending_stream_is_in_line() {
   assert_eq!(tx.snapshot().receivers_waiting(Three::A), 0);
 }
 
-/// S-3: a dropped stream gives its notice again. Two receives in line, the stream first; a
+/// A dropped stream gives its notice again. Two receives in line, the stream first; a
 /// commit's notice goes to the stream; the stream is dropped; the other receive is woken, and
 /// takes the item.
 #[test]

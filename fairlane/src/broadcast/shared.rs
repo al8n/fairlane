@@ -409,8 +409,10 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// joined does not reach it, even where that permit is sent later. A send that waits is woken,
   /// and takes room in the newcomer too before it is granted.
   ///
-  /// A sender of a channel that is closed already is accepted, and leaves at the next send. A
-  /// channel that left may subscribe again, and is then a new subscriber, under a new id.
+  /// A sender of a channel that is closed already is accepted. It leaves when a send first finds
+  /// its channel closed, which need not be the next send: a `try_reserve` that an earlier
+  /// subscriber refuses as full ends before it reaches the closed one. A channel that left may
+  /// subscribe again, and is then a new subscriber, under a new id.
   ///
   /// # Errors
   ///
@@ -419,8 +421,15 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   ///
   /// # Panics
   ///
-  /// Where the process has given every subscriber id it has, 2^64 − 1 of them: no id is given
-  /// twice. The panic is raised before anything is changed.
+  /// - Where the process has given every subscriber id it has, 2^64 − 1 of them: no id is given
+  ///   twice. The panic is raised before anything is changed.
+  /// - Every send that waits is woken right after the change's lock, by whichever change takes it
+  ///   from the list of waiting sends: this call, or a change that overlaps it on another thread.
+  ///   This call can return before that other change has run a waker. A waker must keep the
+  ///   crate's contract ("Wakers, policies and items"). If one panics anyway, the panic unwinds
+  ///   out of the call that ran it. When that call is this one, the subscriber stays in the set
+  ///   and its id is not answered: a second `subscribe` with a sender of that channel answers
+  ///   [`AlreadySubscribed`], which carries it.
   pub fn subscribe(
     &self,
     sender: Sender<T, L, Y>,
@@ -472,12 +481,26 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// - a commit that overlaps `unsubscribe` may or may not deliver its item there;
   /// - a permit granted earlier, and sent after `unsubscribe` has returned, does not deliver
   ///   there, and gives that unit back at its `send`. Until then it holds the unit;
-  /// - an unsubscribed channel has received a prefix of each producer's commits: once one of a
-  ///   producer's commits has passed it over, every later one does.
+  /// - among a producer's commits whose permits were granted while the channel was a subscriber,
+  ///   an unsubscribed channel has received a prefix: once one of them has passed it over, every
+  ///   later one does. A commit whose permit was granted before the channel subscribed never
+  ///   included it, and is not counted.
   ///
-  /// The broadcast lets go of its sender of that channel once the last send that began before
-  /// the `unsubscribe` has let go of the subscriber: a waiting send as it wakes, a permit when it
-  /// is sent or dropped. Where it was the channel's last sender, the channel closes then.
+  /// The broadcast lets go of its sender of that channel once nothing that began before
+  /// `unsubscribe` returned still holds the subscriber. A waiting send lets go as it wakes, and a
+  /// permit when it is sent or dropped. A change of the set that overlaps this one on another
+  /// thread, a `subscribe`, an `unsubscribe` or a departure, holds the set it replaced until it
+  /// has woken the sends that wait, right after its lock. With none of these under way, the
+  /// sender is gone when `unsubscribe` returns. Where it was the channel's last sender, the
+  /// channel closes then.
+  ///
+  /// # Panics
+  ///
+  /// Every send that waits is woken right after the change's lock, by whichever change takes it
+  /// from the list of waiting sends: this call, or a change that overlaps it on another thread.
+  /// This call can return before that other change has run a waker. A waker must keep the crate's
+  /// contract ("Wakers, policies and items"). If one panics anyway, the panic unwinds out of the
+  /// call that ran it. When that call is this one, the subscriber stays taken out.
   pub fn unsubscribe(&self, id: SubscriberId) -> bool {
     let shared = &*self.shared;
     let old = {
@@ -503,9 +526,10 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// because a send found its channel closed. `None` where there is none, which one relaxed read
   /// tells: calling it after every send costs nothing.
   ///
-  /// The subscriber has left by then, as after an [`unsubscribe`](Self::unsubscribe): it is in no
-  /// set, and the broadcast lets go of its sender of the channel. An `unsubscribe` is not
-  /// recorded here: the caller did it.
+  /// The subscriber has left by then, as after an [`unsubscribe`](Self::unsubscribe): a departure
+  /// takes it out of the present set. A send or a permit that began before the departure still
+  /// holds the subscriber, and its sender of the channel, until that send ends or the permit is
+  /// sent or dropped. An `unsubscribe` is not recorded here: the caller did it.
   ///
   /// **A departure is found only by a send:** by a reserve that reads the subscriber's lane
   /// closed, or by a commit that the subscriber's channel refuses. Fairlane runs no task of its
