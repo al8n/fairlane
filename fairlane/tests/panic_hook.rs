@@ -138,7 +138,7 @@ impl Wake for Bomb {
   }
 }
 
-/// F-18 (b): no panic runs under a broadcast's lock, of fairlane's own or of the caller's code.
+/// No panic runs under a broadcast's lock, of fairlane's own or of the caller's code.
 ///
 /// At each panic on this thread, the hook asks another thread to `unsubscribe` an id that left
 /// before the hook was set, and reads whether that call came back within its time limit. The

@@ -4,21 +4,26 @@
 #![cfg_attr(
   not(feature = "derive"),
   doc = "A bounded multi-lane MPMC channel: messages that name their own lane, a bound per lane, \
-         an anti-starvation policy, batched receives, and both awaited and blocking doors. Built \
-         with the `derive` feature, as on docs.rs, this page is the README, with its examples and \
-         the contracts your code keeps inside a channel (\"Wakers, policies and items\"): a \
-         `Waker` must not panic, block on a channel or wait for another party's progress through \
-         it, or call into a channel; a receive that is woken must be polled promptly, or dropped, \
-         since one left unpolled keeps its notice and can delay the others, though it loses no \
-         item and no unit; a `Policy` must not block or call into any channel; a routed \
-         message's `lane` must not block or call into fairlane; the limit given to an `_until` \
-         door must not block or call into the channel it limits; an item's `Drop` must not block \
-         on anyone who waits on the same channel. The last receiver drops the queued items as a \
-         `Vec` does: if an item's destructor panics, the rest are still dropped and their room \
-         given back while it unwinds, and a second panic aborts the process. Fairlane allocates \
-         as std does: during a call, an allocation failure aborts the process, as `Vec::push` \
-         does; at construction, a capacity that cannot be laid out or allocated is refused as \
-         `Malformed::Capacity`."
+         an anti-starvation policy, batched receives, both awaited and blocking doors, and a \
+         broadcast that commits an item to every subscriber that is alive, or to none. Built with \
+         the `derive` feature, as on docs.rs, this page is the README, with its examples and the \
+         contracts your code keeps inside a channel or a broadcast (\"Wakers, policies and \
+         items\"): a `Waker` must not panic, block on a channel or wait for another party's \
+         progress through it, or call into a channel or a broadcast; a receive that is woken must \
+         be polled promptly, or dropped, since one left unpolled keeps its notice and can delay \
+         the others, though it loses no item and no unit; a `Policy` must not block or call into \
+         fairlane; a routed message's `lane` must not block or call into fairlane; the limit given \
+         to an `_until` door must not block or call into the channel or broadcast it limits; an \
+         item's `Drop` must not block on anyone who waits on the same channel, nor its `Clone`, \
+         through a broadcast, on anyone who waits for the room its send holds; and while a send \
+         through a broadcast waits, it holds room in the subscribers before it, so a task on which \
+         a subscriber's progress depends must not wait for room in a lane that a broadcast feeds. \
+         The last receiver drops the queued items as a `Vec` does: if an item's destructor panics, \
+         the rest are still dropped and their room given back while it unwinds, and a second panic \
+         aborts the process; a broadcast drops the copies it did not deliver as a `Vec` does too. \
+         Fairlane allocates as std does: during a call, an allocation failure aborts the process, \
+         as `Vec::push` does; at construction, a capacity that cannot be laid out or allocated is \
+         refused as `Malformed::Capacity`."
 )]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(docsrs, allow(unused_attributes))]

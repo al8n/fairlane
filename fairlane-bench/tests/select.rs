@@ -55,10 +55,10 @@ fn cap(n: usize) -> NonZeroUsize {
   NonZeroUsize::new(n).unwrap()
 }
 
-/// SL-1: two receives race. A `select!` waits on X and on Y, and a receive C waits behind it on Y.
-/// One item is committed to each channel, so the `select!`'s receive on Y holds Y's notice. X's
-/// receive wins, and Y's is dropped holding that notice: it is given again, C is woken and takes
-/// Y's item, and each item is received once.
+/// Two receives race. A `select!` waits on X and on Y, and a receive C waits behind it on Y. One
+/// item is committed to each channel, so the `select!`'s receive on Y holds Y's notice. X's receive
+/// wins, and Y's is dropped holding that notice: it is given again, C is woken and takes Y's item,
+/// and each item is received once.
 #[test]
 fn a_receive_that_loses_a_select_gives_its_notice_again() {
   let (x_tx, x_rx) = fairlane::bounded::<u32>(cap(2)).unwrap();
@@ -105,9 +105,9 @@ fn a_receive_that_loses_a_select_gives_its_notice_again() {
   }
 }
 
-/// SL-2: a reserve loses. A `select!` waits on a receive of X and a reserve of Z, whose one unit
-/// is taken, and a reserve W waits behind it on Z. A receive on Z grants the `select!`'s reserve,
-/// and an item is committed to X. X's receive wins, and the granted reserve is dropped: its grant
+/// A reserve loses. A `select!` waits on a receive of X and a reserve of Z, whose one unit is
+/// taken, and a reserve W waits behind it on Z. A receive on Z grants the `select!`'s reserve, and
+/// an item is committed to X. X's receive wins, and the granted reserve is dropped: its grant
 /// passes on to W, which is woken and granted, and Z keeps its one unit.
 #[test]
 fn a_reserve_that_loses_a_select_passes_its_grant_on() {

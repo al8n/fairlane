@@ -133,12 +133,14 @@ fn next_id() -> SubscriberId {
 ///
 /// [`reserve`](Self::reserve) takes room in one lane of every subscriber, waiting where it must,
 /// and answers a [`Permit`]. The permit's [`send`](Permit::send) commits an item to all of them,
-/// and never waits for room. [`try_reserve`](Self::try_reserve) is the reserve that never waits.
+/// and never waits for room. [`try_reserve`](Self::try_reserve) is the reserve that never waits
+/// for room.
 ///
 /// A send takes its subscribers one after another, in one order that every broadcast shares, and
 /// keeps what it has taken while it waits for the next. So two broadcasts that share subscribers
-/// never each hold the room the other waits for; and a send that waits keeps room that nobody
-/// else can use until it ends.
+/// never each hold the room the other waits for; and a send that waits keeps the room it holds,
+/// which nobody else can use, while the set stands. When the set changes, its next poll keeps the
+/// part that leads the new walk, and gives the rest back.
 ///
 /// **Holding while waiting.** While a send through a broadcast waits, it holds a unit of its lane
 /// in the subscribers before it. So a task on which any subscriber's progress depends, directly or
@@ -157,8 +159,8 @@ fn next_id() -> SubscriberId {
 /// Each producer's items arrive in that producer's order, at every subscriber. Precisely: take two
 /// items sent through one broadcast to one lane, where the commit of the first had returned before
 /// the commit of the second began. Every subscriber that receives both receives the first one
-/// first. A commit is the last step of any sending door, a permit's `send` and `route` among them;
-/// when a permit was granted does not count.
+/// first. A commit is the last step of any sending door, a permit's [`send`](Permit::send) and
+/// [`route`](Permit::route) among them; when a permit was granted does not count.
 ///
 /// Nothing more is promised. Two sends that overlap in time may reach two subscribers in two
 /// orders:
@@ -406,8 +408,9 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   ///
   /// The subscriber starts at "now": it receives the items of the sends that are granted their
   /// room after it joined, and nothing earlier is replayed. A permit that was granted before it
-  /// joined does not reach it, even where that permit is sent later. A send that waits is woken,
-  /// and takes room in the newcomer too before it is granted.
+  /// joined does not reach it, even where that permit is sent later. A send that waits takes room
+  /// in the newcomer too before it is granted: changes of the set wake it, at least once after the
+  /// first one it has not seen, and its next poll sees them all.
   ///
   /// A sender of a channel that is closed already is accepted. It leaves when a send first finds
   /// its channel closed, which need not be the next send: a `try_reserve` that an earlier
@@ -423,13 +426,16 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   ///
   /// - Where the process has given every subscriber id it has, 2^64 − 1 of them: no id is given
   ///   twice. The panic is raised before anything is changed.
-  /// - Every send that waits is woken right after the change's lock, by whichever change takes it
-  ///   from the list of waiting sends: this call, or a change that overlaps it on another thread.
-  ///   This call can return before that other change has run a waker. A waker must keep the
-  ///   crate's contract ("Wakers, policies and items"). If one panics anyway, the panic unwinds
-  ///   out of the call that ran it. When that call is this one, the subscriber stays in the set
-  ///   and its id is not answered: a second `subscribe` with a sender of that channel answers
-  ///   [`AlreadySubscribed`], which carries it.
+  /// - A send that waits is woken right after the lock of the change that takes its waker from
+  ///   the list of waiting sends: this call, or a change that overlaps it on another thread.
+  ///   Changes coalesce until the send registers again: a send that waits is woken at least once
+  ///   after the first change it has not seen, and its next poll sees every change since. Whether
+  ///   a change can still take a send's waker is decided under the lock, by whether the send's
+  ///   place is still in the list. This call can return before that other change has run a
+  ///   waker. A waker must keep the crate's contract ("Wakers, policies and items"). If one
+  ///   panics anyway, the panic unwinds out of the call that ran it. When that call is this one,
+  ///   the subscriber stays in the set and its id is not answered: a second `subscribe` with a
+  ///   sender of that channel answers [`AlreadySubscribed`], which carries it.
   pub fn subscribe(
     &self,
     sender: Sender<T, L, Y>,
@@ -475,9 +481,11 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// - a send that begins after `unsubscribe` has returned neither waits for that subscriber nor
   ///   delivers to it. A send begins at its first poll: a future made earlier, and first polled
   ///   later, takes the new set;
-  /// - a send that waits when `unsubscribe` runs is woken. It gives back that subscriber's unit
-  ///   where it holds one, or leaves that subscriber's line where it waits there, and goes on
-  ///   with the others. So this is how a producer stops being paced by a subscriber that is stuck;
+  /// - a send that waits when `unsubscribe` runs gives back that subscriber's unit where it holds
+  ///   one, or leaves that subscriber's line where it waits there, and goes on with the others:
+  ///   changes of the set wake it, at least once after the first one it has not seen, and its
+  ///   next poll sees them all. So this is how a producer stops being paced by a subscriber that
+  ///   is stuck;
   /// - a commit that overlaps `unsubscribe` may or may not deliver its item there;
   /// - a permit granted earlier, and sent after `unsubscribe` has returned, does not deliver
   ///   there, and gives that unit back at its `send`. Until then it holds the unit;
@@ -487,20 +495,26 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   ///   included it, and is not counted.
   ///
   /// The broadcast lets go of its sender of that channel once nothing that began before
-  /// `unsubscribe` returned still holds the subscriber. A waiting send lets go as it wakes, and a
-  /// permit when it is sent or dropped. A change of the set that overlaps this one on another
-  /// thread, a `subscribe`, an `unsubscribe` or a departure, holds the set it replaced until it
-  /// has woken the sends that wait, right after its lock. With none of these under way, the
+  /// `unsubscribe` returned still holds the subscriber. A send that is not granted yet lets go
+  /// of it, its unit there and the snapshot that held the sender, when it next sees the change,
+  /// and may go on waiting at another subscriber after that; a permit lets go when it is sent or
+  /// dropped. A change of the set that overlaps this one on another thread, a `subscribe`, an
+  /// `unsubscribe` or a departure, holds the set it replaced until it has woken the sends it took
+  /// from the list of waiting sends, right after its lock. With none of these under way, the
   /// sender is gone when `unsubscribe` returns. Where it was the channel's last sender, the
   /// channel closes then.
   ///
   /// # Panics
   ///
-  /// Every send that waits is woken right after the change's lock, by whichever change takes it
-  /// from the list of waiting sends: this call, or a change that overlaps it on another thread.
-  /// This call can return before that other change has run a waker. A waker must keep the crate's
-  /// contract ("Wakers, policies and items"). If one panics anyway, the panic unwinds out of the
-  /// call that ran it. When that call is this one, the subscriber stays taken out.
+  /// A send that waits is woken right after the lock of the change that takes its waker from the
+  /// list of waiting sends: this call, or a change that overlaps it on another thread. Changes
+  /// coalesce until the send registers again: a send that waits is woken at least once after the
+  /// first change it has not seen, and its next poll sees every change since. Whether a change
+  /// can still take a send's waker is decided under the lock, by whether the send's place is
+  /// still in the list. This call can return before that other change has run a waker. A waker
+  /// must keep the crate's contract ("Wakers, policies and items"). If one panics anyway, the
+  /// panic unwinds out of the call that ran it. When that call is this one, the subscriber stays
+  /// taken out.
   pub fn unsubscribe(&self, id: SubscriberId) -> bool {
     let shared = &*self.shared;
     let old = {
@@ -527,9 +541,11 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// tells: calling it after every send costs nothing.
   ///
   /// The subscriber has left by then, as after an [`unsubscribe`](Self::unsubscribe): a departure
-  /// takes it out of the present set. A send or a permit that began before the departure still
-  /// holds the subscriber, and its sender of the channel, until that send ends or the permit is
-  /// sent or dropped. An `unsubscribe` is not recorded here: the caller did it.
+  /// takes it out of the present set. A send that began before the departure, and is not granted
+  /// yet, lets go of the subscriber, its unit there and the snapshot that holds its sender of the
+  /// channel, when it next sees the change, and may go on waiting at another subscriber after
+  /// that. A permit granted before the departure holds them until it is sent or dropped. An
+  /// `unsubscribe` is not recorded here: the caller did it.
   ///
   /// **A departure is found only by a send:** by a reserve that reads the subscriber's lane
   /// closed, or by a commit that the subscriber's channel refuses. Fairlane runs no task of its
@@ -551,7 +567,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     Some(id)
   }
 
-  /// Room in `lane` of every subscriber now, or why not: a [`Permit`]. It never waits.
+  /// Room in `lane` of every subscriber now, or why not: a [`Permit`]. It never waits for room.
   ///
   /// A subscriber whose channel is found closed leaves, as [`take_departed`](Self::take_departed)
   /// tells, and the reserve goes on with the others: a dead subscriber never refuses a send.
@@ -590,12 +606,13 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   ///
   /// It answers [`NoSubscribers`] where the broadcast has no subscriber, at once.
   ///
-  /// The send begins at the future's first poll, with the subscribers there are then. Any change
-  /// of the subscribers wakes a send that waits, and it goes on by the new set. A send that is
-  /// woken must be polled, or dropped: until then it keeps the room it holds, and a grant that is
-  /// its own. Where a waker that a poll runs panics, against its contract, the panic unwinds out
-  /// of the poll with no unit lost: the future still holds its room, and gives it back when it is
-  /// dropped.
+  /// The send begins at the future's first poll, with the subscribers there are then. After any
+  /// change of the subscribers, a send that waits goes on by the new set: changes of the set wake
+  /// it, at least once after the first one it has not seen, and its next poll sees them all. A
+  /// send that is woken must be polled, or dropped: until then it keeps the room it holds, and a
+  /// grant that is its own. Where a waker that a poll runs panics, against its contract, the panic
+  /// unwinds out of the poll with no unit lost: the future still holds its room, and gives it back
+  /// when it is dropped.
   ///
   /// # Cancel safety
   ///
@@ -1333,8 +1350,8 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Reserve<'_, T, L, Y> {
 
 /// A broadcast's reserve that borrows nothing, for a sink: [`Reserve`] without its borrow, over
 /// the same record and the same drop. Dropped while it waits, it gives back every unit it holds,
-/// and leaves the line it waits in. The broadcast's sinks, behind `futures-sink`, are its users;
-/// until they are written, only the laws make one.
+/// and leaves the line it waits in. Its users are the broadcast's sinks, behind `futures-sink`;
+/// the laws and the loom models make one too.
 #[cfg_attr(not(any(test, feature = "futures-sink")), allow(dead_code))]
 pub(crate) struct OwnedReserve<T, L: Lane, Y: Policy<L>> {
   /// `None` once it has answered: the permit took it.

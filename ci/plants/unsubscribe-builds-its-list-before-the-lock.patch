@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..8e0e1be 100644
+index 2e44cfe..26794ea 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -503,14 +503,15 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
-   /// call that ran it. When that call is this one, the subscriber stays taken out.
+@@ -517,14 +517,15 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+   /// taken out.
    pub fn unsubscribe(&self, id: SubscriberId) -> bool {
      let shared = &*self.shared;
 +    let stale = lock(&shared.subscribers).list.clone();

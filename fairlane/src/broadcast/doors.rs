@@ -1,5 +1,5 @@
 //! The sender's doors on a [`Broadcast`], each a composition of the fan-out's own three: the
-//! reserve that never waits, the reserve that waits, and the permit's commit.
+//! reserve that never waits for room, the reserve that waits, and the permit's commit.
 //!
 //! A door takes no room, gives none back, and leaves no line by itself. What a send takes is the
 //! fan-out's record, behind the reserve or the permit the door holds, and the record's drop is the
@@ -104,9 +104,11 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// # Cancel safety
   ///
   /// Dropping the future while it waits gives back every unit it holds, each to its lane's oldest
-  /// waiting reserve first, and leaves the line it waits in, passing on a grant it held there. No
-  /// change of the subscribers wakes it after that. So no unit is lost. It loses its place: a
-  /// reserve made again begins again, and joins at the back of each line it waits in.
+  /// waiting reserve first, and leaves the line it waits in, passing on a grant it held there. It
+  /// takes its place out of the list of waiting sends too: a waker that a change of the
+  /// subscribers took from that list before then may still run once, after the drop. So no unit
+  /// is lost. It loses its place: a reserve made again begins again, and joins at the back of each
+  /// line it waits in.
   ///
   /// # Panics
   ///
@@ -295,7 +297,7 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     self.sending_at(index_of(lane), lane, item)
   }
 
-  /// Commits `item` to `lane` of every subscriber now, or hands it back: it never waits.
+  /// Commits `item` to `lane` of every subscriber now, or hands it back: it never waits for room.
   /// [`try_reserve`](Self::try_reserve), then the permit's [`send`](Permit::send).
   ///
   /// A subscriber whose channel is found closed leaves, as
@@ -621,7 +623,9 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
 }
 
 /// The routed doors: on a broadcast whose item is a [`Routed`] message among the broadcast's own
-/// lanes, each sends a message to the lane it names, in every subscriber.
+/// lanes, each sends a message to the lane it names, in every subscriber. That lane is read from
+/// the original, and every copy is committed to it: a lane receives only its own variant where
+/// the message's `Clone` keeps its lane.
 impl<T: Clone + Routed<Lane = L>, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// [`send`](Self::send), to the lane `msg` names. The lane is read once, here: the wait, the
   /// grant and the commit all go to that lane, in every subscriber.
