@@ -36,9 +36,10 @@ on:
       - 'LICENSE-*'
       - '**.txt'
   workflow_dispatch:
-  # A weekly run of unchanged code is where a new nightly, a new clippy lint or a yanked dependency
+  # A monthly run of unchanged code is where a new nightly, a new clippy lint or a yanked dependency
   # shows up between merges. A `schedule` runs only the default branch's copy of the workflow.
-  schedule: [cron: "0 1 */7 * *"]
+  schedule: 
+    - cron: "0 1 1 * *"
 
 concurrency:
   # One run per workflow per ref, so a branch's CI reflects its tip and not a queue of superseded

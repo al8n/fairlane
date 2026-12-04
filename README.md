@@ -7,6 +7,7 @@ A bounded multi-lane MPMC channel: messages that name their own lane, a bound pe
 anti-starvation policy, batched receives, and both awaited and blocking doors.
 
 [<img alt="github" src="https://img.shields.io/badge/github-al8n/fairlane-8da0cb?style=for-the-badge&logo=Github" height="22">][Github-url]
+<img alt="LoC" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fgist.githubusercontent.com%2Fal8n%2F327b2a8aef9003246e45c6e47fe63937%2Fraw%2Ffairlane" height="22">
 [<img alt="Build" src="https://img.shields.io/github/actions/workflow/status/al8n/fairlane/ci.yml?logo=Github-Actions&style=for-the-badge" height="22">][CI-url]
 [<img alt="codecov" src="https://img.shields.io/codecov/c/gh/al8n/fairlane?style=for-the-badge&logo=codecov" height="22">][codecov-url]
 
@@ -57,7 +58,7 @@ class with its own queue and its own bound, so a full lane never holds a sender 
 
 ```toml
 [dependencies]
-fairlane = { version = "0.1", features = ["derive"] }
+fairlane = { version = "0.0.0", features = ["derive"] }
 ```
 
 ## Quick start

@@ -8,6 +8,7 @@ ignore:
   - "**/examples/*"
   - "**/tests/*"
   - "**/tests.rs"
+  - "fairlane-bench/*"
   - "ci/*"
 
 coverage:
