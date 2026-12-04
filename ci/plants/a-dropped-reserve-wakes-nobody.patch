@@ -1,0 +1,16 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+index dbc94e8..df9a623 100644
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -1102,10 +1102,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+   /// It is this module's alone, for its three drops, which have no other state to change first.
+   #[inline]
+   fn leave_reserve(&self, index: usize, wait: &mut Wait) {
+-    let left = self.lane_at(index).leave_reserve(wait);
+-    let mut wakes = Wakes::new();
+-    left.run(&mut wakes);
+-    wakes.finish();
++    drop(self.lane_at(index).leave_reserve(wait));
+   }
+ }
+ 

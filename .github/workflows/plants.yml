@@ -10,10 +10,11 @@ name: plants
 # It runs on a pull request labelled `plants`, at the moment the label is added, and by hand; not
 # on every push. Label a part's last push, or run it from Actions > plants > Run workflow.
 #
-# The laws it runs are unit tests of the `fairlane` crate (`ci/plants/manifest`), and the laws of
+# The laws it runs are unit tests of the `fairlane` crate (`ci/plants/manifest`), the laws of
 # fairlane's futures in `tokio::select!`, a test target of `fairlane-bench`
-# (`ci/plants/manifest-bench`). A loom model has no line in a manifest: it runs only under
-# `--cfg loom`, in `loom.yml`.
+# (`ci/plants/manifest-bench`), and loom models (`ci/plants/manifest-loom`). A model is run under
+# `--cfg loom`, in release, as `loom.yml` runs its groups, and its line also names the panic that
+# its plant predicts: the line passes only where the model failed with that panic.
 #
 # No `-Dwarnings`, unlike `ci.yml`: a plant may leave a name unused, and that must not keep its law
 # from running.

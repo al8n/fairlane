@@ -1,0 +1,16 @@
+diff --git a/fairlane/src/reserves.rs b/fairlane/src/reserves.rs
+index 033706d..873c5fa 100644
+--- a/fairlane/src/reserves.rs
++++ b/fairlane/src/reserves.rs
+@@ -280,7 +280,10 @@ impl Reserves {
+       };
+       (stored, granted)
+     };
+-    Left { stored, granted }
++    let mut wakes = Wakes::new();
++    Left { stored, granted }.run(&mut wakes);
++    wakes.finish();
++    Left::nothing()
+   }
+ 
+   /// Ends the wait of a reserve in line whose lane's room reads sealed, with no lock, and answers

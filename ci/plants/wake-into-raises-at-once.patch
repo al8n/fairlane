@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/wake.rs b/fairlane/src/wake.rs
+index aeac574..ec0da10 100644
+--- a/fairlane/src/wake.rs
++++ b/fairlane/src/wake.rs
+@@ -160,6 +160,7 @@ impl Staged {
+     for waker in self.more.drain(..) {
+       wakes.wake(Some(waker));
+     }
++    core::mem::replace(wakes, Wakes::new()).finish();
+   }
+ 
+   /// Wakes every waker kept, each under its own catch, and raises the first panic again once all

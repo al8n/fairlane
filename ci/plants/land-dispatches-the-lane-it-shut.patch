@@ -1,0 +1,19 @@
+diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+index 9f32fd2..dd78969 100644
+--- a/fairlane/src/channel.rs
++++ b/fairlane/src/channel.rs
+@@ -485,7 +485,13 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+   ) -> (Result<(), T>, Settled) {
+     let refund = Refund(self.lane_at(index));
+     let pushed = self.push(index, item, stamp);
+-    self.settle(index, refund, pushed)
++    let (verdict, mut settled) = self.settle(index, refund, pushed);
++    if let Some(shut) = settled.shut.take() {
++      let mut wakes = Wakes::new();
++      self.dispatch_lane(shut, &mut wakes);
++      wakes.finish();
++    }
++    (verdict, settled)
+   }
+ 
+   /// The push half of a commit: `item` at the next position of lane `index`, with the stamp in

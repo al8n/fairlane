@@ -655,6 +655,68 @@ fn mc12_a_spent_lane_read_ended_grants_no_reserve() {
   });
 }
 
+/// A spent lane wakes the reserve in its line, whoever sealed it. Capacity 2, the positions spent,
+/// and both units out in two owned permits. S1 and S2 each send through one: each finds the
+/// positions spent, closes the lane and hands its item back, and the send whose close sealed the
+/// lane's room wakes the reserves in its line. R polls a reserve once, with a waker that sets a
+/// flag. Once all three are joined, R's poll read `Closed`; or it joined the line before the seal,
+/// and then its flag is set, and polled again it reads `Closed`. Both units are back, and no
+/// reserve is counted as waiting.
+///
+/// R polls by hand and parks no thread, so that a wake that never comes fails an assertion. A
+/// thread parked for ever would end loom's run as a deadlock, and loom 0.7 reports one cleanly
+/// only where the thread that finds it holds nothing of the channel: a handle's drop calls into
+/// loom again as that panic unwinds, and the second panic aborts the process before libtest
+/// prints a verdict.
+///
+/// Its bound on branches is `md1`'s: three actors, and each send closes the lane, through its
+/// locks.
+#[test]
+fn mc13_a_spent_lane_wakes_the_reserve_in_its_line() {
+  model_with_branches(20_000, || {
+    let (tx, rx) = channel(2);
+    tx.shared().lane_at(0).ring.skip_to(crate::ring::LAST + 1);
+    let first = block_on(tx.reserve_owned(Single)).unwrap();
+    let second = block_on(tx.reserve_owned(Single)).unwrap();
+    let flag = std::sync::Arc::new(Flag(AtomicBool::new(false)));
+    let s1 = thread::spawn(move || first.send(1));
+    let s2 = thread::spawn(move || second.send(2));
+    let waiter = {
+      let waker = Waker::from(flag.clone());
+      let mut reserve = tx.reserve_owned(Single);
+      thread::spawn(move || {
+        let polled = Pin::new(&mut reserve)
+          .poll(&mut Context::from_waker(&waker))
+          .map_ok(drop);
+        (polled, reserve)
+      })
+    };
+    assert_eq!(s1.join().unwrap(), Err(SendError(1)));
+    assert_eq!(s2.join().unwrap(), Err(SendError(2)));
+    let (polled, mut reserve) = waiter.join().unwrap();
+    match polled {
+      Poll::Ready(verdict) => assert_eq!(verdict, Err(Closed), "a spent lane granted a reserve"),
+      Poll::Pending => {
+        assert!(
+          flag.0.load(SeqCst),
+          "a reserve waits in a closed lane, and nobody woke it"
+        );
+        assert!(
+          matches!(poll_once(&mut reserve), Poll::Ready(Err(Closed))),
+          "a reserve woken by its lane's close did not read `Closed`"
+        );
+      }
+    }
+    let snapshot = tx.snapshot();
+    assert_eq!(
+      (snapshot.remaining(Single), snapshot.senders_waiting(Single)),
+      (2, 0),
+      "a refused send's unit is lost, or a reserve is still counted as waiting"
+    );
+    drop((reserve, tx, rx));
+  });
+}
+
 /// An `upgrade` racing the last sender's drop. Where the upgrade counts its sender first, the
 /// drop closes nothing, and the upgraded sender is one of an open channel: it reads no close, and
 /// its `try_send` lands. Where the drop's decrement lands first, `upgrade` answers `None`. The
@@ -783,7 +845,7 @@ fn md2(fire_first: bool) {
   });
 }
 
-/// A waker that sets a flag: whether anyone told the receive that holds it.
+/// A waker that sets a flag: whether anyone told the wait that holds it.
 struct Flag(AtomicBool);
 
 impl std::task::Wake for Flag {

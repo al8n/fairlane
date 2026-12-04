@@ -4,9 +4,9 @@
 //!   the holder of the owner's lock changes. A waiter learns what happened to it by reading its own
 //!   state, so a wake carries nothing.
 //! - **Its waker is stored with it.** A notice to one waiter takes the waker out, for the caller to
-//!   wake after the lock. A broadcast changes every waiter's state and leaves each waker in its
+//!   wake after the lock. A notice to all changes every waiter's state and leaves each waker in its
 //!   place, on the owed list; [`dispatch`] then wakes them a fixed number at a time, each chunk
-//!   after the lock. So a broadcast needs no memory beyond the places themselves. Nothing here
+//!   after the lock. So a notice to all needs no memory beyond the places themselves. Nothing here
 //!   clones, wakes or drops a waker under the lock.
 //! - **The places live in one vector,** reused. The queued ones form a list through it, oldest
 //!   first, and the owed ones another, so a waiter that leaves leaves its list at once. The vector
@@ -53,9 +53,9 @@ struct Entry<X> {
   state: State,
   /// The waiter's own mark: for a receive, its notification identity.
   tag: X,
-  /// `Some` while queued, and while a broadcast's wake is owed.
+  /// `Some` while queued, and while the wake of a notice to all is owed.
   waker: Option<Waker>,
-  /// Whether it is on the owed list: a broadcast changed its state and left its waker here.
+  /// Whether it is on the owed list: a notice to all changed its state and left its waker here.
   owed: bool,
   /// The neighbours in its list: the line while queued, the owed list while owed.
   prev: usize,
@@ -95,7 +95,7 @@ pub(crate) struct Waiters<X = ()> {
   vacant: usize,
   /// The queued places, oldest first.
   line: List,
-  /// The places a broadcast left a waker in, to be woken.
+  /// The places a notice to all left a waker in, to be woken.
   owed: List,
   queued: usize,
   notified: usize,
@@ -246,7 +246,7 @@ impl<X> Waiters<X> {
   /// Notifies every waiter in line, and leaves each waker owed, for [`dispatch`] to wake.
   pub(crate) fn notify_all(&mut self) {
     self.notified += self.queued;
-    self.broadcast(State::Notified);
+    self.set_all(State::Notified);
   }
 
   /// Closes every waiter, queued or notified, and leaves the wakers of those in line owed, for
@@ -262,12 +262,12 @@ impl<X> Waiters<X> {
       }
     }
     self.notified = 0;
-    self.broadcast(State::Closed);
+    self.set_all(State::Closed);
     notified
   }
 
   /// Moves every waiter in line to `state` and onto the owed list, its waker left in place.
-  fn broadcast(&mut self, state: State) {
+  fn set_all(&mut self, state: State) {
     let mut at = self.line.head;
     while at != NIL {
       let entry = self.entry_at_mut(at);
@@ -305,7 +305,7 @@ impl<X> Waiters<X> {
 
   /// Frees the place of `key`, whatever its state, and answers the state it had and the waker it
   /// still held, for the caller to drop after the lock. An owed waker is the holder's own, polled
-  /// before the broadcast's wake reached it: it needs no wake.
+  /// before the wake of the notice to all reached it: it needs no wake.
   pub(crate) fn remove(&mut self, key: Key) -> (State, Option<Waker>) {
     let (state, owed) = {
       let entry = self.entry(&key);
@@ -400,9 +400,9 @@ impl<X> Waiters<X> {
   }
 }
 
-/// Wakes every waker a broadcast left owed in `line`, [`CHUNK`] at a time: each chunk is taken out
-/// under the lock into a buffer on the stack, and woken after it. Fairlane allocates nothing here,
-/// so no allocation of its own stands between the broadcast's state changes and their wakes.
+/// Wakes every waker a notice to all left owed in `line`, [`CHUNK`] at a time: each chunk is taken
+/// out under the lock into a buffer on the stack, and woken after it. Fairlane allocates nothing
+/// here, so no allocation of its own stands between the notice's state changes and their wakes.
 pub(crate) fn dispatch<X>(line: &Mutex<Waiters<X>>, wakes: &mut Wakes) {
   loop {
     let mut chunk: [Option<Waker>; CHUNK] = [const { None }; CHUNK];

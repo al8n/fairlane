@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+index 9f32fd2..318c537 100644
+--- a/fairlane/src/channel.rs
++++ b/fairlane/src/channel.rs
+@@ -446,11 +446,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+   /// waiter's place, so a concurrent close may wake one of the lane's waiters before the unit has
+   /// gone back.
+   pub(crate) fn commit(&self, index: usize, item: T) -> Result<(), T> {
+-    // Declared after `item`, so that an unwind out of `stamp` gives the room back, and grants it,
+-    // before the item is dropped, as a refund after a commit does.
+-    let refund = Refund(self.lane_at(index));
+-    // Read here, before the item moves into the push, for the same reason.
+     let stamp = self.stamp(index);
++    let refund = Refund(self.lane_at(index));
+     let pushed = self.push(index, item, stamp);
+     let (verdict, Settled { waker, shut }) = self.settle(index, refund, pushed);
+     match shut {

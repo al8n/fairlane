@@ -20,6 +20,8 @@
 //! - **No user code runs under the lock.** A waker is cloned before the lock is taken; one taken
 //!   out under it is woken or dropped after it is let go. So even a waker that breaks its contract
 //!   by taking this lock again, through a fairlane call, finds it free.
+//! - **A release and a leave run no waker at all.** Each answers the wakers it took out, a leave
+//!   in a [`Left`], for its caller to run once the caller's own state changes are done.
 //! - **No user code runs while a place or a grant has no owner.** A reserve's [`Key`] stays in its
 //!   future across every waker clone. It leaves it under the lock, in the step that frees its
 //!   place; or with no lock where the room reads sealed, and the place is then the closer's.
@@ -45,6 +47,34 @@ pub(crate) enum Wait {
   /// In the line, or granted or closed and not yet told.
   Waiting(Key),
   Done,
+}
+
+/// What a reserve that left its line leaves its caller to run. None of it ran in the leave: a
+/// caller with more state to change, more units to give back for one, runs it after that.
+#[must_use = "the stored waker is to be dropped, and the granted reserve's woken"]
+pub(crate) struct Left {
+  /// The waker its place held: to be dropped.
+  pub(crate) stored: Option<Waker>,
+  /// The waker of the reserve its grant passed to: to be woken.
+  pub(crate) granted: Option<Waker>,
+}
+
+impl Left {
+  /// Nothing to run: the reserve was in no line, or its place is the closer's.
+  #[inline]
+  const fn nothing() -> Self {
+    Self {
+      stored: None,
+      granted: None,
+    }
+  }
+
+  /// Drops the stored waker, then wakes the granted reserve's, each under `wakes`'s catch.
+  #[inline]
+  pub(crate) fn run(self, wakes: &mut Wakes) {
+    wakes.discard(self.stored);
+    wakes.wake(self.granted);
+  }
 }
 
 pub(crate) struct Reserves {
@@ -220,13 +250,17 @@ impl Reserves {
 
   /// A reserve dropped while it waits: it gives up its place, or passes on a grant it holds.
   /// Where its lane's room reads sealed it holds neither, and takes no lock.
-  pub(crate) fn leave(&self, remaining: &Remaining, wait: &mut Wait) {
+  ///
+  /// It runs no waker. It answers the waker its place held, to be dropped, and the waker of the
+  /// reserve its grant passed to, to be woken; and neither, where the room read sealed or the
+  /// reserve was in no line.
+  pub(crate) fn leave(&self, remaining: &Remaining, wait: &mut Wait) -> Left {
     if !matches!(wait, Wait::Waiting(_)) {
-      return;
+      return Left::nothing();
     }
     // The seal first: where it reads set, the close has settled what this place held.
     if self.sealed_in_line(remaining, wait).is_some() {
-      return;
+      return Left::nothing();
     }
     let (stored, granted) = {
       let mut line = lock(&self.line);
@@ -246,10 +280,7 @@ impl Reserves {
       };
       (stored, granted)
     };
-    let mut wakes = Wakes::new();
-    wakes.discard(stored);
-    wakes.wake(granted);
-    wakes.finish();
+    Left { stored, granted }
   }
 
   /// Ends the wait of a reserve in line whose lane's room reads sealed, with no lock, and answers

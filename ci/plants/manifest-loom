@@ -1,0 +1,10 @@
+# One plant per line, as in `manifest`, for the loom models: a patch of this directory, the full
+# path of one model, and then, to the end of the line, the panic that the plant predicts.
+# `ci/plants.sh` runs the model under `--cfg loom`, in release, as `loom.yml` runs its groups. The
+# line passes only where libtest printed the model as FAILED and the output holds that text: loom
+# also fails a model that runs past its branch limit, and that is not the plant's red.
+#
+# The panic a line predicts is an assertion's, never loom's report of a deadlock. loom 0.7 panics
+# where it finds one, and a handle of the channel that is dropped as that panic unwinds calls into
+# loom again: the second panic aborts the process, and libtest prints no verdict.
+a-shut-lanes-wakes-are-dropped.patch models::channel::mc13_a_spent_lane_wakes_the_reserve_in_its_line a reserve waits in a closed lane, and nobody woke it

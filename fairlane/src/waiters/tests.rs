@@ -50,7 +50,7 @@ impl Tasks {
       .expect("the waker belongs to one of the tasks")
   }
 
-  /// The tasks a broadcast left owed, in order, every owed waker taken out.
+  /// The tasks a notice to all left owed, in order, every owed waker taken out.
   fn owed(&self, waiters: &mut Waiters) -> Vec<usize> {
     let mut owed = Vec::new();
     loop {
@@ -205,7 +205,7 @@ fn a_stored_waker_is_replaced_and_handed_back() {
 }
 
 #[test]
-fn a_broadcast_needs_no_memory_and_dispatch_wakes_every_chunk() {
+fn a_notice_to_all_needs_no_memory_and_dispatch_wakes_every_chunk() {
   let count = 2 * CHUNK + 3;
   let tasks = Tasks::new(count);
   let line = Mutex::new(Waiters::new());
@@ -244,7 +244,7 @@ fn a_waiter_that_leaves_before_its_owed_wake_takes_its_waker_and_the_rest_stay_o
   assert_eq!(tasks.which(&waker.expect("its own waker comes back")), 1);
   assert_eq!(waiters.notified(), 2);
   assert_eq!(tasks.owed(&mut waiters), [0, 2]);
-  // A close after the broadcast settles the grants without owing a second wake.
+  // A close after the notice to all settles the grants without owing a second wake.
   assert_eq!(waiters.close_all(), 2);
   assert!(tasks.owed(&mut waiters).is_empty());
   for key in keys {
