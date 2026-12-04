@@ -1380,7 +1380,6 @@ impl<T, L: Lane, Y: Policy<L>> Permit<T, L, Y> {
   }
 
   /// The index of the permit's lane, as the door that reserved resolved it.
-  #[cfg_attr(not(test), allow(dead_code))]
   #[inline]
   pub(crate) fn index(&self) -> usize {
     self.record.index

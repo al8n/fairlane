@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/doors.rs b/fairlane/src/broadcast/doors.rs
+index 0bafaea..f37e30f 100644
+--- a/fairlane/src/broadcast/doors.rs
++++ b/fairlane/src/broadcast/doors.rs
+@@ -953,7 +953,7 @@ impl<T: Clone + Routed<Lane = L>, L: Lane, Y: Policy<L>> Permit<T, L, Y> {
+ /// A zero timeout's answer, where the `try_` door refused the send: `Full` reads as `Timeout`.
+ fn zero_timeout<T>(refused: TrySendError<T>) -> SendTimeoutError<T> {
+   match refused {
+-    TrySendError::Full(item) => SendTimeoutError::Timeout(item),
++    TrySendError::Full(item) => SendTimeoutError::NoSubscribers(item),
+     TrySendError::NoSubscribers(item) => SendTimeoutError::NoSubscribers(item),
+   }
+ }

@@ -1,0 +1,1281 @@
+//! Laws of the sender's doors on a broadcast. Each door is the fan-out's reserve, its permit and
+//! its commit, put together, and answers as its twin on a channel does, with "every subscriber" in
+//! the place of "the channel". The fan-out's own laws run again through these doors: all or none
+//! without waiting, a panic in the caller's code, a dead subscriber, no subscriber, and the wakes
+//! of a departure.
+//!
+//! The awaited doors are polled by hand. The blocking doors with a deadline run through their
+//! private `_parked` forms with a scripted deadline, which never sleeps, and a limit is scripted
+//! the same way: a look is a poll of the limit, or a look at the deadline.
+
+use core::{
+  cell::Cell,
+  future::{Future, pending},
+  marker::PhantomPinned,
+  task::Waker,
+  time::Duration,
+};
+use std::{rc::Rc, time::Instant};
+
+use super::*;
+use crate::{
+  Routed,
+  broadcast::{
+    ReserveTimeoutError, ReserveUntil, RouteError, SendTimeoutError, Sending, SendingUntil,
+    TrySendError,
+  },
+  testing::{Scripted, Tally},
+};
+
+/// An item of one lane that names it: every committing door takes it, the plain ones and the
+/// routed ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Job(u32);
+
+impl Routed for Job {
+  type Lane = Single;
+
+  fn lane(&self) -> Single {
+    Single
+  }
+}
+
+/// A message that names its lane by a field, and counts the reads of its lane.
+#[derive(Clone)]
+struct Note<L> {
+  lane: L,
+  serial: u32,
+  reads: Rc<Cell<usize>>,
+}
+
+impl<L> Note<L> {
+  /// A message for `lane`, and the count of its lane's reads.
+  fn new(lane: L, serial: u32) -> (Self, Rc<Cell<usize>>) {
+    let reads = Rc::new(Cell::new(0));
+    (
+      Self {
+        lane,
+        serial,
+        reads: reads.clone(),
+      },
+      reads,
+    )
+  }
+}
+
+impl<L: Lane> Routed for Note<L> {
+  type Lane = L;
+
+  fn lane(&self) -> L {
+    self.reads.set(self.reads.get() + 1);
+    self.lane
+  }
+}
+
+/// A routed message of one lane whose `lane` sleeps for the time it holds.
+#[derive(Clone)]
+struct Slow(Duration);
+
+impl Routed for Slow {
+  type Lane = Single;
+
+  fn lane(&self) -> Single {
+    std::thread::sleep(self.0);
+    Single
+  }
+}
+
+/// A message whose `lane` panics, and whose drop reads the room left in its channel's lane.
+#[derive(Clone)]
+struct Unwinding {
+  tx: Sender<Unwinding>,
+  /// The room the drop read; `usize::MAX` until it runs.
+  seen: StdArc<AtomicUsize>,
+}
+
+impl Routed for Unwinding {
+  type Lane = Single;
+
+  fn lane(&self) -> Single {
+    panic!("a lane that panics");
+  }
+}
+
+impl Drop for Unwinding {
+  fn drop(&mut self) {
+    self
+      .seen
+      .store(self.tx.snapshot().remaining(Single), SeqCst);
+  }
+}
+
+/// An item with no `Debug`.
+struct Opaque;
+
+/// A channel of three lanes, each of `capacity`, served in strict order; subscribed.
+fn join_lanes<T>(
+  broadcast: &Broadcast<T, Three, Strict>,
+  capacity: usize,
+) -> Sub<T, Three, Strict> {
+  let options = Options::from_fn(|_| LaneOptions::new(cap(capacity)));
+  let (tx, rx) = channel_with::<T, Three, Strict>(options, Strict).unwrap();
+  let id = broadcast.subscribe(tx.clone()).unwrap();
+  Sub { id, tx, rx }
+}
+
+/// What a committing door answered, read the same way for every door.
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+  /// The item was committed.
+  Sent,
+  /// No subscriber took the item, and it came back.
+  NoSubscribers(Job),
+  /// The door found no room, at once or by its limit, and the item came back.
+  NoRoom(Job),
+}
+
+/// The answer of a door whose error is a send's.
+fn sent(answer: Result<(), SendError<Job>>) -> Answer {
+  match answer {
+    Ok(()) => Answer::Sent,
+    Err(SendError(job)) => Answer::NoSubscribers(job),
+  }
+}
+
+/// The answer of a door that never waits.
+fn tried(answer: Result<(), TrySendError<Job>>) -> Answer {
+  match answer {
+    Ok(()) => Answer::Sent,
+    Err(TrySendError::Full(job)) => Answer::NoRoom(job),
+    Err(TrySendError::NoSubscribers(job)) => Answer::NoSubscribers(job),
+  }
+}
+
+/// The answer of a door with a limit.
+fn limited(answer: Result<(), SendTimeoutError<Job>>) -> Answer {
+  match answer {
+    Ok(()) => Answer::Sent,
+    Err(SendTimeoutError::Timeout(job)) => Answer::NoRoom(job),
+    Err(SendTimeoutError::NoSubscribers(job)) => Answer::NoSubscribers(job),
+  }
+}
+
+/// What a door's future answers at its first poll, which must answer.
+fn at_once<F: Future + Unpin>(mut future: F) -> F::Output {
+  match poll_with(&mut future, Waker::noop()) {
+    Poll::Ready(output) => output,
+    Poll::Pending => panic!("the door answers at its first poll"),
+  }
+}
+
+/// Polls `sending`, which waits at `dead`, a full subscriber; closes `dead`'s channel, whose close
+/// wakes it; and polls it again, for its answer.
+fn closed_under<F: Future + Unpin>(mut sending: F, dead: &Sub<Job>) -> F::Output {
+  let (probe, waker) = Probe::new();
+  assert!(
+    poll_with(&mut sending, &waker).is_pending(),
+    "the send waits at the full subscriber"
+  );
+  assert_eq!(reading(dead).3, 1, "it stands in that subscriber's line");
+  assert!(dead.rx.close());
+  assert!(probe.take(), "the close woke the send");
+  match poll_with(&mut sending, &waker) {
+    Poll::Ready(output) => output,
+    Poll::Pending => panic!("the dead subscriber holds the send"),
+  }
+}
+
+/// The twelve doors of a broadcast that commit an item: each `send` door, and its `route` twin.
+#[derive(Debug, Clone, Copy)]
+enum Committing {
+  Send,
+  TrySend,
+  SendBlocking,
+  SendUntil,
+  SendTimeoutBlocking,
+  SendDeadlineBlocking,
+  Route,
+  TryRoute,
+  RouteBlocking,
+  RouteUntil,
+  RouteTimeoutBlocking,
+  RouteDeadlineBlocking,
+}
+
+impl Committing {
+  const ALL: [Self; 12] = [
+    Self::Send,
+    Self::TrySend,
+    Self::SendBlocking,
+    Self::SendUntil,
+    Self::SendTimeoutBlocking,
+    Self::SendDeadlineBlocking,
+    Self::Route,
+    Self::TryRoute,
+    Self::RouteBlocking,
+    Self::RouteUntil,
+    Self::RouteTimeoutBlocking,
+    Self::RouteDeadlineBlocking,
+  ];
+
+  /// Sends `job` through this door, on a broadcast none of whose subscribers is full, so that no
+  /// door waits. A door with a limit is given one that never comes, and a blocking door a deadline
+  /// an hour away.
+  fn send(self, broadcast: &Broadcast<Job>, job: Job) -> Answer {
+    let far = Duration::from_secs(3600);
+    match self {
+      Self::Send => sent(at_once(broadcast.send(Single, job))),
+      Self::TrySend => tried(broadcast.try_send(Single, job)),
+      Self::SendBlocking => sent(broadcast.send_blocking(Single, job)),
+      Self::SendUntil => limited(at_once(broadcast.send_until(Single, job, pending::<()>()))),
+      Self::SendTimeoutBlocking => limited(broadcast.send_timeout_blocking(Single, job, far)),
+      Self::SendDeadlineBlocking => {
+        limited(broadcast.send_deadline_blocking(Single, job, Instant::now() + far))
+      }
+      Self::Route => sent(at_once(broadcast.route(job))),
+      Self::TryRoute => tried(broadcast.try_route(job)),
+      Self::RouteBlocking => sent(broadcast.route_blocking(job)),
+      Self::RouteUntil => limited(at_once(broadcast.route_until(job, pending::<()>()))),
+      Self::RouteTimeoutBlocking => limited(broadcast.route_timeout_blocking(job, far)),
+      Self::RouteDeadlineBlocking => {
+        limited(broadcast.route_deadline_blocking(job, Instant::now() + far))
+      }
+    }
+  }
+
+  /// Sends `job` through this door's future, polled by hand, where the door has one: the future
+  /// waits at `dead`, which is full, until `dead`'s channel closes. `None` for a door that has no
+  /// future.
+  fn send_past_a_close(
+    self,
+    broadcast: &Broadcast<Job>,
+    job: Job,
+    dead: &Sub<Job>,
+  ) -> Option<Answer> {
+    Some(match self {
+      Self::Send => sent(closed_under(broadcast.send(Single, job), dead)),
+      Self::SendUntil => limited(closed_under(
+        broadcast.send_until(Single, job, pending::<()>()),
+        dead,
+      )),
+      Self::Route => sent(closed_under(broadcast.route(job), dead)),
+      Self::RouteUntil => limited(closed_under(
+        broadcast.route_until(job, pending::<()>()),
+        dead,
+      )),
+      _ => return None,
+    })
+  }
+}
+
+/// What a departure leaves, once a send of `Job(7)` through `door` met the second of two
+/// subscribers dead: the first holds the item; the second is named once, and counted no more; its
+/// room reads its capacity; and the broadcast let go of its sender.
+fn departed_alone(broadcast: &Broadcast<Job>, subs: &[Sub<Job>], door: &str) {
+  assert_eq!(
+    take(&subs[0]),
+    Some(Job(7)),
+    "{door}: the first subscriber holds the item"
+  );
+  assert_eq!(
+    broadcast.take_departed(),
+    Some(subs[1].id),
+    "{door}: the second departed"
+  );
+  assert_eq!(
+    broadcast.take_departed(),
+    None,
+    "{door}: its departure is named once"
+  );
+  assert_eq!(
+    broadcast.subscriber_count(),
+    1,
+    "{door}: it is counted no more"
+  );
+  assert_eq!(
+    reading(&subs[1]).2,
+    1,
+    "{door}: its unit went back once: its room reads its capacity, not one more"
+  );
+  assert_eq!(
+    subs[1].tx.sender_count(),
+    1,
+    "{door}: the broadcast let go of its sender"
+  );
+}
+
+/// The doors with a limit, awaited. With no subscriber each answers `NoSubscribers` at once, and
+/// with room in every subscriber its success, before any look at its limit. A limit that has come
+/// already makes each door its `try_` form: on a full subscriber each answers `Timeout`, a send's
+/// with its item, after one look, and nothing waits. A send that waits gives up at its limit: it
+/// hands its item back in `Timeout`; every unit it took went back; it has left the line it waited
+/// in; and no send of the broadcast waits.
+#[test]
+fn a_door_with_a_limit_gives_up_and_holds_nothing_awaited() {
+  let (_, waker) = Probe::new();
+  let early = Tally::default();
+  let empty = Broadcast::<Job>::new();
+  assert!(matches!(
+    poll_with(
+      &mut empty.reserve_until(Single, Scripted::at(&early, 1)),
+      &waker
+    ),
+    Poll::Ready(Err(ReserveTimeoutError::NoSubscribers))
+  ));
+  assert!(matches!(
+    poll_with(
+      &mut empty.send_until(Single, Job(0), Scripted::at(&early, 1)),
+      &waker
+    ),
+    Poll::Ready(Err(SendTimeoutError::NoSubscribers(Job(0))))
+  ));
+  let (broadcast, subs) = fanout::<Job>(&[1, 1]);
+  assert!(matches!(
+    poll_with(
+      &mut broadcast.reserve_until(Single, Scripted::at(&early, 1)),
+      &waker
+    ),
+    Poll::Ready(Ok(_))
+  ));
+  assert_eq!(early.looks.get(), 0, "no door looked at its limit");
+
+  subs[1].tx.try_send(Single, Job(0)).unwrap();
+  let come = Tally::default();
+  assert!(matches!(
+    poll_with(
+      &mut broadcast.reserve_until(Single, Scripted::at(&come, 1)),
+      &waker
+    ),
+    Poll::Ready(Err(ReserveTimeoutError::Timeout))
+  ));
+  assert!(matches!(
+    poll_with(
+      &mut broadcast.send_until(Single, Job(1), Scripted::at(&come, 1)),
+      &waker
+    ),
+    Poll::Ready(Err(SendTimeoutError::Timeout(Job(1))))
+  ));
+  assert!(matches!(
+    poll_with(
+      &mut broadcast.route_until(Job(2), Scripted::at(&come, 1)),
+      &waker
+    ),
+    Poll::Ready(Err(SendTimeoutError::Timeout(Job(2))))
+  ));
+  assert_eq!(come.looks.get(), 3, "each door looked once");
+  assert_eq!(
+    reading(&subs[0]),
+    (0, 0, 1, 0),
+    "A's unit went back each time"
+  );
+  assert_eq!(reading(&subs[1]).3, 0, "nothing waits at B");
+  assert_eq!(broadcast.waiting(), 0);
+
+  let waits = Tally::default();
+  let mut send = broadcast.send_until(Single, Job(3), Scripted::at(&waits, 2));
+  assert!(
+    poll_with(&mut send, &waker).is_pending(),
+    "the send waits at B, holding A"
+  );
+  assert_eq!(
+    (
+      reading(&subs[0]).1,
+      reading(&subs[1]).3,
+      broadcast.waiting()
+    ),
+    (1, 1, 1)
+  );
+  assert!(
+    matches!(
+      poll_with(&mut send, &waker),
+      Poll::Ready(Err(SendTimeoutError::Timeout(Job(3))))
+    ),
+    "the send gives up at its limit, and hands its item back"
+  );
+  assert_eq!(
+    reading(&subs[0]),
+    (0, 0, 1, 0),
+    "A's unit is back once the send gave up"
+  );
+  assert_eq!(reading(&subs[1]).3, 0, "it left B's line");
+  assert_eq!(broadcast.waiting(), 0, "no send of the broadcast waits");
+  drop(send);
+}
+
+/// A door with a limit that has answered polls nothing more. A reserve that its wait answered,
+/// once a receive granted it, and a send that its try answered: each, polled once more, answers
+/// `Pending`, and its limit's looks stay as they were.
+#[test]
+fn an_answered_door_with_a_limit_polls_nothing() {
+  let (broadcast, subs) = fanout::<Job>(&[1, 1]);
+  subs[1].tx.try_send(Single, Job(0)).unwrap();
+  let (probe, waker) = Probe::new();
+  let waited = Tally::default();
+  let mut reserve = broadcast.reserve_until(Single, Scripted::never(&waited));
+  assert!(
+    poll_with(&mut reserve, &waker).is_pending(),
+    "the reserve waits at B"
+  );
+  assert_eq!(waited.looks.get(), 1);
+  assert_eq!(take(&subs[1]), Some(Job(0)));
+  assert!(probe.take(), "the receive at B granted the reserve");
+  let Poll::Ready(Ok(permit)) = poll_with(&mut reserve, &waker) else {
+    panic!("the reserve is granted");
+  };
+  assert_eq!(
+    waited.looks.get(),
+    1,
+    "a door that its wait answered looks no more"
+  );
+  assert!(
+    poll_with(&mut reserve, &waker).is_pending(),
+    "a door that has answered answers `Pending`"
+  );
+  assert_eq!(waited.looks.get(), 1, "and polls no limit");
+  drop(reserve);
+  drop(permit);
+
+  let quick = Tally::default();
+  let mut send = broadcast.send_until(Single, Job(1), Scripted::never(&quick));
+  assert!(matches!(poll_with(&mut send, &waker), Poll::Ready(Ok(()))));
+  assert!(
+    poll_with(&mut send, &waker).is_pending(),
+    "a send that has answered answers `Pending`"
+  );
+  drop(send);
+  assert_eq!(quick.looks.get(), 0, "and polls no limit");
+}
+
+/// A door with a limit, dropped while it waits, holds nothing: every unit it took is back, it has
+/// left the line it waited in, and no send of the broadcast waits. Its limit is dropped once, and
+/// a send's item is dropped with it.
+#[test]
+fn a_dropped_door_with_a_limit_holds_nothing() {
+  let (broadcast, subs) = fanout::<Tracked>(&[1, 1]);
+  let filler = StdArc::new(Book::default());
+  subs[1]
+    .tx
+    .try_send(Single, Tracked::original(&filler))
+    .unwrap();
+  let (_, waker) = Probe::new();
+
+  let reserving = Tally::default();
+  let mut reserve = broadcast.reserve_until(Single, Scripted::never(&reserving));
+  assert!(
+    poll_with(&mut reserve, &waker).is_pending(),
+    "the reserve waits at B, holding A"
+  );
+  drop(reserve);
+  assert_eq!(
+    reading(&subs[0]),
+    (0, 0, 1, 0),
+    "the reserve's unit in A is back"
+  );
+  assert_eq!(
+    (reading(&subs[1]).3, broadcast.waiting()),
+    (0, 0),
+    "it left B's line, and no send waits"
+  );
+  assert_eq!(reserving.drops.get(), 1, "its limit was dropped once");
+
+  let book = StdArc::new(Book::default());
+  let sending = Tally::default();
+  let mut send = broadcast.send_until(Single, Tracked::original(&book), Scripted::never(&sending));
+  assert!(
+    poll_with(&mut send, &waker).is_pending(),
+    "the send waits at B, holding A"
+  );
+  drop(send);
+  assert_eq!(
+    reading(&subs[0]),
+    (0, 0, 1, 0),
+    "the send's unit in A is back"
+  );
+  assert_eq!(
+    (reading(&subs[1]).3, broadcast.waiting()),
+    (0, 0),
+    "it left B's line, and no send waits"
+  );
+  assert_eq!(sending.drops.get(), 1, "its limit was dropped once");
+  assert_eq!(book.dropped().len(), 1, "its item was dropped with it");
+}
+
+/// The doors with a deadline, blocking, through their private forms with a scripted deadline.
+/// With room each answers at once, and looks at no deadline. A deadline that has passed already
+/// makes each door its `try_` form: on a full subscriber each answers `Timeout`, a send's with its
+/// item, after one look, and nothing waits. A send that waits gives up at its deadline: it hands
+/// its item back in `Timeout`; every unit it took went back; it has left the line it waited in;
+/// and no send of the broadcast waits.
+#[test]
+fn a_door_with_a_deadline_gives_up_and_holds_nothing_blocking() {
+  let (broadcast, subs) = fanout::<Job>(&[1, 1]);
+  let early = Tally::default();
+  assert!(
+    broadcast
+      .reserve_parked(Single, &Scripted::at(&early, 1))
+      .is_ok()
+  );
+  assert_eq!(
+    early.looks.get(),
+    0,
+    "with room, the reserve looked at no deadline"
+  );
+
+  subs[1].tx.try_send(Single, Job(0)).unwrap();
+  let passed = Tally::default();
+  let deadline = Scripted::at(&passed, 1);
+  assert_eq!(
+    broadcast.reserve_parked(Single, &deadline).err(),
+    Some(ReserveTimeoutError::Timeout)
+  );
+  assert_eq!(
+    broadcast.send_parked(Single, Job(1), &deadline),
+    Err(SendTimeoutError::Timeout(Job(1)))
+  );
+  assert_eq!(
+    broadcast.route_parked(Job(2), &deadline),
+    Err(SendTimeoutError::Timeout(Job(2)))
+  );
+  drop(deadline);
+  assert_eq!(passed.looks.get(), 3, "each door looked once");
+  assert_eq!(
+    reading(&subs[0]),
+    (0, 0, 1, 0),
+    "A's unit went back each time"
+  );
+  assert_eq!(reading(&subs[1]).3, 0, "nothing waits at B");
+  assert_eq!(broadcast.waiting(), 0);
+
+  let waits = Tally::default();
+  let deadline = Scripted::at(&waits, 2);
+  assert_eq!(
+    broadcast.send_parked(Single, Job(3), &deadline),
+    Err(SendTimeoutError::Timeout(Job(3))),
+    "the send gives up at its deadline, and hands its item back"
+  );
+  drop(deadline);
+  assert_eq!(
+    waits.looks.get(),
+    2,
+    "the deadline passed once the send waited"
+  );
+  assert_eq!(
+    reading(&subs[0]),
+    (0, 0, 1, 0),
+    "A's unit is back once the send gave up"
+  );
+  assert_eq!(reading(&subs[1]).3, 0, "it left B's line");
+  assert_eq!(broadcast.waiting(), 0, "no send of the broadcast waits");
+}
+
+/// A zero timeout is the `try_` door. With room, the send commits at once; on a full subscriber
+/// the reserve answers `Timeout`, and the send and the route `Timeout` with their item; with no
+/// subscriber, each answers `NoSubscribers`, the send and the route with their item. Nothing waits.
+/// That a zero timeout takes no deadline, and reads no clock for one, is not seen here: every
+/// native target has a clock.
+#[test]
+fn a_zero_timeout_is_the_try_door_blocking() {
+  let zero = Duration::ZERO;
+  let (broadcast, subs) = fanout::<Job>(&[1, 1]);
+  assert_eq!(
+    broadcast.send_timeout_blocking(Single, Job(0), zero),
+    Ok(()),
+    "with room, the send commits"
+  );
+  assert_eq!(
+    broadcast.reserve_timeout_blocking(Single, zero).err(),
+    Some(ReserveTimeoutError::Timeout),
+    "a full subscriber: the reserve times out"
+  );
+  assert_eq!(
+    broadcast.send_timeout_blocking(Single, Job(1), zero),
+    Err(SendTimeoutError::Timeout(Job(1))),
+    "a full subscriber: the send hands its item back"
+  );
+  assert_eq!(
+    broadcast.route_timeout_blocking(Job(2), zero),
+    Err(SendTimeoutError::Timeout(Job(2))),
+    "a full subscriber: the route hands its message back"
+  );
+  for sub in &subs {
+    assert_eq!(
+      reading(sub),
+      (1, 0, 0, 0),
+      "the first item, and nothing held"
+    );
+  }
+  assert_eq!(broadcast.waiting(), 0);
+
+  for sub in &subs {
+    assert!(broadcast.unsubscribe(sub.id));
+  }
+  assert_eq!(
+    broadcast.reserve_timeout_blocking(Single, zero).err(),
+    Some(ReserveTimeoutError::NoSubscribers)
+  );
+  assert_eq!(
+    broadcast.send_timeout_blocking(Single, Job(3), zero),
+    Err(SendTimeoutError::NoSubscribers(Job(3)))
+  );
+  assert_eq!(
+    broadcast.route_timeout_blocking(Job(4), zero),
+    Err(SendTimeoutError::NoSubscribers(Job(4)))
+  );
+}
+
+/// A route takes its deadline before it reads its message's lane, so the time `lane` takes counts
+/// against the timeout. The one subscriber is full, and `lane` sleeps three times the timeout: the
+/// deadline has passed once `lane` returns, so the route answers `Timeout`, with the message, and
+/// joins no line. A helper frees room only once it sees a send in line, as a route that took its
+/// deadline after `lane` would be; it sees none. Only `lane`'s sleep is timed, and a sleep is never
+/// shorter than asked, so a slow runner cannot turn the law red.
+#[test]
+#[cfg_attr(miri, ignore = "real time")]
+fn a_route_takes_its_deadline_before_it_reads_its_lane_blocking() {
+  let timeout = Duration::from_millis(200);
+  let broadcast = Broadcast::<Slow>::new();
+  let (tx, rx) = bounded::<Slow>(cap(1)).unwrap();
+  broadcast.subscribe(tx.clone()).unwrap();
+  tx.try_send(Single, Slow(Duration::ZERO)).unwrap();
+  let answered = AtomicBool::new(false);
+  let (helper_tx, helper_rx) = (tx.clone(), rx.clone());
+  let routed = std::thread::scope(|scope| {
+    let answered = &answered;
+    scope.spawn(move || {
+      // Ends once the route has answered, or once it has freed room for a send in line.
+      while !answered.load(SeqCst) {
+        if helper_tx.snapshot().senders_waiting(Single) > 0 {
+          drop(helper_rx.try_recv());
+          return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+      }
+    });
+    let routed = broadcast.route_timeout_blocking(Slow(timeout * 3), timeout);
+    answered.store(true, SeqCst);
+    routed
+  });
+  assert!(
+    matches!(routed, Err(SendTimeoutError::Timeout(_))),
+    "the deadline was taken before the lane was read"
+  );
+  assert_eq!(tx.snapshot().queued(Single), 1, "nothing was committed");
+}
+
+/// A timeout too large to add to now is no limit: the door is its `_blocking` form. With room, the
+/// reserve answers its permit. With no subscriber, the reserve, the send and the route each answer
+/// `NoSubscribers` through the conversion of the error of their door with no limit, the send and
+/// the route with their item.
+#[test]
+fn a_timeout_too_large_to_add_is_no_limit() {
+  let broadcast = Broadcast::<Job>::new();
+  let sub = join(&broadcast, 1);
+  assert!(
+    broadcast
+      .reserve_timeout_blocking(Single, Duration::MAX)
+      .is_ok()
+  );
+  assert!(broadcast.unsubscribe(sub.id));
+  assert_eq!(
+    broadcast
+      .reserve_timeout_blocking(Single, Duration::MAX)
+      .err(),
+    Some(ReserveTimeoutError::NoSubscribers)
+  );
+  assert_eq!(
+    broadcast.send_timeout_blocking(Single, Job(1), Duration::MAX),
+    Err(SendTimeoutError::NoSubscribers(Job(1)))
+  );
+  assert_eq!(
+    broadcast.route_timeout_blocking(Job(2), Duration::MAX),
+    Err(SendTimeoutError::NoSubscribers(Job(2)))
+  );
+}
+
+/// Each routed door reads its message's lane once, on every path: committed at once, refused at
+/// once, given up at a limit or a deadline that had come, granted after a wait, and parked until a
+/// receive freed room.
+#[test]
+fn each_routed_door_reads_the_lane_once() {
+  let (broadcast, subs) = fanout::<Note<Single>>(&[1, 1]);
+  let (probe, waker) = Probe::new();
+  // Takes the item each subscriber holds, so that room comes back in both.
+  let drain = || {
+    for sub in &subs {
+      assert!(take(sub).is_some(), "the subscriber held an item");
+    }
+  };
+
+  let (msg, reads) = Note::new(Single, 1);
+  assert!(matches!(
+    poll_with(&mut broadcast.route(msg), &waker),
+    Poll::Ready(Ok(()))
+  ));
+  assert_eq!(reads.get(), 1, "route, committed at once");
+  // Both subscribers are full from here.
+  let (msg, reads) = Note::new(Single, 2);
+  assert!(matches!(
+    broadcast.try_route(msg),
+    Err(TrySendError::Full(_))
+  ));
+  assert_eq!(reads.get(), 1, "try_route, refused as full");
+  let come = Tally::default();
+  let (msg, reads) = Note::new(Single, 3);
+  assert!(matches!(
+    poll_with(
+      &mut broadcast.route_until(msg, Scripted::at(&come, 1)),
+      &waker
+    ),
+    Poll::Ready(Err(SendTimeoutError::Timeout(_)))
+  ));
+  assert_eq!(
+    reads.get(),
+    1,
+    "route_until, given up at a limit that had come"
+  );
+  let (msg, reads) = Note::new(Single, 4);
+  assert!(matches!(
+    broadcast.route_timeout_blocking(msg, Duration::ZERO),
+    Err(SendTimeoutError::Timeout(_))
+  ));
+  assert_eq!(reads.get(), 1, "route_timeout_blocking, of a zero timeout");
+  let (msg, reads) = Note::new(Single, 5);
+  assert!(matches!(
+    broadcast.route_deadline_blocking(msg, Instant::now()),
+    Err(SendTimeoutError::Timeout(_))
+  ));
+  assert_eq!(
+    reads.get(),
+    1,
+    "route_deadline_blocking, of a deadline that had passed"
+  );
+
+  let (msg, reads) = Note::new(Single, 6);
+  let mut sending = broadcast.route(msg);
+  assert!(
+    poll_with(&mut sending, &waker).is_pending(),
+    "the route waits"
+  );
+  drain();
+  assert!(probe.take(), "the receives granted the waiting route");
+  assert!(matches!(
+    poll_with(&mut sending, &waker),
+    Poll::Ready(Ok(()))
+  ));
+  drop(sending);
+  assert_eq!(reads.get(), 1, "route, granted after a wait");
+
+  let parked = Tally::default();
+  let (msg, reads) = Note::new(Single, 7);
+  assert!(
+    broadcast
+      .route_parked(msg, &Scripted::with(&parked, usize::MAX, 2, drain))
+      .is_ok()
+  );
+  assert_eq!(
+    reads.get(),
+    1,
+    "a blocking route, parked until a receive freed room"
+  );
+
+  drain();
+  let (msg, reads) = Note::new(Single, 8);
+  assert!(broadcast.route_blocking(msg).is_ok());
+  assert_eq!(reads.get(), 1, "route_blocking, committed at once");
+  drain();
+  let (msg, reads) = Note::new(Single, 9);
+  assert!(
+    broadcast
+      .route_timeout_blocking(msg, Duration::from_secs(3600))
+      .is_ok()
+  );
+  assert_eq!(reads.get(), 1, "route_timeout_blocking, committed at once");
+}
+
+/// A permit refuses a message of another lane before anything is committed, and gives back both
+/// the message and its room in every subscriber: the reserve that waits behind it in the first
+/// subscriber's line is woken, and granted. The message's lane was read once.
+#[test]
+fn a_permit_refuses_a_message_of_another_lane() {
+  let broadcast = Broadcast::<Note<Three>, Three, Strict>::new();
+  let mut subs: Vec<Sub<Note<Three>, Three, Strict>> =
+    (0..2).map(|_| join_lanes(&broadcast, 1)).collect();
+  in_order(&broadcast, &mut subs);
+  let permit = broadcast.try_reserve(Three::A).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut waiting = subs[0].tx.reserve(Three::A);
+  assert!(
+    poll_with(&mut waiting, &waker).is_pending(),
+    "a plain reserve waits behind the permit"
+  );
+
+  let (msg, reads) = Note::new(Three::B, 7);
+  let routed = permit.route(msg);
+  assert!(
+    matches!(routed, Err(RouteError::WrongLane(ref back)) if back.serial == 7),
+    "a message of another lane is refused, and handed back"
+  );
+  assert_eq!(reads.get(), 1, "its lane was read once");
+  assert!(
+    probe.take(),
+    "the refused permit's room went to the reserve in its line"
+  );
+  assert!(matches!(
+    poll_with(&mut waiting, &waker),
+    Poll::Ready(Ok(_))
+  ));
+  drop(waiting);
+  for sub in &subs {
+    let snapshot = sub.tx.snapshot();
+    for lane in Three::ALL {
+      assert_eq!(
+        snapshot.committed(lane),
+        0,
+        "{lane:?}: nothing was committed"
+      );
+    }
+  }
+  assert_eq!(
+    subs[1].tx.snapshot().remaining(Three::A),
+    1,
+    "the second subscriber's unit is back"
+  );
+}
+
+/// A permit checks the message's lane first. From a permit whose every subscriber has left, a
+/// message of another lane is still refused as `WrongLane`, and one of the permit's own lane comes
+/// back as `NoSubscribers`. Every unit is back.
+#[test]
+fn the_lane_check_comes_before_no_subscribers() {
+  let broadcast = Broadcast::<Note<Three>, Three, Strict>::new();
+  let sub = join_lanes(&broadcast, 2);
+  let first = broadcast.try_reserve(Three::A).unwrap();
+  let second = broadcast.try_reserve(Three::A).unwrap();
+  assert!(broadcast.unsubscribe(sub.id));
+  let (msg, _) = Note::new(Three::B, 1);
+  assert!(
+    matches!(first.route(msg), Err(RouteError::WrongLane(ref back)) if back.serial == 1),
+    "a message of another lane reads `WrongLane`"
+  );
+  let (msg, _) = Note::new(Three::A, 2);
+  assert!(
+    matches!(second.route(msg), Err(RouteError::NoSubscribers(ref back)) if back.serial == 2),
+    "a message of the permit's lane comes back"
+  );
+  assert_eq!(
+    sub.tx.snapshot().remaining(Three::A),
+    2,
+    "both permits' units are back"
+  );
+}
+
+/// Where a message's `lane` panics inside a permit's `route`, every unit of the permit goes back
+/// before the unwind drops the message: the message's drop finds its subscriber's one unit free.
+#[test]
+fn a_lane_that_panics_gives_the_room_back_before_the_message_drops() {
+  let broadcast = Broadcast::<Unwinding>::new();
+  let (tx, _rx) = bounded::<Unwinding>(cap(1)).unwrap();
+  broadcast.subscribe(tx.clone()).unwrap();
+  let seen = StdArc::new(AtomicUsize::new(usize::MAX));
+  let msg = Unwinding {
+    tx: tx.clone(),
+    seen: seen.clone(),
+  };
+  let permit = broadcast.try_reserve(Single).unwrap();
+  assert!(catch_unwind(AssertUnwindSafe(move || permit.route(msg))).is_err());
+  assert_eq!(
+    seen.load(SeqCst),
+    1,
+    "the room was back when the message dropped"
+  );
+  assert_eq!(tx.snapshot().remaining(Single), 1);
+}
+
+/// All or nothing, without waiting, through `try_send`. Three subscribers, the last one full:
+/// `try_send` hands the item back as `Full`, and at every subscriber nothing was committed,
+/// nothing is held, and what remains is what remained before.
+#[test]
+fn a_send_that_never_waits_commits_to_all_or_none() {
+  let (broadcast, subs) = fanout::<u32>(&[2, 2, 2]);
+  subs[2].tx.try_send(Single, 0).unwrap();
+  subs[2].tx.try_send(Single, 0).unwrap();
+  let before: Vec<_> = subs.iter().map(reading).collect();
+  let committed: Vec<u64> = subs
+    .iter()
+    .map(|sub| sub.tx.snapshot().committed(Single))
+    .collect();
+
+  assert_eq!(broadcast.try_send(Single, 7), Err(TrySendError::Full(7)));
+  for (at, sub) in subs.iter().enumerate() {
+    assert_eq!(
+      reading(sub),
+      before[at],
+      "subscriber {at} holds what it held before"
+    );
+    assert_eq!(reading(sub).1, 0, "no unit of subscriber {at} is held");
+    assert_eq!(sub.tx.snapshot().committed(Single), committed[at]);
+  }
+  assert_eq!(broadcast.waiting(), 0, "it never waits");
+}
+
+/// A `Clone` that panics in a one-step send commits nothing. Three subscribers; the item's second
+/// clone panics, inside the poll of `send`. No subscriber holds the item, and every unit is back;
+/// the one copy made, and then the item, were each dropped once, by the unwind, and every unit was
+/// back by then. The future holds nothing after it: polled again, it answers `Pending`, and its
+/// drop drops nothing and gives nothing back.
+#[test]
+fn a_clone_that_panics_in_a_one_step_send_commits_nothing() {
+  let (broadcast, subs) = fanout::<Tracked>(&[1, 1, 1]);
+  let book = StdArc::new(Book::default());
+  book.clone_panics_at.store(2, SeqCst);
+  let senders: Vec<Sender<Tracked>> = subs.iter().map(|sub| sub.tx.clone()).collect();
+  book.watch(move || {
+    senders
+      .iter()
+      .all(|tx| tx.snapshot().remaining(Single) == 1)
+  });
+
+  let (_, waker) = Probe::new();
+  let mut sending = broadcast.send(Single, Tracked::original(&book));
+  let polled = catch_unwind(AssertUnwindSafe(|| poll_with(&mut sending, &waker)));
+  book.unwatch();
+  assert_eq!(
+    polled.map(|_| ()).map_err(message),
+    Err("a clone that panics".to_owned())
+  );
+  for sub in &subs {
+    assert_eq!(
+      reading(sub),
+      (0, 0, 1, 0),
+      "nothing is committed, and every unit is back"
+    );
+  }
+  let unwound = |copy| Dropped {
+    copy,
+    unwinding: true,
+    watched: true,
+  };
+  assert_eq!(
+    book.dropped(),
+    [unwound(1), unwound(0)],
+    "the copy made, then the item, each once, with every unit back first"
+  );
+  assert!(
+    poll_with(&mut sending, &waker).is_pending(),
+    "the future holds nothing: polled again, it answers `Pending`"
+  );
+  drop(sending);
+  assert_eq!(book.dropped().len(), 2, "its drop drops nothing more");
+  for sub in &subs {
+    assert_eq!(reading(sub), (0, 0, 1, 0), "and gives nothing back");
+  }
+}
+
+/// A `stamp` that panics in a one-step send commits nothing. Three subscribers, each under its own
+/// policy; the second subscriber's `stamp` panics, inside the poll of `send`. The first's was read,
+/// and no subscriber holds the item: every stamp is read before the first push. Every unit is
+/// back, and each copy was dropped once. The future holds nothing after it: polled again, it
+/// answers `Pending`.
+#[test]
+fn a_stamp_that_panics_in_a_one_step_send_commits_nothing() {
+  let broadcast = Broadcast::<Tracked, Three, Stamper>::new();
+  let mut subs: Vec<_> = (0..3).map(|_| join_three(&broadcast, 0)).collect();
+  in_order(&broadcast, &mut subs);
+  let book = StdArc::new(Book::default());
+
+  subs[1].tx.policy().armed.store(true, SeqCst);
+  let (_, waker) = Probe::new();
+  let mut sending = broadcast.send(Three::B, Tracked::original(&book));
+  let polled = catch_unwind(AssertUnwindSafe(|| poll_with(&mut sending, &waker)));
+  subs[1].tx.policy().armed.store(false, SeqCst);
+  assert_eq!(
+    polled.map(|_| ()).map_err(message),
+    Err("a stamp that panics".to_owned())
+  );
+  let stamps: Vec<usize> = subs
+    .iter()
+    .map(|sub| sub.tx.policy().stamps.load(SeqCst))
+    .collect();
+  assert_eq!(stamps, [1, 1, 0], "the stamps are read in the order");
+  for sub in &subs {
+    let snapshot = sub.tx.snapshot();
+    assert_eq!(
+      (snapshot.queued(Three::B), snapshot.remaining(Three::B)),
+      (0, 1),
+      "nothing is committed, and every unit is back"
+    );
+  }
+  let copies: Vec<usize> = book.dropped().iter().map(|dropped| dropped.copy).collect();
+  assert_eq!(
+    copies,
+    [1, 2, 0],
+    "the two copies, then the item, each once"
+  );
+  assert!(
+    poll_with(&mut sending, &waker).is_pending(),
+    "the future holds nothing: polled again, it answers `Pending`"
+  );
+}
+
+/// A dead subscriber holds no committing door. Two subscribers, the second closed before the send,
+/// through each of the twelve doors: the send commits to the first, and the second's departure is
+/// all it leaves. Then through each door's future, polled by hand: the second subscriber is full,
+/// the send waits at it, and its channel closes. The close wakes the send, and its next poll
+/// commits to the first in the same way.
+#[test]
+fn a_dead_subscriber_holds_no_committing_door() {
+  for door in Committing::ALL {
+    let (broadcast, subs) = fanout::<Job>(&[1, 1]);
+    assert!(subs[1].rx.close());
+    assert_eq!(
+      door.send(&broadcast, Job(7)),
+      Answer::Sent,
+      "{door:?}: the dead subscriber does not hold the send"
+    );
+    departed_alone(&broadcast, &subs, &format!("{door:?}"));
+  }
+  for door in Committing::ALL {
+    let (broadcast, subs) = fanout::<Job>(&[1, 1]);
+    let held = subs[1].tx.try_reserve(Single).unwrap();
+    let Some(answer) = door.send_past_a_close(&broadcast, Job(7), &subs[1]) else {
+      continue;
+    };
+    drop(held);
+    assert_eq!(
+      answer,
+      Answer::Sent,
+      "{door:?}, waiting: the dead subscriber does not hold the send"
+    );
+    departed_alone(&broadcast, &subs, &format!("{door:?}, waiting"));
+  }
+}
+
+/// A subscriber closed after the grant departs at a permit's `route`: the route commits to the
+/// other, and the departure is all the dead one leaves.
+#[test]
+fn a_subscriber_closed_after_the_grant_departs_at_a_permits_route() {
+  let (broadcast, subs) = fanout::<Job>(&[1, 1]);
+  let permit = broadcast.try_reserve(Single).unwrap();
+  assert!(subs[1].rx.close());
+  assert_eq!(
+    (broadcast.subscriber_count(), broadcast.take_departed()),
+    (2, None),
+    "a departure is found only by a send"
+  );
+  assert_eq!(permit.route(Job(7)), Ok(()));
+  departed_alone(&broadcast, &subs, "a permit's route");
+}
+
+/// No subscriber: each of the twelve doors refuses by name, and hands its item back. A permit
+/// whose subscribers have all left hands back the message its `route` was given, and every unit
+/// is back. And the refusal is not final: after a `subscribe`, each door commits.
+#[test]
+fn a_broadcast_with_no_subscriber_refuses_every_committing_door() {
+  let broadcast = Broadcast::<Job>::new();
+  for door in Committing::ALL {
+    assert_eq!(
+      door.send(&broadcast, Job(1)),
+      Answer::NoSubscribers(Job(1)),
+      "{door:?}: refused by name, with the item"
+    );
+  }
+
+  let first = join(&broadcast, 1);
+  let second = join(&broadcast, 1);
+  let permit = broadcast.try_reserve(Single).unwrap();
+  assert!(broadcast.unsubscribe(first.id));
+  assert!(broadcast.unsubscribe(second.id));
+  assert_eq!(
+    permit.route(Job(2)),
+    Err(RouteError::NoSubscribers(Job(2))),
+    "none of the permit's subscribers is left"
+  );
+  assert_eq!(reading(&first), (0, 0, 1, 0));
+  assert_eq!(reading(&second), (0, 0, 1, 0));
+
+  let third = join(&broadcast, 1);
+  for door in Committing::ALL {
+    assert_eq!(
+      door.send(&broadcast, Job(3)),
+      Answer::Sent,
+      "{door:?}: after a `subscribe`, the send commits"
+    );
+    assert_eq!(take(&third), Some(Job(3)), "{door:?}");
+  }
+}
+
+/// A departure that a `try_send` finds wakes the sends that wait right after its lock: before the
+/// send goes on to its item's `Clone`. Three subscribers of three lanes; a reserve sleeps in the
+/// first one's lane A, which is full. The third subscriber closes, which reaches no line the
+/// reserve waits in. Another producer's `try_send` on lane B meets the closed subscriber and marks
+/// its departure, and its item's `clone` then panics. The sleeping reserve was woken all the same,
+/// and nothing was committed on lane B.
+#[test]
+fn a_departure_at_a_try_send_wakes_the_sends_that_wait() {
+  let broadcast = Broadcast::<Tracked, Three, Strict>::new();
+  let mut subs: Vec<Sub<Tracked, Three, Strict>> =
+    (0..3).map(|_| join_lanes(&broadcast, 1)).collect();
+  in_order(&broadcast, &mut subs);
+  let book = StdArc::new(Book::default());
+  subs[0]
+    .tx
+    .try_send(Three::A, Tracked::original(&book))
+    .unwrap();
+  let (probe, waker) = Probe::new();
+  let mut reserve = broadcast.reserve(Three::A);
+  assert!(
+    poll_with(&mut reserve, &waker).is_pending(),
+    "the reserve sleeps at the first subscriber's lane A"
+  );
+  assert_eq!(broadcast.waiting(), 1);
+  assert!(subs[2].rx.close());
+  assert!(
+    !probe.take(),
+    "the close reaches no line the reserve waits in"
+  );
+
+  let producer = broadcast.clone();
+  book.clone_panics_at.store(1, SeqCst);
+  let item = Tracked::original(&book);
+  let sent = catch_unwind(AssertUnwindSafe(move || producer.try_send(Three::B, item)));
+  book.clone_panics_at.store(0, SeqCst);
+  assert_eq!(
+    sent.map(|_| ()).map_err(message),
+    Err("a clone that panics".to_owned())
+  );
+  assert!(
+    probe.take(),
+    "the departure's wakes ran before the item's clone panicked"
+  );
+  assert_eq!(broadcast.take_departed(), Some(subs[2].id));
+  for sub in &subs {
+    let snapshot = sub.tx.snapshot();
+    assert_eq!(
+      (snapshot.queued(Three::B), snapshot.remaining(Three::B)),
+      (0, 1),
+      "nothing was committed on lane B, and every unit is back"
+    );
+  }
+  drop(reserve);
+}
+
+/// The doors reach a channel through nothing but the fan-out's reserve, its permit and its commit.
+/// Read from the text of `broadcast.rs` and `broadcast/doors.rs`: neither names a lane's raw
+/// doors, the channel's commit or its halves, or a unit made by hand, and neither has a `Drop` of
+/// its own. A door that gave room back, or left a line, by itself would do the fan-out's work a
+/// second time, outside the one record whose drop the fan-out's own laws hold.
+#[test]
+fn the_doors_name_no_raw_door_of_a_channel() {
+  for (file, source) in [
+    ("broadcast.rs", include_str!("../../broadcast.rs")),
+    ("broadcast/doors.rs", include_str!("../doors.rs")),
+  ] {
+    for word in [
+      "poll_reserve",
+      "leave_reserve",
+      ".release(",
+      ".commit(",
+      "land(",
+      "dispatch_lane(",
+      "stamp(",
+      "lane_at(",
+      "Unit::granted",
+      "Drop for",
+    ] {
+      assert!(!source.contains(word), "`{file}` names `{word}`");
+    }
+  }
+}
+
+/// The errors of the doors are twins of the channel's: each says by name why the door refused, in
+/// the words of the error it reads as; none shows the item; a send's hands its item back from
+/// either variant; and each conversion keeps its variant.
+#[test]
+fn the_doors_errors_say_why_by_name() {
+  fn is_an_error<E: core::error::Error>(_: &E) {}
+
+  let timed_out = "timed out waiting for room in every subscriber";
+  assert_eq!(
+    TrySendError::Full(Opaque).to_string(),
+    TryReserveError::Full.to_string()
+  );
+  assert_eq!(
+    TrySendError::NoSubscribers(Opaque).to_string(),
+    NoSubscribers.to_string()
+  );
+  assert_eq!(ReserveTimeoutError::Timeout.to_string(), timed_out);
+  assert_eq!(
+    ReserveTimeoutError::NoSubscribers.to_string(),
+    NoSubscribers.to_string()
+  );
+  assert_eq!(SendTimeoutError::Timeout(Opaque).to_string(), timed_out);
+  assert_eq!(
+    SendTimeoutError::NoSubscribers(Opaque).to_string(),
+    NoSubscribers.to_string()
+  );
+  assert_eq!(
+    RouteError::WrongLane(Opaque).to_string(),
+    crate::RouteError::WrongLane(()).to_string()
+  );
+  assert_eq!(
+    RouteError::NoSubscribers(Opaque).to_string(),
+    NoSubscribers.to_string()
+  );
+
+  assert_eq!(format!("{:?}", TrySendError::Full(Opaque)), "Full(..)");
+  assert_eq!(
+    format!("{:?}", TrySendError::NoSubscribers(Opaque)),
+    "NoSubscribers(..)"
+  );
+  assert_eq!(
+    format!("{:?}", SendTimeoutError::Timeout(Opaque)),
+    "Timeout(..)"
+  );
+  assert_eq!(
+    format!("{:?}", SendTimeoutError::NoSubscribers(Opaque)),
+    "NoSubscribers(..)"
+  );
+  assert_eq!(
+    format!("{:?}", RouteError::WrongLane(Opaque)),
+    "WrongLane(..)"
+  );
+  assert_eq!(
+    format!("{:?}", RouteError::NoSubscribers(Opaque)),
+    "NoSubscribers(..)"
+  );
+  is_an_error(&TrySendError::Full(Opaque));
+  is_an_error(&ReserveTimeoutError::Timeout);
+  is_an_error(&SendTimeoutError::Timeout(Opaque));
+  is_an_error(&RouteError::WrongLane(Opaque));
+
+  assert_eq!(SendTimeoutError::Timeout(7).into_inner(), 7);
+  assert_eq!(SendTimeoutError::NoSubscribers(8).into_inner(), 8);
+  assert_eq!(
+    ReserveTimeoutError::from(NoSubscribers),
+    ReserveTimeoutError::NoSubscribers,
+    "a reserve's refusal converts as its variant"
+  );
+  assert_eq!(
+    SendTimeoutError::from(SendError(9)),
+    SendTimeoutError::NoSubscribers(9),
+    "a send's refusal converts as its variant"
+  );
+}
+
+/// The doors' futures need no pin, whatever their item, and show themselves. A law of the
+/// compiler's: it holds where this compiles. A limit that needs no pin keeps its door's future
+/// free of one.
+#[test]
+fn the_doors_futures_need_no_pin_and_show_themselves() {
+  type Limit = core::future::Pending<()>;
+
+  fn unpinned<X: Unpin>() {}
+  fn shows<X: core::fmt::Debug>() {}
+
+  unpinned::<Sending<'static, PhantomPinned, Single, DefaultPolicy<Single>>>();
+  unpinned::<ReserveUntil<'static, PhantomPinned, Single, DefaultPolicy<Single>, Limit>>();
+  unpinned::<SendingUntil<'static, PhantomPinned, Single, DefaultPolicy<Single>, Limit>>();
+  shows::<Sending<'static, PhantomPinned, Single, DefaultPolicy<Single>>>();
+  shows::<ReserveUntil<'static, PhantomPinned, Single, DefaultPolicy<Single>, Limit>>();
+  shows::<SendingUntil<'static, PhantomPinned, Single, DefaultPolicy<Single>, Limit>>();
+}

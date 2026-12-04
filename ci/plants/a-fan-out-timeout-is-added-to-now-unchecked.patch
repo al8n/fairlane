@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/doors.rs b/fairlane/src/broadcast/doors.rs
+index 0bafaea..7d232f1 100644
+--- a/fairlane/src/broadcast/doors.rs
++++ b/fairlane/src/broadcast/doors.rs
+@@ -179,7 +179,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+         TryReserveError::NoSubscribers => ReserveTimeoutError::NoSubscribers,
+       });
+     }
+-    match Instant::now().checked_add(timeout) {
++    match Some(Instant::now() + timeout) {
+       Some(deadline) => self.reserve_parked(lane, &deadline),
+       None => self
+         .reserve_blocking(lane)

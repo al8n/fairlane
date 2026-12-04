@@ -1,6 +1,14 @@
-//! Lane vocabularies shared by the unit tests.
+//! Lane vocabularies, wakers and scripted limits shared by the unit tests.
 
-use crate::lane::Lane;
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+  pin::Pin,
+  task::{Context, Poll},
+  time::Duration,
+};
+
+use crate::{lane::Lane, park::Deadline};
 
 /// Three lanes, none express by declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -124,6 +132,99 @@ pub(crate) fn poll_with<F: core::future::Future + Unpin>(
   waker: &std::task::Waker,
 ) -> core::task::Poll<F::Output> {
   core::pin::Pin::new(future).poll(&mut core::task::Context::from_waker(waker))
+}
+
+/// What a script counts, read by the test while the script is out with a door.
+#[derive(Default)]
+pub(crate) struct Tally {
+  /// The looks at the script.
+  pub(crate) looks: Cell<usize>,
+  /// The drops of the script.
+  pub(crate) drops: Cell<usize>,
+}
+
+/// The look at which a script runs the test's closure, and the closure.
+type Step<'a> = (usize, Box<dyn FnOnce() + 'a>);
+
+/// A limit, and a deadline, that does what the test wrote, look by look: at the look its step names
+/// it runs the test's closure, and from the look `fires` on it has come. It wakes nobody, and never
+/// sleeps: as a deadline it leaves no time to park.
+pub(crate) struct Scripted<'a> {
+  tally: &'a Tally,
+  fires: usize,
+  step: RefCell<Option<Step<'a>>>,
+}
+
+impl<'a> Scripted<'a> {
+  /// A limit that has come at look `fires`, and does nothing else.
+  pub(crate) fn at(tally: &'a Tally, fires: usize) -> Self {
+    Self {
+      tally,
+      fires,
+      step: RefCell::new(None),
+    }
+  }
+
+  /// A limit that never comes.
+  pub(crate) fn never(tally: &'a Tally) -> Self {
+    Self::at(tally, usize::MAX)
+  }
+
+  /// A limit that has come at look `fires`, and runs `step` at look `at`, before it answers.
+  pub(crate) fn with(tally: &'a Tally, fires: usize, at: usize, step: impl FnOnce() + 'a) -> Self {
+    let step: Box<dyn FnOnce() + 'a> = Box::new(step);
+    Self {
+      tally,
+      fires,
+      step: RefCell::new(Some((at, step))),
+    }
+  }
+
+  /// One look: counted, the closure run where it is due, and whether the limit has come.
+  fn look(&self) -> bool {
+    let looks = self.tally.looks.get() + 1;
+    self.tally.looks.set(looks);
+    let due = {
+      let mut step = self.step.borrow_mut();
+      if step.as_ref().is_some_and(|(at, _)| *at == looks) {
+        step.take()
+      } else {
+        None
+      }
+    };
+    if let Some((_, step)) = due {
+      step();
+    }
+    looks >= self.fires
+  }
+}
+
+impl Future for Scripted<'_> {
+  type Output = ();
+
+  fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+    if self.look() {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  }
+}
+
+impl Deadline for Scripted<'_> {
+  fn left(&self) -> Option<Duration> {
+    if self.look() {
+      None
+    } else {
+      Some(Duration::ZERO)
+    }
+  }
+}
+
+impl Drop for Scripted<'_> {
+  fn drop(&mut self) {
+    self.tally.drops.set(self.tally.drops.get() + 1);
+  }
 }
 
 pub(crate) use faulty::Faults;

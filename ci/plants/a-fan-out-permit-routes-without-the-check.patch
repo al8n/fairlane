@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/broadcast/doors.rs b/fairlane/src/broadcast/doors.rs
+index 0bafaea..e7b5862 100644
+--- a/fairlane/src/broadcast/doors.rs
++++ b/fairlane/src/broadcast/doors.rs
+@@ -939,11 +939,7 @@ impl<T: Clone + Routed<Lane = L>, L: Lane, Y: Policy<L>> Permit<T, L, Y> {
+     // unwind out of a send.
+     let permit = self;
+     let index = index_of(<T as Routed>::lane(&msg));
+-    if index != permit.index() {
+-      // Every unit goes back before the message is handed back.
+-      drop(permit);
+-      return Err(RouteError::WrongLane(msg));
+-    }
++    let _ = index;
+     permit
+       .send(msg)
+       .map_err(|SendError(msg)| RouteError::NoSubscribers(msg))

@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/doors.rs b/fairlane/src/broadcast/doors.rs
+index 0bafaea..e505e56 100644
+--- a/fairlane/src/broadcast/doors.rs
++++ b/fairlane/src/broadcast/doors.rs
+@@ -175,7 +175,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+     // A zero timeout is the `try_` door alone, and takes no deadline: some targets have no clock.
+     if timeout.is_zero() {
+       return self.try_reserve(lane).map_err(|error| match error {
+-        TryReserveError::Full => ReserveTimeoutError::Timeout,
++        TryReserveError::Full => ReserveTimeoutError::NoSubscribers,
+         TryReserveError::NoSubscribers => ReserveTimeoutError::NoSubscribers,
+       });
+     }

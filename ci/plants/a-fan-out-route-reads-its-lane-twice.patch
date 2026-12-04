@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/broadcast/doors.rs b/fairlane/src/broadcast/doors.rs
+index 0bafaea..9a3abde 100644
+--- a/fairlane/src/broadcast/doors.rs
++++ b/fairlane/src/broadcast/doors.rs
+@@ -651,6 +651,7 @@ impl<T: Clone + Routed<Lane = L>, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+   #[inline]
+   pub fn route(&self, msg: T) -> Sending<'_, T, L, Y> {
+     let lane = <T as Routed>::lane(&msg);
++    let _ = <T as Routed>::lane(&msg);
+     self.send(lane, msg)
+   }
+ 
