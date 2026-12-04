@@ -144,7 +144,9 @@ impl<S, W, F: Future + Unpin> Until<S, W, F> {
     match D::wait(wait, cx) {
       Poll::Pending => Poll::Pending,
       Poll::Ready(answer) => {
-        self.stage = Stage::Answered;
+        // `Answered` first, then the finished wait's drop, as where the door gives up: an
+        // assignment would drop the wait before it wrote the stage.
+        drop(mem::replace(&mut self.stage, Stage::Answered));
         Poll::Ready(answer)
       }
     }

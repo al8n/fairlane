@@ -868,7 +868,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   /// as a dropped wait does: such an item stays in the channel, and a notice the wait held is given
   /// again in its lane.
   ///
-  /// The limit here is complete already, as no timer is, and the door is polled once by hand:
+  /// The limit here is complete already, and the door is polled once by hand:
   ///
   /// ```
   /// use core::{
