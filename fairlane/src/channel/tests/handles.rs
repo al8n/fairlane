@@ -1,5 +1,5 @@
-//! Laws of the handles: the counts follow them, `same_channel` is identity, and a weak sender
-//! holds nothing open.
+//! Laws of the handles: the counts follow them, `same_channel` is identity, a weak sender holds
+//! nothing open, and a broadcast's subscription is one sender.
 
 use super::*;
 
@@ -165,4 +165,37 @@ fn an_upgrade_after_a_close_is_a_sender_of_a_closed_channel() {
     upgraded.try_send(Single, 1),
     Err(TrySendError::Closed(1))
   ));
+}
+
+/// C-1, for a subscription: a broadcast's subscriber is one sender of its channel. With every other
+/// `Sender` gone, `upgrade` answers `Some` while the subscription lives. After `unsubscribe`, with
+/// no send in flight, the broadcast holds no sender of the channel: the count fell, `upgrade`
+/// answers `None`, and the receiver reads `Ended`.
+#[test]
+fn a_subscription_is_one_sender() {
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let weak = tx.downgrade();
+  let broadcast = crate::Broadcast::<u32>::new();
+  let id = broadcast.subscribe(tx).unwrap();
+  assert_eq!(
+    rx.sender_count(),
+    1,
+    "the subscription is the channel's one sender"
+  );
+  let upgraded = weak.upgrade();
+  assert!(
+    upgraded.is_some(),
+    "the subscription holds the channel open"
+  );
+  drop(upgraded);
+  assert!(!rx.is_closed());
+
+  assert!(broadcast.unsubscribe(id));
+  assert_eq!(
+    rx.sender_count(),
+    0,
+    "the broadcast let go of its sender of the channel"
+  );
+  assert!(weak.upgrade().is_none());
+  assert!(matches!(rx.try_recv(), Err(Ended)));
 }

@@ -33,6 +33,7 @@ compile_error!(
   "fairlane needs 64-bit atomics: a ring position, which is an item's ordinal, is an `AtomicU64`"
 );
 
+pub use broadcast::shared::Broadcast;
 pub use channel::{bounded, channel, channel_with};
 #[cfg(feature = "test-util")]
 #[cfg_attr(docsrs, doc(cfg(feature = "test-util")))]
@@ -261,6 +262,7 @@ pub use fairlane_derive::Routed;
 #[cfg(all(doctest, feature = "derive"))]
 pub struct CallerEdition;
 
+pub mod broadcast;
 pub mod choice;
 #[cfg(feature = "futures-sink")]
 #[cfg_attr(docsrs, doc(cfg(feature = "futures-sink")))]

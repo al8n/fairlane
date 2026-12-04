@@ -26,6 +26,21 @@ pub(crate) fn downgrade<T>(arc: &Arc<T>) -> Weak<T> {
 #[cfg(loom)]
 pub(crate) use weak::downgrade;
 
+/// An `Arc` of a slice, holding the items of `items` in their order.
+#[cfg(not(loom))]
+#[inline]
+pub(crate) fn arc_slice<T>(items: Vec<T>) -> Arc<[T]> {
+  Arc::from(items)
+}
+
+/// An `Arc` of a slice, holding the items of `items` in their order. loom's `Arc` takes an unsized
+/// value only through `from_std`, from a std `Arc` that nothing else holds.
+#[cfg(loom)]
+#[inline]
+pub(crate) fn arc_slice<T>(items: Vec<T>) -> Arc<[T]> {
+  Arc::from_std(std::sync::Arc::from(items))
+}
+
 /// loom's `Arc` has no `Weak`. This stand-in, for that build alone, holds a strong `Arc` and
 /// always upgrades, and nothing a model checks is lost by it. std's `upgrade` fails only once the
 /// shared state is dropped, so only once every handle is gone, the last sender among them: by then
