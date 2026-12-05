@@ -1836,7 +1836,7 @@ fn the_handles_cross_threads_where_a_sender_does() {
 /// call need not name.
 #[test]
 fn the_fan_out_reaches_a_channel_through_its_doors_alone() {
-  let source = include_str!("shared.rs");
+  let source = include_str!("../shared.rs");
   for word in [
     ".commit(",
     "fn commit",

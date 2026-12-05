@@ -1167,7 +1167,7 @@ fn a_departure_at_a_try_send_wakes_the_sends_that_wait() {
 #[test]
 fn the_doors_name_no_raw_door_of_a_channel() {
   for (file, source) in [
-    ("broadcast.rs", include_str!("../../broadcast.rs")),
+    ("mod.rs", include_str!("../mod.rs")),
     ("broadcast/doors.rs", include_str!("../doors.rs")),
   ] {
     for word in [
