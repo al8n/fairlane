@@ -27,7 +27,10 @@ fn a_reserve_that_reads_closed_has_closed_its_lane() {
     state.ring.is_closed(),
     "the reserve marked the ring before it answered"
   );
-  assert_eq!(rx.try_recv().map(|received| received.is_some()), Err(Ended));
+  assert_eq!(
+    rx.try_recv().map(|received| received.is_some()),
+    Err(Ended(()))
+  );
   assert_eq!(permit.send(7), Err(SendError(7)));
 }
 
@@ -45,13 +48,16 @@ fn a_waiting_reserve_that_reads_closed_has_closed_its_lane() {
   assert!(!state.ring.is_closed(), "the seal alone marks nothing");
   assert!(matches!(
     poll_with(&mut waiting, &waker),
-    Poll::Ready(Err(Closed))
+    Poll::Ready(Err(Closed(_)))
   ));
   assert!(
     state.ring.is_closed(),
     "the reserve marked the ring before it answered"
   );
-  assert_eq!(rx.try_recv().map(|received| received.is_some()), Err(Ended));
+  assert_eq!(
+    rx.try_recv().map(|received| received.is_some()),
+    Err(Ended(()))
+  );
   assert_eq!(permit.send(7), Err(SendError(7)));
 }
 
@@ -172,7 +178,7 @@ fn a_reserve_first_polled_closed_does_not_wait_for_a_paused_closer() {
   let (closed, waited) = beside_a_paused_closer(|tx| {
     let (_, waker) = Probe::new();
     let mut waiting = tx.reserve(Single);
-    matches!(poll_with(&mut waiting, &waker), Poll::Ready(Err(Closed)))
+    matches!(poll_with(&mut waiting, &waker), Poll::Ready(Err(Closed(_))))
   });
   assert!(
     !waited,
@@ -198,7 +204,7 @@ fn a_reserve_in_line_told_closed_does_not_wait_for_a_paused_closer() {
     // This thread is the closer: its seal is set, and it has not let the line's lock go.
     let held = state.reserves.hold();
     let running = scope.spawn(move || {
-      let closed = matches!(poll_with(&mut waiting, &waker), Poll::Ready(Err(Closed)));
+      let closed = matches!(poll_with(&mut waiting, &waker), Poll::Ready(Err(Closed(_))));
       drop(waiting);
       closed
     });
@@ -272,7 +278,7 @@ fn the_last_senders_close_does_not_wait_for_the_closer_that_sealed() {
     // lock go.
     let held = state.reserves.hold();
     let running = scope.spawn(move || {
-      let closed = matches!(poll_with(&mut waiting, &waker), Poll::Ready(Err(Closed)));
+      let closed = matches!(poll_with(&mut waiting, &waker), Poll::Ready(Err(Closed(_))));
       // The future holds the last sender: its drop closes the channel from the sending side.
       drop(waiting);
       closed

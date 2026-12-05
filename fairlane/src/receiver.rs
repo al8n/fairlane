@@ -15,7 +15,7 @@ use crate::{
   arrivals::Receive,
   channel::Shared,
   choice::{Choice, Cut, choose, fits},
-  error::{Ended, RecvManyTimeoutError, RecvTimeoutError},
+  error::{ENDED, Ended, RecvManyTimeoutError, RecvTimeoutError},
   lane::{Lane, PerLane, Single, lane_count},
   park::{Deadline, park_on, park_on_until},
   policy::{DefaultPolicy, LaneView, Policy},
@@ -110,7 +110,7 @@ impl From<Ended> for RecvManyError {
 impl fmt::Display for RecvManyError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::Ended => fmt::Display::fmt(&Ended, f),
+      Self::Ended => fmt::Display::fmt(&ENDED, f),
       Self::EmptyQuota => f.write_str("the quota admits no lane"),
     }
   }
@@ -840,7 +840,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
         Ok(slot)
       }
       Took::Nothing => Ok(None),
-      Took::Ended => Err(Ended),
+      Took::Ended => Err(Ended::new()),
     }
   }
 
@@ -1372,7 +1372,7 @@ impl<T, L: Lane, Y: Policy<L>> Future for Recv<'_, T, L, Y> {
         Some(received) => Poll::Ready(Ok(received)),
         None => Poll::Pending,
       },
-      Poll::Ready(Err(_)) => Poll::Ready(Err(Ended)),
+      Poll::Ready(Err(_)) => Poll::Ready(Err(Ended::new())),
     }
   }
 }
@@ -1506,7 +1506,7 @@ impl<'a, T, L: Lane, Y: Policy<L>> Door for RecvDoor<'a, T, L, Y> {
         *stage = Stage::Answered;
         Some(Ok(received))
       }
-      Err(Ended) => {
+      Err(Ended(_)) => {
         *stage = Stage::Answered;
         Some(Err(RecvTimeoutError::Ended))
       }

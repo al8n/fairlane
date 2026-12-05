@@ -796,7 +796,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
             self.wait = Wait::Start;
             drop(spare);
           }
-          Poll::Ready(Err(Closed)) => {
+          Poll::Ready(Err(Closed(_))) => {
             self.wait = Wait::Start;
             drop(spare);
             break Found::Closed;

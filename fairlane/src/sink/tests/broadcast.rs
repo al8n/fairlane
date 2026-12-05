@@ -242,7 +242,7 @@ fn poll_close_lets_go_of_the_sinks_handle_and_of_no_more() {
     rx.try_recv().unwrap().map(|received| received.into_item()),
     Some(1)
   );
-  assert!(matches!(rx.try_recv(), Err(crate::Ended)));
+  assert!(matches!(rx.try_recv(), Err(crate::Ended(_))));
 }
 
 /// A routed sink routes. Each message lands in its own lane of every subscriber, its lane read

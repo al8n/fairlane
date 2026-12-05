@@ -377,7 +377,7 @@ fn a_lane_closes_alone_at_its_last_position() {
   let mut late = tx.reserve(Three::B);
   assert!(matches!(
     poll_with(&mut late, &waker),
-    Poll::Ready(Err(Closed))
+    Poll::Ready(Err(Closed(_)))
   ));
   assert_eq!(tx.try_send(Three::B, 3), Err(TrySendError::Closed(3)));
   assert!(!tx.is_closed(), "the channel stays open");

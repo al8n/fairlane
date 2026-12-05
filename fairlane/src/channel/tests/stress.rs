@@ -75,7 +75,7 @@ fn stress_every_item_once_and_in_its_lane_order() {
               match rx.try_recv() {
                 Ok(Some(received)) => got.push(received),
                 Ok(None) => std::thread::yield_now(),
-                Err(Ended) => break,
+                Err(Ended(_)) => break,
               }
             },
           }

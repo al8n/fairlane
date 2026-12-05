@@ -2,12 +2,23 @@ use core::fmt;
 
 use crate::receiver::RecvManyError;
 
+pub(crate) const ENDED: Ended = Ended::new();
+pub(crate) const CLOSED: Closed = Closed::new();
+
 /// Nothing more is taken in: the lane is closed.
 ///
 /// A close of the channel closes every lane, one after another. A lane also closes alone, once it
 /// has taken every item it can in its life ([`Received::ordinal`](crate::Received::ordinal)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Closed;
+pub struct Closed(pub(crate) ());
+
+impl Closed {
+  /// Creates a new `Closed` error.
+  #[inline]
+  pub(crate) const fn new() -> Self {
+    Self(())
+  }
+}
 
 impl fmt::Display for Closed {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -20,7 +31,15 @@ impl core::error::Error for Closed {}
 /// Nothing the receive admits is left, and none can come: every lane it admits is closed and
 /// empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Ended;
+pub struct Ended(pub(crate) ());
+
+impl Ended {
+  /// Creates a new `Ended` error.
+  #[inline]
+  pub(crate) const fn new() -> Self {
+    Self(())
+  }
+}
 
 impl fmt::Display for Ended {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -163,7 +182,7 @@ impl fmt::Display for ReserveTimeoutError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Timeout => f.write_str("timed out waiting for room in the lane"),
-      Self::Closed => fmt::Display::fmt(&Closed, f),
+      Self::Closed => fmt::Display::fmt(&CLOSED, f),
     }
   }
 }
@@ -244,7 +263,7 @@ impl fmt::Display for RecvTimeoutError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Timeout => f.write_str("timed out waiting for an item"),
-      Self::Ended => fmt::Display::fmt(&Ended, f),
+      Self::Ended => fmt::Display::fmt(&ENDED, f),
     }
   }
 }
@@ -290,7 +309,7 @@ impl fmt::Display for RecvManyTimeoutError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Timeout => f.write_str("timed out waiting for an item"),
-      Self::Ended => fmt::Display::fmt(&Ended, f),
+      Self::Ended => fmt::Display::fmt(&ENDED, f),
       Self::EmptyQuota => fmt::Display::fmt(&RecvManyError::EmptyQuota, f),
     }
   }

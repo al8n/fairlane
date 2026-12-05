@@ -926,7 +926,7 @@ fn a_commit_that_shuts_a_lane_wakes_its_waiters() {
   let (_, fine) = Probe::new();
   assert!(matches!(
     poll_with(&mut reserve, &fine),
-    Poll::Ready(Err(Closed))
+    Poll::Ready(Err(Closed(())))
   ));
   assert!(poll_with(&mut closed, &fine).is_ready());
   assert_eq!(
@@ -1546,7 +1546,7 @@ fn none_of_the_callers_code_runs_under_the_lock() {
   assert!(broadcast.unsubscribe(last_id));
   assert!(matches!(
     poll_with(&mut receive, &waker),
-    Poll::Ready(Err(Ended))
+    Poll::Ready(Err(Ended(_)))
   ));
 
   let notes = seen.lock().unwrap().clone();

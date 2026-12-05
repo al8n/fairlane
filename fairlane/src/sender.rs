@@ -124,7 +124,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
     let index = self.shared.resolve(lane);
     match self.try_reserve_at(index, lane) {
       Ok(permit) => Ok(permit),
-      Err(TryReserveError::Closed) => Err(Closed),
+      Err(TryReserveError::Closed) => Err(Closed::new()),
       Err(TryReserveError::Full) => park_on(self.reserve_at(index, lane)),
     }
   }
@@ -1289,7 +1289,7 @@ impl<T, L: Lane, Y: Policy<L>> Future for Sending<'_, T, L, Y> {
     };
     Poll::Ready(match permit {
       Ok(permit) => permit.send(item),
-      Err(Closed) => Err(SendError(item)),
+      Err(Closed(_)) => Err(SendError(item)),
     })
   }
 }

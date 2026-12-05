@@ -210,7 +210,7 @@ impl<T, S: Copy> LaneState<T, S> {
   /// itself rather than answer ahead of it, or wait for the close that set the seal.
   fn closed(&self, sealed: Sealed) -> Closed {
     self.mark(&sealed);
-    Closed
+    Closed::new()
   }
 
   /// Marks the ring of a lane whose room is sealed: the lane's close instant. No other code marks

@@ -165,7 +165,7 @@ impl Held {
               return Walked::Waiting;
             }
             Some(Ok(unit)) => Some(unit),
-            Some(Err(Closed)) => None,
+            Some(Err(Closed(_))) => None,
           },
         };
         match unit {
@@ -402,7 +402,7 @@ fn walk(seed: u64, steps: usize) {
             theirs,
             "try_recv, {at}"
           ),
-          Err(Ended) => assert!(ended && theirs.is_none(), "try_recv ended early, {at}"),
+          Err(Ended(_)) => assert!(ended && theirs.is_none(), "try_recv ended early, {at}"),
         }
       }
       16 if rng.one_in(3) => {
