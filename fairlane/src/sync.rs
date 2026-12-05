@@ -117,6 +117,7 @@ pub(crate) use cell::UnsafeCell;
 #[cfg(not(loom))]
 mod cell {
   /// `core::cell::UnsafeCell` with loom's access API, so one body of code runs under both.
+  #[repr(transparent)]
   pub(crate) struct UnsafeCell<T>(core::cell::UnsafeCell<T>);
 
   impl<T> UnsafeCell<T> {

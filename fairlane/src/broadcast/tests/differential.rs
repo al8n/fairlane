@@ -317,7 +317,7 @@ fn walk(seed: u64, steps: usize) {
         let mut model = Held::new();
         match (poll_with(&mut future, &waker), model.walk(&mut fan)) {
           (Poll::Ready(Ok(permit)), Walked::Granted) => granted.push(Granted { permit, model }),
-          (Poll::Ready(Err(NoSubscribers)), Walked::NoSubscribers) => {}
+          (Poll::Ready(Err(NoSubscribers(_))), Walked::NoSubscribers) => {}
           (Poll::Pending, Walked::Waiting) => waiting.push(Waiting {
             future,
             probe,
@@ -446,7 +446,7 @@ fn walk(seed: u64, steps: usize) {
             permit,
             model: pending.model,
           }),
-          (Poll::Ready(Err(NoSubscribers)), Walked::NoSubscribers) => {}
+          (Poll::Ready(Err(NoSubscribers(_))), Walked::NoSubscribers) => {}
           (ours, theirs) => panic!(
             "a woken reserve: ready {} for {theirs:?}, {at}",
             ours.is_ready()

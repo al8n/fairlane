@@ -56,7 +56,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     let index = index_of(lane);
     match self.try_reserve_at(index, lane) {
       Ok(permit) => Ok(permit),
-      Err(TryReserveError::NoSubscribers) => Err(NoSubscribers),
+      Err(TryReserveError::NoSubscribers) => Err(NoSubscribers::new()),
       Err(TryReserveError::Full) => park_on(self.reserve_at(index, lane)),
     }
   }
@@ -999,7 +999,7 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Future for Sending<'_, T, L, Y> {
     };
     Poll::Ready(match verdict {
       Ok(permit) => permit.send(item),
-      Err(NoSubscribers) => Err(SendError(item)),
+      Err(NoSubscribers(_)) => Err(SendError(item)),
     })
   }
 }

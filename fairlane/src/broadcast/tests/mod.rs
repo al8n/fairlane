@@ -953,7 +953,7 @@ fn a_broadcast_with_no_subscriber_refuses_by_name() {
   let mut reserve = broadcast.reserve(Single);
   assert!(matches!(
     poll_with(&mut reserve, &waker),
-    Poll::Ready(Err(NoSubscribers))
+    Poll::Ready(Err(NoSubscribers(_)))
   ));
   assert!(
     poll_with(&mut reserve, &waker).is_pending(),
@@ -1973,14 +1973,17 @@ fn a_commit_pairs_each_subscriber_with_its_own_stamp() {
 fn the_errors_say_why_by_name() {
   fn is_an_error<E: core::error::Error>(_: &E) {}
 
-  assert_eq!(NoSubscribers.to_string(), "the broadcast has no subscriber");
+  assert_eq!(
+    NoSubscribers::new().to_string(),
+    "the broadcast has no subscriber"
+  );
   assert_eq!(
     TryReserveError::Full.to_string(),
     "a subscriber's lane is full"
   );
   assert_eq!(
     TryReserveError::NoSubscribers.to_string(),
-    NoSubscribers.to_string()
+    NoSubscribers::new().to_string()
   );
   let refused = SendError(7_u32);
   assert_eq!(
@@ -1988,7 +1991,7 @@ fn the_errors_say_why_by_name() {
     "sending through a broadcast with no subscriber"
   );
   assert_eq!(format!("{refused:?}"), "SendError { .. }");
-  is_an_error(&NoSubscribers);
+  is_an_error(&NoSubscribers::new());
   is_an_error(&TryReserveError::Full);
   is_an_error(&refused);
   assert_eq!(refused.into_inner(), 7);

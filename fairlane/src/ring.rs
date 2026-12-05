@@ -67,6 +67,16 @@ struct Cell<T> {
   value: UnsafeCell<MaybeUninit<T>>,
 }
 
+impl<T> Cell<T> {
+  #[inline(always)]
+  const fn new(sequence: u64) -> Self {
+    Self {
+      sequence: AtomicU64::new(sequence),
+      value: UnsafeCell::new(MaybeUninit::uninit()),
+    }
+  }
+}
+
 /// Why a push committed nothing: its item comes back in either case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Refused<T> {
@@ -131,10 +141,7 @@ impl<T, S: Copy> Ring<T, S> {
     let mask = len as u64 - 1;
     let mut cells = Vec::new();
     cells.try_reserve_exact(len).ok()?;
-    cells.extend((0..=mask).map(|position| Cell {
-      sequence: AtomicU64::new(position),
-      value: UnsafeCell::new(MaybeUninit::uninit()),
-    }));
+    cells.extend((0..=mask).map(Cell::new));
     let stamps = if stamped {
       let mut stamps = Vec::new();
       stamps.try_reserve_exact(len).ok()?;

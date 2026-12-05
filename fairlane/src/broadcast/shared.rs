@@ -54,7 +54,7 @@ use crate::{
   policy::{DefaultPolicy, Policy},
   reserves::Wait,
   sender::Sender,
-  sync::{self, Arc, AtomicBool, AtomicUsize, Mutex, Ordering, lock},
+  sync::{self, Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering, lock},
   waiters::{Key, Waiters},
   wake::{Spare, Staged, Wakes},
 };
@@ -74,8 +74,8 @@ pub struct SubscriberId(u64);
 
 /// Takes the next id of `counter`, or none where the counter is spent. A spent counter stays
 /// spent: it never wraps onto an id that it gave before.
-pub(super) fn take_id(counter: &core::sync::atomic::AtomicU64) -> Option<SubscriberId> {
-  use core::sync::atomic::Ordering::Relaxed;
+pub(super) fn take_id(counter: &AtomicU64) -> Option<SubscriberId> {
+  use Ordering::Relaxed;
 
   // `fetch_update`'s own loop, written out: Rust deprecates `fetch_update` in favour of
   // `try_update`, which is newer than the crate's MSRV.
@@ -97,7 +97,7 @@ pub(super) fn take_id(counter: &core::sync::atomic::AtomicU64) -> Option<Subscri
 /// Where the process has spent its ids, 2^64 − 1 of them, as std's `ThreadId` does. So it is
 /// called with no lock held.
 fn next_id() -> SubscriberId {
-  static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+  static NEXT: AtomicU64 = AtomicU64::new(0);
   let Some(id) = take_id(&NEXT) else {
     panic!("fairlane: the process has spent every subscriber id");
   };
@@ -774,7 +774,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
       }
       let list = entries(&self.snapshot);
       if list.is_empty() {
-        return Poll::Ready(Err(NoSubscribers));
+        return Poll::Ready(Err(NoSubscribers::new()));
       }
       let found = loop {
         let Some(entry) = list.get(self.held) else {

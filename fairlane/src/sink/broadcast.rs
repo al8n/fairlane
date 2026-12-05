@@ -45,9 +45,7 @@ impl<T, L: Lane, Y: Policy<L>> Target for Broadcast<T, L, Y> {
     wait: &mut OwnedReserve<T, L, Y>,
     cx: &mut Context<'_>,
   ) -> Poll<Result<Permit<T, L, Y>, Refused>> {
-    wait
-      .poll(cx)
-      .map(|granted| granted.map_err(|NoSubscribers| Refused))
+    wait.poll(cx).map(|granted| granted.map_err(|_| Refused))
   }
 
   #[inline]
@@ -128,7 +126,7 @@ impl<T> fmt::Debug for SinkError<T> {
 impl<T> fmt::Display for SinkError<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::NoSubscribers(_) => fmt::Display::fmt(&NoSubscribers, f),
+      Self::NoSubscribers(_) => fmt::Display::fmt(&NoSubscribers::new(), f),
       Self::NotReady(_) => fmt::Display::fmt(&super::SinkError::NotReady(()), f),
       Self::Closed(_) => f.write_str("the sink was closed"),
     }
