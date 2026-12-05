@@ -471,7 +471,7 @@ fn a_sink_that_unwinds_while_granted_holds_nothing() {
 /// are those values' own drops, and no path of a sink can forget them.
 #[test]
 fn a_sink_names_no_raw_door_of_the_channel() {
-  let source = include_str!("../sink.rs");
+  let source = include_str!("../mod.rs");
   for word in [
     "poll_reserve",
     "leave_reserve",
