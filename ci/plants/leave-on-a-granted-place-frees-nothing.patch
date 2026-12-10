@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/reserves.rs b/fairlane/src/reserves.rs
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
 index 03cd223..4bc95d6 100644
---- a/fairlane/src/reserves.rs
-+++ b/fairlane/src/reserves.rs
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
 @@ -241,7 +241,7 @@ impl Reserves {
            remaining.update(|current| left(current, queued));
            None

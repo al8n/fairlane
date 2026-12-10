@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/sink.rs b/fairlane/src/sink.rs
+diff --git a/fairlane/src/sink/mod.rs b/fairlane/src/sink/mod.rs
 index 71b261e..332aa6b 100644
---- a/fairlane/src/sink.rs
-+++ b/fairlane/src/sink.rs
+--- a/fairlane/src/sink/mod.rs
++++ b/fairlane/src/sink/mod.rs
 @@ -209,6 +209,12 @@ impl<G: Target> LaneCore<G> {
    }
  }

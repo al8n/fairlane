@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/reserves.rs b/fairlane/src/reserves.rs
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
 index 03cd223..6d590a3 100644
---- a/fairlane/src/reserves.rs
-+++ b/fairlane/src/reserves.rs
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
 @@ -313,9 +313,6 @@ impl Reserves {
    /// taken back. The seal is the last change a closer makes under the lock, so every reserve in
    /// line is closed by the time the seal reads set.

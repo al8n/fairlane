@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/sink.rs b/fairlane/src/sink.rs
+diff --git a/fairlane/src/sink/mod.rs b/fairlane/src/sink/mod.rs
 index 5100d4a..16b9bb1 100644
---- a/fairlane/src/sink.rs
-+++ b/fairlane/src/sink.rs
+--- a/fairlane/src/sink/mod.rs
++++ b/fairlane/src/sink/mod.rs
 @@ -237,7 +237,6 @@ impl<G: Target> LaneCore<G> {
      // What the sink holds first: room gives itself back, and a wait leaves its line and passes on
      // a grant it was given. Then the target's handle: a sender, whose drop closes the channel only

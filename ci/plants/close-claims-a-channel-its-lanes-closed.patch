@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
 index c1ab39e..d1055f6 100644
---- a/fairlane/src/channel.rs
-+++ b/fairlane/src/channel.rs
+--- a/fairlane/src/channel/mod.rs
++++ b/fairlane/src/channel/mod.rs
 @@ -477,7 +477,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
      // Read before the swap: a channel whose lanes have all closed alone is closed already, and no
      // call closes it. One that reads it open and wins the swap closes it, whoever marks its last

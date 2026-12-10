@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/choice.rs b/fairlane/src/choice.rs
+diff --git a/fairlane/src/choice/mod.rs b/fairlane/src/choice/mod.rs
 index 4e10bea..94a2411 100644
---- a/fairlane/src/choice.rs
-+++ b/fairlane/src/choice.rs
+--- a/fairlane/src/choice/mod.rs
++++ b/fairlane/src/choice/mod.rs
 @@ -103,9 +103,8 @@ impl<L: Lane> Cut<L> {
            read_empty = true;
          }

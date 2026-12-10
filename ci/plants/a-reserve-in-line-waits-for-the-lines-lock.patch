@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/reserves.rs b/fairlane/src/reserves.rs
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
 index a19082e..a6aca05 100644
---- a/fairlane/src/reserves.rs
-+++ b/fairlane/src/reserves.rs
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
 @@ -166,12 +166,6 @@ impl Reserves {
      let mut fresh: Option<Waker> = None;
      let mut checked = false;

@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/broadcast.rs b/fairlane/src/broadcast.rs
+diff --git a/fairlane/src/broadcast/mod.rs b/fairlane/src/broadcast/mod.rs
 index 44cf850..8cba708 100644
---- a/fairlane/src/broadcast.rs
-+++ b/fairlane/src/broadcast.rs
+--- a/fairlane/src/broadcast/mod.rs
++++ b/fairlane/src/broadcast/mod.rs
 @@ -206,7 +206,7 @@ impl<T> SendTimeoutError<T> {
  impl<T> From<SendError<T>> for SendTimeoutError<T> {
    #[inline]

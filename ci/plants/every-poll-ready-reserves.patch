@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/sink.rs b/fairlane/src/sink.rs
+diff --git a/fairlane/src/sink/mod.rs b/fairlane/src/sink/mod.rs
 index 5100d4a..fb1c677 100644
---- a/fairlane/src/sink.rs
-+++ b/fairlane/src/sink.rs
+--- a/fairlane/src/sink/mod.rs
++++ b/fairlane/src/sink/mod.rs
 @@ -210,8 +210,8 @@ impl<G: Target> LaneCore<G> {
      let Some(target) = &self.target else {
        return Poll::Ready(Err(G::closed(None)));

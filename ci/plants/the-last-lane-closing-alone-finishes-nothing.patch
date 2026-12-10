@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
 index c1ab39e..cd6b9f1 100644
---- a/fairlane/src/channel.rs
-+++ b/fairlane/src/channel.rs
+--- a/fairlane/src/channel/mod.rs
++++ b/fairlane/src/channel/mod.rs
 @@ -412,7 +412,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
      let state = self.lane_at(index);
      let sealed = state.close();

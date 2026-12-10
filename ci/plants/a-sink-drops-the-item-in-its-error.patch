@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/sink.rs b/fairlane/src/sink.rs
+diff --git a/fairlane/src/sink/mod.rs b/fairlane/src/sink/mod.rs
 index 5100d4a..ab3180d 100644
---- a/fairlane/src/sink.rs
-+++ b/fairlane/src/sink.rs
+--- a/fairlane/src/sink/mod.rs
++++ b/fairlane/src/sink/mod.rs
 @@ -251,7 +251,7 @@ impl<G: Commit> LaneCore<G> {
      // The room is out of the state before the commit runs: from then on it is the commit's, which
      // gives it back itself where it refuses, or where the caller's code unwinds in it.

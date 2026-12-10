@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/choice.rs b/fairlane/src/choice.rs
+diff --git a/fairlane/src/choice/mod.rs b/fairlane/src/choice/mod.rs
 index 4e10bea..8adeb41 100644
---- a/fairlane/src/choice.rs
-+++ b/fairlane/src/choice.rs
+--- a/fairlane/src/choice/mod.rs
++++ b/fairlane/src/choice/mod.rs
 @@ -88,7 +88,9 @@ impl<L: Lane> Cut<L> {
    /// busy.
    pub(crate) fn read(admits: impl Fn(usize) -> bool, mut holds: impl FnMut(usize) -> bool) -> Self {

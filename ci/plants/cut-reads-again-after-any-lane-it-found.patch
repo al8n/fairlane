@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/choice.rs b/fairlane/src/choice.rs
+diff --git a/fairlane/src/choice/mod.rs b/fairlane/src/choice/mod.rs
 index 4e10bea..65bee75 100644
---- a/fairlane/src/choice.rs
-+++ b/fairlane/src/choice.rs
+--- a/fairlane/src/choice/mod.rs
++++ b/fairlane/src/choice/mod.rs
 @@ -92,6 +92,7 @@ impl<L: Lane> Cut<L> {
        // Whether this pass read a lane empty, and whether it found another holding after that.
        let mut read_empty = false;

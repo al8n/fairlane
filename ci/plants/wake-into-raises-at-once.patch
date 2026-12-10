@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/wake.rs b/fairlane/src/wake.rs
+diff --git a/fairlane/src/wake/mod.rs b/fairlane/src/wake/mod.rs
 index aeac574..ec0da10 100644
---- a/fairlane/src/wake.rs
-+++ b/fairlane/src/wake.rs
+--- a/fairlane/src/wake/mod.rs
++++ b/fairlane/src/wake/mod.rs
 @@ -160,6 +160,7 @@ impl Staged {
      for waker in self.more.drain(..) {
        wakes.wake(Some(waker));

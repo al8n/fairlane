@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
 index 9f32fd2..dd78969 100644
---- a/fairlane/src/channel.rs
-+++ b/fairlane/src/channel.rs
+--- a/fairlane/src/channel/mod.rs
++++ b/fairlane/src/channel/mod.rs
 @@ -485,7 +485,13 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
    ) -> (Result<(), T>, Settled) {
      let refund = Refund(self.lane_at(index));
