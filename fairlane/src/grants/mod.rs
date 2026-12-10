@@ -18,7 +18,7 @@
 //! the close seals ([`reserves`](crate::reserves)).
 //!
 //! **A take** is one compare-and-swap that expects both flags clear and `granted` below the lane's
-//! limit, `received + capacity`, so the bound and the gate are read in the step that acts on them.
+//! limit, `received + capacity`, so the bound and both flags are read in the step that acts on them.
 //! The limit is read from a cache first. Where the cache reads full, the take loads `received`
 //! once and compares again, with the truth: a refusal by the count is made only on a limit loaded
 //! after the word it compares.
@@ -211,7 +211,7 @@ impl Grants {
     loop {
       match take(word, limit) {
         Ok(next) => {
-          // `SeqCst` on success: the bound, the gate and the seal are read in this one step. And
+          // `SeqCst` on success: the bound, `WAITING` and the seal are read in this one step. And
           // on failure: the word it answers can decide a refusal.
           match self
             .word
@@ -284,7 +284,7 @@ impl Grants {
   /// call still owes a pass.
   #[inline]
   pub(crate) fn wait(&self, read: u64) -> bool {
-    // `SeqCst` on success: the gate is set in the step that reads the word unchanged. On failure
+    // `SeqCst` on success: `WAITING` is set in the step that reads the word unchanged. On failure
     // the word is not used: the look loads it again, so the failure ordering could be weaker.
     self
       .word

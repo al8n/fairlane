@@ -1,10 +1,10 @@
 diff --git a/fairlane/src/grants/mod.rs b/fairlane/src/grants/mod.rs
-index 455c1af..3515cb3 100644
+index e21e728..ef80704 100644
 --- a/fairlane/src/grants/mod.rs
 +++ b/fairlane/src/grants/mod.rs
 @@ -286,10 +286,8 @@ impl Grants {
    pub(crate) fn wait(&self, read: u64) -> bool {
-     // `SeqCst` on success: the gate is set in the step that reads the word unchanged. On failure
+     // `SeqCst` on success: `WAITING` is set in the step that reads the word unchanged. On failure
      // the word is not used: the look loads it again, so the failure ordering could be weaker.
 -    self
 -      .word
