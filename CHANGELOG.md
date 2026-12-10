@@ -9,6 +9,9 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 
 ## Unreleased
 
+- A lane's life is 2^61 − 1 items, where 0.1 took 2^63 − 1: an item's ordinal stays below that
+  number.
+
 ## 0.1.1 (2026-12-04)
 
 0.1.0 was published the same day; 0.1.1 is the release to use.

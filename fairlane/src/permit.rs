@@ -46,7 +46,7 @@ impl<'a, T, L: Lane, Y: Policy<L>> Permit<'a, T, L, Y> {
   /// spins, then yields its thread, until that receiver runs again.
   ///
   /// It fails only where the permit's lane closed after the permit was granted: with the channel,
-  /// or alone, having taken its 2^63 − 1 items ([`Received::ordinal`](crate::Received::ordinal)).
+  /// or alone, having taken its 2^61 − 1 items ([`Received::ordinal`](crate::Received::ordinal)).
   /// It then hands the item back and lets the room go.
   ///
   /// On a channel of routed messages, the permit's lane is used as it is: the message's own lane

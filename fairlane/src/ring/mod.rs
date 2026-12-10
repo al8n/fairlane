@@ -4,10 +4,10 @@
 //! each cell may carry a stamp beside its item.
 //!
 //! - **Positions.** `tail` counts every position ever claimed by a push and `head` every position
-//!   ever claimed by a pop. Position `p` lives in cell `p & mask`. Positions run to `MARK - 2`, so
-//!   a ring takes 2^63 − 1 pushes in its life and the tail never carries into the mark: a push
-//!   that finds every position spent claims none and gets its item back. It marks nothing: its
-//!   lane then closes, which seals the lane's room before it marks the ring.
+//!   ever claimed by a pop. Position `p` lives in cell `p & mask`. Positions run to `LAST`,
+//!   2^61 − 2, so a ring takes 2^61 − 1 pushes in its life, and the tail stays far below the mark:
+//!   a push that finds every position spent claims none and gets its item back. It marks nothing:
+//!   its lane then closes, which seals the lane's room before it marks the ring.
 //! - **A cell's sequence** says whose turn it is at that cell: `p` while it is free for the push of
 //!   position `p`; `p + 1` once that push has written it; `p + len` once the pop of `p` has read
 //!   it, which frees it for the push of the next lap.
@@ -56,9 +56,15 @@ use crate::{
 /// The close mark: the top bit of the tail.
 const MARK: u64 = 1 << 63;
 
-/// The last position a push claims. Claiming the next would carry the tail into the mark, where a
-/// committed item would read as a closed, empty ring.
-pub(crate) const LAST: u64 = MARK - 2;
+/// The last position a push claims: 2^61 − 2. A push that reads the tail past it claims nothing.
+///
+/// Positions stay below 2^61, so that a count of positions and one capacity, each below 2^61, add
+/// up to less than 2^62: their sum fits in 62 bits, beside two bits of flags in one `u64`.
+pub(crate) const LAST: u64 = (1 << 61) - 2;
+
+// The tail, at most one past the last position, stays below 2^61, a quarter of the mark. No later
+// edit can raise the last position past that bound and still compile.
+const _: () = assert!(LAST + 1 < MARK >> 2);
 
 /// The fewest cells a ring has (see the module's sequences).
 const MIN_CELLS: usize = 2;

@@ -271,7 +271,7 @@ assert_eq!(broadcast.send_blocking(Single, 3).unwrap_err().into_inner(), 3);
   item there, and a permit granted before it, and sent after it has returned, does not.
 - **`take_departed()`** takes, oldest first, the id of a subscriber that left because a send found
   the lane it names closed there: with the subscriber's channel, or alone, having taken its
-  2^63 − 1 items, though the channel's other lanes are open. A departure is found only by a send:
+  2^61 − 1 items, though the channel's other lanes are open. A departure is found only by a send:
   fairlane runs no task of its own, so a subscriber whose channel has closed is still counted, and
   is not named, until a send meets it.
 - **`subscriber_count()`** is one reading, true at one instant during the call.

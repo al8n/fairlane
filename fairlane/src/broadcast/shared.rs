@@ -564,7 +564,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// sender of its own of that channel.
   ///
   /// It is the lane a send names that is read. A lane that closed alone, having taken its
-  /// 2^63 − 1 items ([`Received::ordinal`](crate::Received::ordinal)), reads closed too: its
+  /// 2^61 − 1 items ([`Received::ordinal`](crate::Received::ordinal)), reads closed too: its
   /// subscriber then leaves the broadcast entirely, though its channel is open.
   pub fn take_departed(&self) -> Option<SubscriberId> {
     let shared = &*self.shared;
