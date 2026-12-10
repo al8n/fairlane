@@ -166,3 +166,9 @@ poll-close-keeps-what-the-sink-holds.patch sink::tests::broadcast::poll_close_se
 the-sink-polls-its-wait-in-place.patch sink::tests::broadcast::a_sink_that_unwinds_while_granted_holds_nothing
 a-fan-out-sink-reads-no-subscribers-as-closed.patch sink::tests::broadcast::a_sink_with_no_subscriber_refuses_until_one_joins
 a-fan-out-sink-has-a-drop-of-its-own.patch sink::tests::broadcast::a_sink_names_no_raw_door_of_the_channel
+a-run-yields-its-items-last-first.patch ring::tests::a_run_takes_the_published_positions_in_order
+a-run-counts-a-cell-that-is-not-published.patch ring::tests::a_run_stops_at_a_position_that_is_not_published
+a-run-claims-past-what-it-was-asked.patch ring::tests::a_run_takes_no_more_than_it_is_asked
+a-run-frees-its-cells-at-its-claim.patch ring::tests::a_run_frees_a_cell_only_once_it_has_read_it
+a-dropped-run-leaves-its-cells-claimed.patch ring::tests::a_dropped_run_drops_its_items_once_and_frees_their_cells
+a-dropped-run-stops-at-an-item-whose-drop-panics.patch ring::tests::a_dropped_run_frees_its_cells_where_an_items_drop_panics

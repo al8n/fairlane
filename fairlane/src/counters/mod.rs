@@ -63,12 +63,19 @@ events! {
   PushSpin => "push_spin",
   /// One call of `Ring::pop`.
   PopCalls => "pop_calls",
-  /// One answer of `None` from `Ring::pop`.
+  /// One answer of `None` from the look that `Ring::pop` and `Ring::pop_run` share.
   PopEmpty => "pop_empty",
-  /// One compare-and-swap of the ring's head that lost.
+  /// One compare-and-swap of the ring's head, by `Ring::pop`, that lost.
   PopCasFail => "pop_cas_fail",
-  /// One wait of a pop for a cell that a push has claimed and not yet published.
+  /// One wait of `Ring::pop` or `Ring::pop_run` for a cell that a push has claimed and not yet
+  /// published.
   PopSpin => "pop_spin",
+  /// One call of `Ring::pop_run`.
+  RunCalls => "run_calls",
+  /// One run that `Ring::pop_run` claimed: a compare-and-swap of the ring's head that won.
+  RunClaims => "run_claims",
+  /// One compare-and-swap of the ring's head, by `Ring::pop_run`, that lost.
+  RunCasFail => "run_cas_fail",
   /// One acquisition of the lock of a lane's reserve line.
   ReserveLineLock => "reserve_line_lock",
   /// One acquisition of the lock of a lane's arrivals line.

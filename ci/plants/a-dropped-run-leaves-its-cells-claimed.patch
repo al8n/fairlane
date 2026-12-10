@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/ring/mod.rs b/fairlane/src/ring/mod.rs
+index 447aef2..ca9b831 100644
+--- a/fairlane/src/ring/mod.rs
++++ b/fairlane/src/ring/mod.rs
+@@ -645,9 +645,6 @@ impl<T, S: Copy> Drop for Run<'_, T, S> {
+       }
+     }
+ 
+-    // `next` reads each item out, and frees its cell, before the item is dropped.
+-    let rest = Rest(self);
+-    rest.0.by_ref().for_each(drop);
+   }
+ }
+ 

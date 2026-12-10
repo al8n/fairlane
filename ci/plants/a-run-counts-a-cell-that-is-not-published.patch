@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/ring/mod.rs b/fairlane/src/ring/mod.rs
+index 447aef2..67d4ab4 100644
+--- a/fairlane/src/ring/mod.rs
++++ b/fairlane/src/ring/mod.rs
+@@ -498,7 +498,7 @@ impl<T, S: Copy> Ring<T, S> {
+       let sequence = self.cells[(position & self.mask) as usize]
+         .sequence
+         .load(Ordering::Acquire);
+-      if sequence != position + 1 {
++      if false && sequence != position + 1 {
+         return (count, sequence);
+       }
+       count += 1;

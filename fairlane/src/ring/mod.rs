@@ -25,6 +25,12 @@
 //!   is not published leads it to the head and the tail, and decides "empty" from them alone.
 //!   Where the tail is past the head, a pusher has committed that position, and the pop waits for
 //!   its last instructions.
+//! - **A run** is a pop of several positions in one step. It reads the cells from the head, in
+//!   order, while they are published, up to its limit, and one compare-and-swap of the head claims
+//!   every position it read so. It loads no tail: it stops at the first position that is not
+//!   published, whether a push has claimed it or not. Only a run whose first cell is not published
+//!   looks at the head and the tail, as a pop does. It hands its items over in position order, and
+//!   frees each cell as it reads it.
 //! - **Orderings.** Every modification of the head and of the tail is a `SeqCst` read-modify-write,
 //!   and every head or tail read that decides "empty" is a `SeqCst` load, head first. So each such
 //!   load reads the last modification before it in the single total order `S`, and the two loads
@@ -34,7 +40,9 @@
 //!   cell `h` published, with `Acquire`, and the push of `h` moved the tail above `h` before the
 //!   `Release` that published it. So that move of the tail strongly happens before the move of the
 //!   head, and `S`, in which an operation that strongly happens before another comes first, places
-//!   it first.
+//!   it first. A run that moves the head from `h` to `h + k` read each of the cells `h` to
+//!   `h + k - 1` published before its claim, so the same holds for each of them: the tail was at
+//!   `h + k` or above, in `S`, before the head was.
 //!
 //!   A decision that reads `h` and then `t` with `h >= t` therefore saw head and tail meet at the
 //!   tail read's place in `S`: the ring was empty at that instant. A pop's first load of the head
@@ -50,12 +58,14 @@
 //!   tail, so no push is committed after the mark; one that loses to it gets its item back. The
 //!   mark is its lane's one close instant, and it asks for proof that the lane's room is sealed
 //!   ([`Sealed`]): a ring cannot be marked first, and the ring alone cannot mark itself.
-//! - **Progress.** No operation takes a lock, and none is lock-free in the formal sense: a push or a
-//!   pop descheduled after it claims its position, and before it publishes the cell, holds up the
-//!   pop of that position, or the next lap's push into that cell. That one spins, then yields its
-//!   thread, until the claimer runs again.
+//! - **Progress.** No operation takes a lock, and none is lock-free in the formal sense: a push or
+//!   a pop descheduled after it claims its position, and before it publishes the cell, holds up
+//!   the pop of that position, or the next lap's push into that cell. A run holds each of its cells
+//!   until it reads it, so a receiver descheduled inside a run holds up the next lap's pushes into
+//!   as many cells as the run has positions left. The one held up spins, then yields its thread,
+//!   until the claimer runs again. A run never waits once it holds a position.
 
-use core::{alloc::Layout, mem::MaybeUninit};
+use core::{alloc::Layout, mem::MaybeUninit, num::NonZeroUsize};
 
 use crossbeam_utils::CachePadded;
 
@@ -113,6 +123,29 @@ pub(crate) struct Popped<T, S> {
   pub(crate) item: T,
   /// `None` for a ring made without stamps.
   pub(crate) stamp: Option<S>,
+}
+
+/// A run: consecutive positions that one compare-and-swap of the head claimed, each of them
+/// published before the claim. [`Ring::pop_run`] answers it.
+///
+/// It hands its items over in position order, each with its ordinal and its stamp, and frees each
+/// cell as it reads it. Until then it holds the cell: a push of the next lap into that cell waits
+/// for the read.
+///
+/// Dropped before its end, it reads out and drops the items it has not handed over, in order, and
+/// frees their cells, even where an item's own drop panics. Those drops run while its later cells
+/// are still claimed.
+#[must_use = "a run that is dropped drops the items it has not handed over"]
+#[cfg_attr(
+  not(test),
+  allow(dead_code, reason = "the receive path does not take runs yet")
+)]
+pub(crate) struct Run<'a, T, S: Copy> {
+  ring: &'a Ring<T, S>,
+  /// The next position to hand over.
+  next: u64,
+  /// One past the run's last position.
+  end: u64,
 }
 
 pub(crate) struct Ring<T, S> {
@@ -327,7 +360,7 @@ impl<T, S: Copy> Ring<T, S> {
   /// that has claimed `head` and not yet published it. `spin` is the caller's, made once for its
   /// call, so that its waits back off in turn.
   ///
-  /// It is the only place in `pop` that loads the tail.
+  /// It is the only place in `pop` and `pop_run` that loads the tail.
   fn look(&self, head: u64, sequence: u64, spin: &Spin) -> Option<u64> {
     // `SeqCst`, the head and then the tail: the two loads of the "empty" decision (see the
     // module's orderings). A head that moved is the answer. Where `sequence` is above
@@ -387,6 +420,91 @@ impl<T, S: Copy> Ring<T, S> {
       ordinal: position,
       item,
       stamp,
+    }
+  }
+
+  /// Claims a run: the positions from the head that read published, in order, up to `max` and no
+  /// more than the ring has cells, with one compare-and-swap of the head. `None` is what `pop`'s
+  /// `None` is: head and tail met at an instant.
+  ///
+  /// A run stops at the first position that is not published, whether a push has claimed it or
+  /// not, and never waits for one once it holds a position. Where its first position is claimed
+  /// and not yet published, `pop_run` waits for it, as `pop` does. It loads no tail but in that
+  /// look: it finds its length from its own cells.
+  #[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the receive path does not take runs yet")
+  )]
+  pub(crate) fn pop_run(&self, max: NonZeroUsize) -> Option<Run<'_, T, S>> {
+    counters::hit(Event::RunCalls);
+    // One for the whole call, lent to each look, as in `pop`.
+    let spin = Spin::new();
+    // Each position of a run holds its cell until the run reads it, so a run takes no more
+    // positions than the ring has cells: one more than its mask.
+    let limit = max.min(NonZeroUsize::MIN.saturating_add(self.mask as usize));
+    // `Relaxed`, as `pop`'s first load: it decides nothing. A head that is stale by then fails the
+    // claim below, or is read again by the look's `SeqCst` load, and reaches no cell's item.
+    let mut head = self.head.load(Ordering::Relaxed);
+    loop {
+      let (count, sequence) = self.scan(head, limit);
+      if count == 0 {
+        head = self.look(head, sequence, &spin)?;
+        continue;
+      }
+      let end = head + count as u64;
+      // `SeqCst`, as every modification of the head, and strong: a failure that is spurious would
+      // scan again for nothing. It is the claim that makes the run the owner of its positions, and
+      // not the scan: a cell that the scan read published may since have been claimed by another
+      // pop, which then moved the head, and this compare-and-swap fails. On failure the head it
+      // read is checked by the next claim.
+      match self
+        .head
+        .compare_exchange(head, end, Ordering::SeqCst, Ordering::SeqCst)
+      {
+        Ok(_) => {
+          counters::hit(Event::RunClaims);
+          return Some(Run {
+            ring: self,
+            next: head,
+            end,
+          });
+        }
+        Err(seen) => {
+          counters::hit(Event::RunCasFail);
+          head = seen
+        }
+      }
+    }
+  }
+
+  /// How many positions from `head`, up to `limit`, read published, in order: the count stops at
+  /// the first cell whose sequence does not publish its position. It reads at most `limit` cells.
+  /// With the count comes the last sequence it read: where the count is zero, the sequence of the
+  /// cell of `head`, which the look takes.
+  ///
+  /// It claims nothing: a position it counts may meanwhile be claimed by another pop.
+  #[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the receive path does not take runs yet")
+  )]
+  #[inline]
+  fn scan(&self, head: u64, limit: NonZeroUsize) -> (usize, u64) {
+    let mut count = 0;
+    loop {
+      let position = head + count as u64;
+      // `Acquire`, as `pop`'s read of its cell: where it reads `position + 1`, the push's writes
+      // of the item and the stamp happen before the run's reads of them, and its move of the tail
+      // past `position` comes before the run's claim in `S`.
+      let sequence = self.cells[(position & self.mask) as usize]
+        .sequence
+        .load(Ordering::Acquire);
+      if sequence != position + 1 {
+        return (count, sequence);
+      }
+      count += 1;
+      if count == limit.get() {
+        return (count, sequence);
+      }
     }
   }
 
@@ -470,6 +588,66 @@ impl<T, S> Drop for Ring<T, S> {
         });
       }
     }
+  }
+}
+
+impl<T, S: Copy> Iterator for Run<'_, T, S> {
+  type Item = Popped<T, S>;
+
+  /// The run's next item, in position order. It reads the cell and frees it for the next lap
+  /// before it hands the item over, and no other code runs between the two.
+  fn next(&mut self) -> Option<Popped<T, S>> {
+    if self.next == self.end {
+      return None;
+    }
+    let position = self.next;
+    // Past `position` before its read, so that no path reads it twice.
+    self.next = position + 1;
+    let ring = self.ring;
+    // SAFETY: the run's claim, a compare-and-swap of the head from its first position to `end`,
+    // moved the head over `position`, so the run owns it: until the claim succeeded the head read
+    // the run's first position, so no pop had claimed any position at or above it, and none can
+    // now. Before the claim, the scan read the cell's sequence as `position + 1`, with `Acquire`.
+    // The claim, not the scan, is what this read rests on: a pop that claimed `position` after the
+    // scan read it would have moved the head, and the claim would have failed. The run frees the
+    // cell only below, after this one read, and `next` is already past it.
+    let popped = unsafe { ring.read_out(position) };
+    // `Release`, as `pop`'s: the push of the next lap reads it with `Acquire` before it writes the
+    // cell, so the reads above happen before that write. A run that holds every cell of the ring
+    // frees each as it reads it, so no item is written over before it is read.
+    ring.cells[(position & ring.mask) as usize]
+      .sequence
+      .store(position + ring.mask + 1, Ordering::Release);
+    Some(popped)
+  }
+
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    // At most the ring's cells, so it fits in a `usize`.
+    let left = (self.end - self.next) as usize;
+    (left, Some(left))
+  }
+}
+
+impl<T, S: Copy> ExactSizeIterator for Run<'_, T, S> {}
+
+impl<T, S: Copy> Drop for Run<'_, T, S> {
+  /// Reads out and drops what the run has not handed over, and frees those cells: a claimed cell
+  /// that is never read would hold the next lap's push into it for ever.
+  fn drop(&mut self) {
+    /// Goes on with the rest of the run as an item's drop unwinds, as std's `Vec::drain` does.
+    struct Rest<'r, 'a, T, S: Copy>(&'r mut Run<'a, T, S>);
+
+    impl<T, S: Copy> Drop for Rest<'_, '_, T, S> {
+      fn drop(&mut self) {
+        // A second item's drop that panics here, during the unwind, aborts the process, as it
+        // does in std's collections.
+        self.0.by_ref().for_each(drop);
+      }
+    }
+
+    // `next` reads each item out, and frees its cell, before the item is dropped.
+    let rest = Rest(self);
+    rest.0.by_ref().for_each(drop);
   }
 }
 

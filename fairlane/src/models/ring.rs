@@ -1,3 +1,5 @@
+use core::num::NonZeroUsize;
+
 use loom::{
   sync::{
     Arc,
@@ -8,6 +10,9 @@ use loom::{
 
 use super::model;
 use crate::ring::{LAST, Refused, Ring};
+
+/// A run of up to two positions.
+const TWO: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
 /// Two pushers, each with a permit, and one popper, on a ring of two cells. Both items are popped
 /// once, each with the ordinal its push answered.
@@ -190,5 +195,149 @@ fn mk5_the_last_position_is_committed_once() {
     assert_eq!(ring.pop().map(|popped| popped.ordinal), Some(LAST));
     assert!(ring.pop().is_none());
     assert!(!ring.is_ended());
+  });
+}
+
+/// A run beside a push that has claimed its position and not yet published it, on a ring of two
+/// cells that holds one item: the run takes the published position before it, and never that one.
+/// The pushed item comes by a later run, once, in order. Where the run would read the position that
+/// the push has claimed and not published, loom's cell tracking would report the read.
+#[test]
+fn mk6_a_run_stops_at_a_push_that_has_not_published() {
+  model(|| {
+    let ring = Arc::new(Ring::<u32, ()>::new(2, false).unwrap());
+    ring.push(10, || ()).unwrap();
+    let pusher = {
+      let ring = ring.clone();
+      thread::spawn(move || ring.push(20, || ()).unwrap())
+    };
+    let runner = {
+      let ring = ring.clone();
+      thread::spawn(move || {
+        let mut held = Vec::new();
+        while held.len() < 2 {
+          match ring.pop_run(TWO) {
+            Some(run) => held.extend(run.map(|popped| (popped.item, popped.ordinal))),
+            None => thread::yield_now(),
+          }
+        }
+        held
+      })
+    };
+    assert_eq!(pusher.join().unwrap(), 1);
+    let held = runner.join().unwrap();
+    assert_eq!(
+      held,
+      [(10, 0), (20, 1)],
+      "a run took an item out of order, or twice"
+    );
+    assert!(ring.pop().is_none());
+  });
+}
+
+/// Two runs of up to two, on a ring of four cells that holds four items, then the main thread pops
+/// the rest. Right after the two runs are joined, and before any pop, their positions are disjoint:
+/// a run owns only what its own compare-and-swap of the head claimed. Each run's positions follow
+/// one another, and over the runs and the rest every item is taken once. The items are integers,
+/// so a position read twice is a duplicate here, not a double drop.
+#[test]
+fn mk7_two_runs_take_disjoint_positions() {
+  model(|| {
+    let ring = Arc::new(Ring::<u64, ()>::new(4, false).unwrap());
+    for item in 0..4 {
+      assert_eq!(ring.push(item, || ()), Ok(item));
+    }
+    let runners: Vec<_> = (0..2)
+      .map(|_| {
+        let ring = ring.clone();
+        thread::spawn(move || {
+          ring
+            .pop_run(TWO)
+            .expect("a run of a ring that holds an item answered nothing")
+            .map(|popped| popped.ordinal)
+            .collect::<Vec<u64>>()
+        })
+      })
+      .collect();
+    let runs: Vec<Vec<u64>> = runners.into_iter().map(|h| h.join().unwrap()).collect();
+    let mut taken: Vec<u64> = runs.iter().flatten().copied().collect();
+    taken.sort_unstable();
+    assert!(
+      taken.windows(2).all(|pair| pair[0] != pair[1]),
+      "an item was taken twice"
+    );
+    for run in &runs {
+      assert!(
+        run.windows(2).all(|pair| pair[1] == pair[0] + 1),
+        "a run's positions do not follow one another"
+      );
+    }
+    while let Some(popped) = ring.pop() {
+      taken.push(popped.ordinal);
+    }
+    taken.sort_unstable();
+    assert_eq!(taken, [0, 1, 2, 3], "an item was never taken");
+  });
+}
+
+/// `mk2`, for a run: a run of one against a push that has moved the tail and not yet filled its
+/// cell. Where the runner saw the ring not empty, the run waits and takes the item.
+#[test]
+fn mk8_a_run_waits_for_a_claimed_cell() {
+  model(|| {
+    let ring = Arc::new(Ring::<u32, ()>::new(1, false).unwrap());
+    let pusher = {
+      let ring = ring.clone();
+      thread::spawn(move || ring.push(7, || ()).unwrap())
+    };
+    let runner = {
+      let ring = ring.clone();
+      thread::spawn(move || {
+        let seen = !ring.is_empty();
+        let taken: Vec<u32> = ring
+          .pop_run(NonZeroUsize::MIN)
+          .map_or_else(Vec::new, |run| run.map(|popped| popped.item).collect());
+        (seen, taken)
+      })
+    };
+    pusher.join().unwrap();
+    let (seen, taken) = runner.join().unwrap();
+    if seen {
+      assert_eq!(taken, [7], "a run beside a committed item returned nothing");
+    }
+  });
+}
+
+/// A run of both cells of a ring of two, against a push of the next lap into the first of them:
+/// the push waits for that cell's read. Both items arrive once, in order, the push answers the next
+/// position, and its item is popped after them. loom's cell tracking is the law here: no schedule
+/// writes a cell that its run has not read.
+#[test]
+fn mk9_a_run_of_every_cell_and_the_next_lap() {
+  model(|| {
+    let ring = Arc::new(Ring::<u32, ()>::new(2, false).unwrap());
+    ring.push(1, || ()).unwrap();
+    ring.push(2, || ()).unwrap();
+    let runner = {
+      let ring = ring.clone();
+      thread::spawn(move || {
+        ring
+          .pop_run(TWO)
+          .expect("a run of a ring that holds two items answered nothing")
+          .map(|popped| (popped.item, popped.ordinal))
+          .collect::<Vec<_>>()
+      })
+    };
+    let pusher = {
+      let ring = ring.clone();
+      thread::spawn(move || ring.push(3, || ()).unwrap())
+    };
+    assert_eq!(runner.join().unwrap(), [(1, 0), (2, 1)]);
+    assert_eq!(pusher.join().unwrap(), 2);
+    assert_eq!(
+      ring.pop().map(|popped| (popped.item, popped.ordinal)),
+      Some((3, 2))
+    );
+    assert!(ring.pop().is_none());
   });
 }
