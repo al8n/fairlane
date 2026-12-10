@@ -350,7 +350,7 @@ fn ma4_a_commit_and_a_receiver_going_to_sleep() {
 fn mc1_a_close_ends_a_parked_receiver() {
   model(|| {
     let (tx, rx) = channel(1);
-    let receiver = thread::spawn(move || matches!(rx.recv_blocking(), Err(Ended)));
+    let receiver = thread::spawn(move || matches!(rx.recv_blocking(), Err(Ended(_))));
     let closer = thread::spawn(move || {
       tx.close();
       tx
@@ -365,7 +365,7 @@ fn mc1_a_close_ends_a_parked_receiver() {
 fn mc1_the_last_sender_ends_a_parked_receiver() {
   model(|| {
     let (tx, rx) = channel(1);
-    let receiver = thread::spawn(move || matches!(rx.recv_blocking(), Err(Ended)));
+    let receiver = thread::spawn(move || matches!(rx.recv_blocking(), Err(Ended(_))));
     let dropper = thread::spawn(move || drop(tx));
     dropper.join().unwrap();
     assert!(receiver.join().unwrap());
@@ -379,7 +379,7 @@ fn mc2_a_close_resolves_a_parked_reserve() {
     let (tx, rx) = channel(1);
     tx.try_send(Single, 0).unwrap();
     let closer = tx.clone();
-    let waiter = thread::spawn(move || matches!(tx.reserve_blocking(Single), Err(Closed)));
+    let waiter = thread::spawn(move || matches!(tx.reserve_blocking(Single), Err(Closed(_))));
     let closing = thread::spawn(move || {
       closer.close();
       closer
@@ -395,7 +395,7 @@ fn mc3_the_last_receiver_resolves_a_parked_reserve() {
   model(|| {
     let (tx, rx) = channel(1);
     tx.try_send(Single, 0).unwrap();
-    let waiter = thread::spawn(move || matches!(tx.reserve_blocking(Single), Err(Closed)));
+    let waiter = thread::spawn(move || matches!(tx.reserve_blocking(Single), Err(Closed(_))));
     let dropper = thread::spawn(move || drop(rx));
     dropper.join().unwrap();
     assert!(waiter.join().unwrap());
@@ -491,7 +491,7 @@ fn mc6_a_refreshed_reserve_resolves_at_a_close() {
       closer.close();
       closer
     });
-    assert_eq!(waiter.join().unwrap(), Err(Closed));
+    assert_eq!(waiter.join().unwrap(), Err(Closed::new()));
     drop((closing.join().unwrap(), rx));
   });
 }
@@ -564,7 +564,7 @@ fn mc9_a_reserve_told_closed_ends_the_empty_lane() {
     let observer = thread::spawn(move || {
       if matches!(tx.try_reserve(Single), Err(TryReserveError::Closed)) {
         assert!(
-          matches!(rx.try_recv(), Err(Ended)),
+          matches!(rx.try_recv(), Err(Ended(_))),
           "a reserve read `Closed`, and its empty lane did not read `Ended`"
         );
       }
@@ -590,7 +590,7 @@ fn mc10_a_waiting_reserve_told_closed_stops_a_permit_granted_before() {
     };
     let waiter = thread::spawn(move || {
       let mut reserve = tx.reserve(Single);
-      let closed = (0..2).any(|_| matches!(poll_once(&mut reserve), Poll::Ready(Err(Closed))));
+      let closed = (0..2).any(|_| matches!(poll_once(&mut reserve), Poll::Ready(Err(Closed(_)))));
       if closed {
         assert!(
           permit.send(7).is_err(),
@@ -616,7 +616,7 @@ fn mc11_a_channel_read_ended_reads_closed() {
       tx
     });
     let observer = thread::spawn(move || {
-      if matches!(rx.try_recv(), Err(Ended)) {
+      if matches!(rx.try_recv(), Err(Ended(_))) {
         assert!(
           rx.is_closed(),
           "the lane read `Ended`, and the channel did not read closed"
@@ -642,7 +642,7 @@ fn mc12_a_spent_lane_read_ended_grants_no_reserve() {
       })
     };
     let observer = thread::spawn(move || {
-      if matches!(rx.try_recv(), Err(Ended)) {
+      if matches!(rx.try_recv(), Err(Ended(_))) {
         assert!(
           matches!(tx.try_reserve(Single), Err(TryReserveError::Closed)),
           "the lane read `Ended`, and a reserve of it was granted"
@@ -695,14 +695,18 @@ fn mc13_a_spent_lane_wakes_the_reserve_in_its_line() {
     assert_eq!(s2.join().unwrap(), Err(SendError(2)));
     let (polled, mut reserve) = waiter.join().unwrap();
     match polled {
-      Poll::Ready(verdict) => assert_eq!(verdict, Err(Closed), "a spent lane granted a reserve"),
+      Poll::Ready(verdict) => assert_eq!(
+        verdict,
+        Err(Closed::new()),
+        "a spent lane granted a reserve"
+      ),
       Poll::Pending => {
         assert!(
           flag.0.load(SeqCst),
           "a reserve waits in a closed lane, and nobody woke it"
         );
         assert!(
-          matches!(poll_once(&mut reserve), Poll::Ready(Err(Closed))),
+          matches!(poll_once(&mut reserve), Poll::Ready(Err(Closed(_)))),
           "a reserve woken by its lane's close did not read `Closed`"
         );
       }

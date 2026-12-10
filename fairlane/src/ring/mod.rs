@@ -69,7 +69,7 @@ struct Cell<T> {
 
 impl<T> Cell<T> {
   #[inline(always)]
-  const fn new(sequence: u64) -> Self {
+  fn new(sequence: u64) -> Self {
     Self {
       sequence: AtomicU64::new(sequence),
       value: UnsafeCell::new(MaybeUninit::uninit()),
