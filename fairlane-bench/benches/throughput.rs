@@ -1,7 +1,8 @@
 //! One lane, against flume, crossbeam-channel, async-channel, kanal and tokio's
-//! mpsc, each bounded alike. No law asserts a time: these inform a release and gate nothing.
+//! mpsc, each bounded alike; and a lone sender that waits on a full lane, against a receiver that
+//! is slower than it. No law asserts a time: these inform a release and gate nothing.
 
-use std::{num::NonZeroUsize, thread};
+use std::{hint::black_box, num::NonZeroUsize, thread};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use fairlane::Single;
@@ -331,5 +332,71 @@ fn s7(c: &mut Criterion) {
   group.finish();
 }
 
-criterion_group!(benches, s1, s2, s3, s7);
+/// The turns of work that the slow receiver does for each item it takes. It is a fixed amount of
+/// work, not a time.
+const WORK: u32 = 64;
+
+/// A fixed amount of work, not a time.
+fn work() {
+  let mut x = 0_u64;
+  for _ in 0..WORK {
+    x = black_box(
+      x.wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407),
+    );
+  }
+  black_box(x);
+}
+
+/// One sender thread sends `items` with `send_blocking` into a lane of `room`; one receiver does
+/// `work` for each item it takes.
+fn fairlane_slow(items: u64, room: usize) {
+  let (tx, rx) = fairlane::bounded::<u64>(NonZeroUsize::new(room).unwrap()).unwrap();
+  let receiver = thread::spawn(move || {
+    while let Ok(received) = rx.recv_blocking() {
+      black_box(received.into_item());
+      work();
+    }
+  });
+  for item in 0..items {
+    tx.send_blocking(Single, item).unwrap();
+  }
+  drop(tx);
+  receiver.join().unwrap();
+}
+
+fn crossbeam_slow(items: u64, room: usize) {
+  let (tx, rx) = crossbeam_channel::bounded::<u64>(room);
+  let receiver = thread::spawn(move || {
+    while let Ok(item) = rx.recv() {
+      black_box(item);
+      work();
+    }
+  });
+  for item in 0..items {
+    tx.send(item).unwrap();
+  }
+  drop(tx);
+  receiver.join().unwrap();
+}
+
+/// A lone sender that waits on a full lane: one sender, and a receiver slower than it, at lane
+/// capacities 1024 and 1. At 1, every item is a wake.
+fn s12(c: &mut Criterion) {
+  let mut group = c.benchmark_group("s12_slow_receiver");
+  for (room, items) in [(1024, 100_000), (1, 10_000)] {
+    group.throughput(Throughput::Elements(items));
+    group.bench_with_input(BenchmarkId::new("fairlane", room), &room, |b, &room| {
+      b.iter(|| fairlane_slow(items, room))
+    });
+    group.bench_with_input(
+      BenchmarkId::new("crossbeam-channel", room),
+      &room,
+      |b, &room| b.iter(|| crossbeam_slow(items, room)),
+    );
+  }
+  group.finish();
+}
+
+criterion_group!(benches, s1, s2, s3, s7, s12);
 criterion_main!(benches);
