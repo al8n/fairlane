@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
 index 9f32fd2..a8a2e90 100644
---- a/fairlane/src/channel.rs
-+++ b/fairlane/src/channel.rs
+--- a/fairlane/src/channel/mod.rs
++++ b/fairlane/src/channel/mod.rs
 @@ -428,11 +428,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
    /// push, with the item still its own.
    #[inline]

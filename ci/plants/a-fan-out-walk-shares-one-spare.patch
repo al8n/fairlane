@@ -1,10 +1,10 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..916b677 100644
+index 629996f..b498491 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -753,14 +753,11 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -776,14 +776,11 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
        if list.is_empty() {
-         return Poll::Ready(Err(NoSubscribers));
+         return Poll::Ready(Err(NoSubscribers::new()));
        }
 +      let mut spare = Spare::new();
        let found = loop {
@@ -18,11 +18,11 @@ index 73e0a02..916b677 100644
          let polled = entry
            .sender
            .shared()
-@@ -771,7 +768,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -794,7 +791,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
            Poll::Ready(Ok(())) => {
              self.held += 1;
              self.wait = Wait::Start;
 -            drop(spare);
            }
-           Poll::Ready(Err(Closed)) => {
+           Poll::Ready(Err(Closed(_))) => {
              self.wait = Wait::Start;

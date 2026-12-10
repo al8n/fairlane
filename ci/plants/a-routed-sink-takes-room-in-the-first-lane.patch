@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/sink.rs b/fairlane/src/sink.rs
+diff --git a/fairlane/src/sink/mod.rs b/fairlane/src/sink/mod.rs
 index 5100d4a..14086bc 100644
---- a/fairlane/src/sink.rs
-+++ b/fairlane/src/sink.rs
+--- a/fairlane/src/sink/mod.rs
++++ b/fairlane/src/sink/mod.rs
 @@ -307,7 +307,7 @@ where
        return Err(G::not_ready(msg));
      }

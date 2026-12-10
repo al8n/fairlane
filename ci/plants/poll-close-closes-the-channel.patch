@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/sink.rs b/fairlane/src/sink.rs
+diff --git a/fairlane/src/sink/mod.rs b/fairlane/src/sink/mod.rs
 index 8c2540b..98f8927 100644
---- a/fairlane/src/sink.rs
-+++ b/fairlane/src/sink.rs
+--- a/fairlane/src/sink/mod.rs
++++ b/fairlane/src/sink/mod.rs
 @@ -373,7 +373,11 @@ impl<T, L: Lane, Y: Policy<L>> Sink<T> for LaneSink<T, L, Y> {
    }
  

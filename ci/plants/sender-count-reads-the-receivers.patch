@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
 index 5c79e6a..e61bb00 100644
---- a/fairlane/src/channel.rs
-+++ b/fairlane/src/channel.rs
+--- a/fairlane/src/channel/mod.rs
++++ b/fairlane/src/channel/mod.rs
 @@ -500,7 +500,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
    /// The senders alive, read once: true at one instant, and no more.
    #[inline]

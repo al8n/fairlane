@@ -92,7 +92,7 @@ fn a_close_settles_grants_not_taken_up() {
   assert!(tx.close());
   assert!(matches!(
     poll_with(&mut waiting, &waker),
-    Poll::Ready(Err(Closed))
+    Poll::Ready(Err(Closed(_)))
   ));
   let snapshot = tx.snapshot();
   assert_eq!(
@@ -115,11 +115,11 @@ fn a_close_wakes_every_waiter() {
   assert!(probe1.take() && probe2.take());
   assert!(matches!(
     poll_with(&mut one, &waker1),
-    Poll::Ready(Err(Closed))
+    Poll::Ready(Err(Closed(_)))
   ));
   assert!(matches!(
     poll_with(&mut two, &waker2),
-    Poll::Ready(Err(Closed))
+    Poll::Ready(Err(Closed(_)))
   ));
   assert_eq!(tx.snapshot().senders_waiting(Single), 0);
 }

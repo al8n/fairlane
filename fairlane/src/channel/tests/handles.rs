@@ -84,7 +84,7 @@ fn a_weak_sender_does_not_hold_the_channel_open() {
   let weak = tx.downgrade();
   drop(tx);
   assert!(
-    matches!(rx.try_recv(), Err(Ended)),
+    matches!(rx.try_recv(), Err(Ended(_))),
     "the last sender is gone, so the channel is closed"
   );
   assert!(weak.upgrade().is_none(), "no sender is alive");
@@ -117,7 +117,7 @@ fn an_upgrade_gives_a_counted_sender() {
   drop(upgraded);
   assert!(rx.is_closed(), "the last sender's drop closes the channel");
   assert_eq!(rx.try_recv().unwrap().unwrap().into_item(), 7);
-  assert!(matches!(rx.try_recv(), Err(Ended)));
+  assert!(matches!(rx.try_recv(), Err(Ended(_))));
 }
 
 /// An owned permit is a strong sender. With every `Sender` gone and one `OwnedPermit` out,
@@ -197,5 +197,5 @@ fn a_subscription_is_one_sender() {
     "the broadcast let go of its sender of the channel"
   );
   assert!(weak.upgrade().is_none());
-  assert!(matches!(rx.try_recv(), Err(Ended)));
+  assert!(matches!(rx.try_recv(), Err(Ended(_))));
 }

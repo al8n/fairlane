@@ -165,7 +165,7 @@ impl Held {
               return Walked::Waiting;
             }
             Some(Ok(unit)) => Some(unit),
-            Some(Err(Closed)) => None,
+            Some(Err(Closed(_))) => None,
           },
         };
         match unit {
@@ -317,7 +317,7 @@ fn walk(seed: u64, steps: usize) {
         let mut model = Held::new();
         match (poll_with(&mut future, &waker), model.walk(&mut fan)) {
           (Poll::Ready(Ok(permit)), Walked::Granted) => granted.push(Granted { permit, model }),
-          (Poll::Ready(Err(NoSubscribers)), Walked::NoSubscribers) => {}
+          (Poll::Ready(Err(NoSubscribers(_))), Walked::NoSubscribers) => {}
           (Poll::Pending, Walked::Waiting) => waiting.push(Waiting {
             future,
             probe,
@@ -402,7 +402,7 @@ fn walk(seed: u64, steps: usize) {
             theirs,
             "try_recv, {at}"
           ),
-          Err(Ended) => assert!(ended && theirs.is_none(), "try_recv ended early, {at}"),
+          Err(Ended(_)) => assert!(ended && theirs.is_none(), "try_recv ended early, {at}"),
         }
       }
       16 if rng.one_in(3) => {
@@ -446,7 +446,7 @@ fn walk(seed: u64, steps: usize) {
             permit,
             model: pending.model,
           }),
-          (Poll::Ready(Err(NoSubscribers)), Walked::NoSubscribers) => {}
+          (Poll::Ready(Err(NoSubscribers(_))), Walked::NoSubscribers) => {}
           (ours, theirs) => panic!(
             "a woken reserve: ready {} for {theirs:?}, {at}",
             ours.is_ready()

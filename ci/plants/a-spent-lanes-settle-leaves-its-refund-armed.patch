@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
 index ed45538..2c735b9 100644
---- a/fairlane/src/channel.rs
-+++ b/fairlane/src/channel.rs
+--- a/fairlane/src/channel/mod.rs
++++ b/fairlane/src/channel/mod.rs
 @@ -521,7 +521,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
        }
        Err(Refused::Exhausted(item)) => {

@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
 index c1ab39e..9e90ccf 100644
---- a/fairlane/src/channel.rs
-+++ b/fairlane/src/channel.rs
+--- a/fairlane/src/channel/mod.rs
++++ b/fairlane/src/channel/mod.rs
 @@ -169,7 +169,6 @@ impl<T, S: Copy> LaneState<T, S> {
        Err(Refusal::Closed) => {
          // The word was read sealed, and the lane is closed only at its ring's mark: the answer

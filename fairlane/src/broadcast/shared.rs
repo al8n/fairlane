@@ -774,7 +774,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
       }
       let list = entries(&self.snapshot);
       if list.is_empty() {
-        return Poll::Ready(Err(NoSubscribers));
+        return Poll::Ready(Err(NoSubscribers::new()));
       }
       let found = loop {
         let Some(entry) = list.get(self.held) else {
@@ -796,7 +796,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
             self.wait = Wait::Start;
             drop(spare);
           }
-          Poll::Ready(Err(Closed)) => {
+          Poll::Ready(Err(Closed(_))) => {
             self.wait = Wait::Start;
             drop(spare);
             break Found::Closed;

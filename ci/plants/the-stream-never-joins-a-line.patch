@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/stream.rs b/fairlane/src/stream.rs
+diff --git a/fairlane/src/stream/mod.rs b/fairlane/src/stream/mod.rs
 index 8b3a2a7..8471a69 100644
---- a/fairlane/src/stream.rs
-+++ b/fairlane/src/stream.rs
+--- a/fairlane/src/stream/mod.rs
++++ b/fairlane/src/stream/mod.rs
 @@ -94,17 +94,11 @@ impl<T, L: Lane, Y: Policy<L>> Stream for RecvStream<T, L, Y> {
      if this.ended {
        return Poll::Ready(None);

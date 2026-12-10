@@ -17,7 +17,7 @@ use futures_sink::Sink;
 use super::{Commit, LaneCore, Refused, RoutedCore, Target, Untaken};
 use crate::{
   Broadcast,
-  broadcast::{NoSubscribers, Permit, SendError, TryReserveError, shared::OwnedReserve},
+  broadcast::{NO_SUBSCRIBERS, Permit, SendError, TryReserveError, shared::OwnedReserve},
   lane::{Lane, Single, index_of},
   policy::{DefaultPolicy, Policy},
   routed::Routed,
@@ -45,9 +45,7 @@ impl<T, L: Lane, Y: Policy<L>> Target for Broadcast<T, L, Y> {
     wait: &mut OwnedReserve<T, L, Y>,
     cx: &mut Context<'_>,
   ) -> Poll<Result<Permit<T, L, Y>, Refused>> {
-    wait
-      .poll(cx)
-      .map(|granted| granted.map_err(|NoSubscribers| Refused))
+    wait.poll(cx).map(|granted| granted.map_err(|_| Refused))
   }
 
   #[inline]
@@ -89,8 +87,9 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Commit for Broadcast<T, L, Y> {
 /// [`RoutedSink`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SinkError<T> {
-  /// No subscriber took the item: the broadcast has none, as [`NoSubscribers`] says, or each one
-  /// the sink held room in has left since. It is not final until the sink is closed: after a
+  /// No subscriber took the item: the broadcast has none, as
+  /// [`NoSubscribers`](crate::broadcast::NoSubscribers) says, or each one the sink held room in
+  /// has left since. It is not final until the sink is closed: after a
   /// [`subscribe`](Broadcast::subscribe), the sink reserves again. Once its `poll_close` has
   /// completed, `poll_ready` and `start_send` answer [`Closed`](Self::Closed), even after a
   /// subscriber joins. The item, or the message the sink held, comes back where there was one.
@@ -128,7 +127,7 @@ impl<T> fmt::Debug for SinkError<T> {
 impl<T> fmt::Display for SinkError<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::NoSubscribers(_) => fmt::Display::fmt(&NoSubscribers, f),
+      Self::NoSubscribers(_) => fmt::Display::fmt(&NO_SUBSCRIBERS, f),
       Self::NotReady(_) => fmt::Display::fmt(&super::SinkError::NotReady(()), f),
       Self::Closed(_) => f.write_str("the sink was closed"),
     }

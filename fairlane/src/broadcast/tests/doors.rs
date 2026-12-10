@@ -1167,7 +1167,7 @@ fn a_departure_at_a_try_send_wakes_the_sends_that_wait() {
 #[test]
 fn the_doors_name_no_raw_door_of_a_channel() {
   for (file, source) in [
-    ("broadcast.rs", include_str!("../../broadcast.rs")),
+    ("mod.rs", include_str!("../mod.rs")),
     ("broadcast/doors.rs", include_str!("../doors.rs")),
   ] {
     for word in [
@@ -1201,17 +1201,17 @@ fn the_doors_errors_say_why_by_name() {
   );
   assert_eq!(
     TrySendError::NoSubscribers(Opaque).to_string(),
-    NoSubscribers.to_string()
+    NoSubscribers::new().to_string()
   );
   assert_eq!(ReserveTimeoutError::Timeout.to_string(), timed_out);
   assert_eq!(
     ReserveTimeoutError::NoSubscribers.to_string(),
-    NoSubscribers.to_string()
+    NoSubscribers::new().to_string()
   );
   assert_eq!(SendTimeoutError::Timeout(Opaque).to_string(), timed_out);
   assert_eq!(
     SendTimeoutError::NoSubscribers(Opaque).to_string(),
-    NoSubscribers.to_string()
+    NoSubscribers::new().to_string()
   );
   assert_eq!(
     RouteError::WrongLane(Opaque).to_string(),
@@ -1219,7 +1219,7 @@ fn the_doors_errors_say_why_by_name() {
   );
   assert_eq!(
     RouteError::NoSubscribers(Opaque).to_string(),
-    NoSubscribers.to_string()
+    NoSubscribers::new().to_string()
   );
 
   assert_eq!(format!("{:?}", TrySendError::Full(Opaque)), "Full(..)");
@@ -1251,7 +1251,7 @@ fn the_doors_errors_say_why_by_name() {
   assert_eq!(SendTimeoutError::Timeout(7).into_inner(), 7);
   assert_eq!(SendTimeoutError::NoSubscribers(8).into_inner(), 8);
   assert_eq!(
-    ReserveTimeoutError::from(NoSubscribers),
+    ReserveTimeoutError::from(NoSubscribers::new()),
     ReserveTimeoutError::NoSubscribers,
     "a reserve's refusal converts as its variant"
   );

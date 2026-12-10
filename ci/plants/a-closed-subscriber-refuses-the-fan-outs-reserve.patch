@@ -7,7 +7,7 @@ index 73e0a02..c74d9bb 100644
          }
          // The channel's own door answered it: the subscriber leaves, and the send goes on.
 -        Found::Closed => self.reconcile(true),
-+        Found::Closed => return Poll::Ready(Err(NoSubscribers)),
++        Found::Closed => return Poll::Ready(Err(NoSubscribers::new())),
          Found::Waiting => {
            if self.listen(cx.waker()) {
              return Poll::Pending;

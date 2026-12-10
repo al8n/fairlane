@@ -65,7 +65,7 @@ fn walk(seed: u64, steps: usize) {
         let mut future = tx.reserve(Single);
         match (poll_with(&mut future, &waker), model.reserve(Single)) {
           (Poll::Ready(Ok(permit)), Reserved::Granted(id)) => held.push(Held { permit, model: id }),
-          (Poll::Ready(Err(Closed)), Reserved::Closed) => {}
+          (Poll::Ready(Err(Closed(_))), Reserved::Closed) => {}
           (Poll::Pending, Reserved::Waiting(waiter)) => waiting.push(Waiting {
             future,
             probe,
@@ -129,7 +129,7 @@ fn walk(seed: u64, steps: usize) {
             let item = received.into_item();
             assert_eq!(model_recv(&mut model), Some((item, ordinal)), "recv, {at}");
           }
-          Poll::Ready(Err(Ended)) => assert!(ended, "recv ended early, {at}"),
+          Poll::Ready(Err(Ended(_))) => assert!(ended, "recv ended early, {at}"),
           Poll::Pending => {
             assert_eq!(
               model.counts(Single).queued,
@@ -170,7 +170,7 @@ fn walk(seed: u64, steps: usize) {
         ) {
           (Poll::Pending, None) => still.push(pending),
           (Poll::Ready(Ok(permit)), Some(Ok(id))) => held.push(Held { permit, model: id }),
-          (Poll::Ready(Err(Closed)), Some(Err(Closed))) => {}
+          (Poll::Ready(Err(Closed(_))), Some(Err(Closed(_)))) => {}
           (channel, model) => panic!(
             "a woken reserve: ready {} for {model:?}, {at}",
             channel.is_ready()
@@ -197,7 +197,7 @@ fn walk(seed: u64, steps: usize) {
               "woken recv, {at}"
             );
           }
-          Poll::Ready(Err(Ended)) => assert!(ended, "woken recv ended early, {at}"),
+          Poll::Ready(Err(Ended(_))) => assert!(ended, "woken recv ended early, {at}"),
         }
       }
       receiving = still;

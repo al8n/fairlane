@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/reserves.rs b/fairlane/src/reserves.rs
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
 index 033706d..873c5fa 100644
---- a/fairlane/src/reserves.rs
-+++ b/fairlane/src/reserves.rs
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
 @@ -280,7 +280,10 @@ impl Reserves {
        };
        (stored, granted)

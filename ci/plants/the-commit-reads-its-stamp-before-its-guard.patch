@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/channel.rs b/fairlane/src/channel.rs
+diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
 index 9f32fd2..318c537 100644
---- a/fairlane/src/channel.rs
-+++ b/fairlane/src/channel.rs
+--- a/fairlane/src/channel/mod.rs
++++ b/fairlane/src/channel/mod.rs
 @@ -446,11 +446,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
    /// waiter's place, so a concurrent close may wake one of the lane's waiters before the unit has
    /// gone back.

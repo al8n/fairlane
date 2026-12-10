@@ -1,7 +1,7 @@
-diff --git a/fairlane/src/sink.rs b/fairlane/src/sink.rs
+diff --git a/fairlane/src/sink/mod.rs b/fairlane/src/sink/mod.rs
 index 5100d4a..121e52d 100644
---- a/fairlane/src/sink.rs
-+++ b/fairlane/src/sink.rs
+--- a/fairlane/src/sink/mod.rs
++++ b/fairlane/src/sink/mod.rs
 @@ -216,20 +216,22 @@ impl<G: Target> LaneCore<G> {
      // The wait is out of the state while it is polled, and goes back only on `Pending`: a grant
      // puts the unit in its place, a close leaves nothing, and an unwind drops the wait as a local,

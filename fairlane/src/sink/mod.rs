@@ -97,7 +97,7 @@ impl<T, L: Lane, Y: Policy<L>> Target for Sender<T, L, Y> {
   ) -> Poll<Result<Unit<T, L, Y>, Refused>> {
     wait
       .poll(cx)
-      .map(|granted| granted.map_err(|Closed| Refused))
+      .map(|granted| granted.map_err(|Closed(_)| Refused))
   }
 
   #[inline]

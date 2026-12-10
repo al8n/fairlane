@@ -571,7 +571,10 @@ fn the_timeout_errors_faces() {
   let waiting_for_room = "timed out waiting for room in the lane";
   let waiting_for_an_item = "timed out waiting for an item";
   assert_eq!(ReserveTimeoutError::Timeout.to_string(), waiting_for_room);
-  assert_eq!(ReserveTimeoutError::Closed.to_string(), Closed.to_string());
+  assert_eq!(
+    ReserveTimeoutError::Closed.to_string(),
+    Closed::new().to_string()
+  );
   assert_eq!(
     SendTimeoutError::Timeout(Opaque).to_string(),
     waiting_for_room
@@ -581,12 +584,18 @@ fn the_timeout_errors_faces() {
     TrySendError::Closed(Opaque).to_string()
   );
   assert_eq!(RecvTimeoutError::Timeout.to_string(), waiting_for_an_item);
-  assert_eq!(RecvTimeoutError::Ended.to_string(), Ended.to_string());
+  assert_eq!(
+    RecvTimeoutError::Ended.to_string(),
+    Ended::new().to_string()
+  );
   assert_eq!(
     RecvManyTimeoutError::Timeout.to_string(),
     waiting_for_an_item
   );
-  assert_eq!(RecvManyTimeoutError::Ended.to_string(), Ended.to_string());
+  assert_eq!(
+    RecvManyTimeoutError::Ended.to_string(),
+    Ended::new().to_string()
+  );
   assert_eq!(
     RecvManyTimeoutError::EmptyQuota.to_string(),
     RecvManyError::EmptyQuota.to_string()
@@ -604,16 +613,19 @@ fn the_timeout_errors_faces() {
   assert_eq!(SendTimeoutError::Closed(8).into_inner(), 8);
 
   assert_eq!(
-    ReserveTimeoutError::from(Closed),
+    ReserveTimeoutError::from(Closed::new()),
     ReserveTimeoutError::Closed
   );
   assert_eq!(
     SendTimeoutError::from(SendError(9)),
     SendTimeoutError::Closed(9)
   );
-  assert_eq!(RecvTimeoutError::from(Ended), RecvTimeoutError::Ended);
   assert_eq!(
-    RecvManyTimeoutError::from(Ended),
+    RecvTimeoutError::from(Ended::new()),
+    RecvTimeoutError::Ended
+  );
+  assert_eq!(
+    RecvManyTimeoutError::from(Ended::new()),
     RecvManyTimeoutError::Ended
   );
   assert_eq!(

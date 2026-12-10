@@ -720,11 +720,11 @@ fn a_refused_commit_gives_its_unit_back_once() {
     );
     assert!(matches!(
       poll_with(&mut reserve, &reserve_waker),
-      Poll::Ready(Err(Closed))
+      Poll::Ready(Err(Closed(_)))
     ));
     assert!(matches!(
       poll_with(&mut receive, &receive_waker),
-      Poll::Ready(Err(Ended))
+      Poll::Ready(Err(Ended(_)))
     ));
 
     assert_eq!(second.send(2), Err(SendError(2)));
@@ -922,11 +922,11 @@ fn a_push_and_its_settle_answer_their_wakers_and_run_none() {
     );
     assert!(matches!(
       poll_with(&mut reserve, &reserve_waker),
-      Poll::Ready(Err(Closed))
+      Poll::Ready(Err(Closed(_)))
     ));
     assert!(matches!(
       poll_with(&mut receive, &receive_waker),
-      Poll::Ready(Err(Ended))
+      Poll::Ready(Err(Ended(_)))
     ));
   }
 }

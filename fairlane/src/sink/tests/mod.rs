@@ -239,7 +239,7 @@ fn poll_close_lets_go_of_the_sinks_sender_and_of_no_more() {
     rx.try_recv().unwrap().map(|received| received.into_item()),
     Some(1)
   );
-  assert!(matches!(rx.try_recv(), Err(crate::Ended)));
+  assert!(matches!(rx.try_recv(), Err(crate::Ended(_))));
 }
 
 /// A routed sink routes. Each message lands in its own lane, its lane read once. With room,
@@ -471,7 +471,7 @@ fn a_sink_that_unwinds_while_granted_holds_nothing() {
 /// are those values' own drops, and no path of a sink can forget them.
 #[test]
 fn a_sink_names_no_raw_door_of_the_channel() {
-  let source = include_str!("../sink.rs");
+  let source = include_str!("../mod.rs");
   for word in [
     "poll_reserve",
     "leave_reserve",

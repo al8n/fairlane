@@ -105,10 +105,10 @@ fn a_close_ends_the_receive_after_what_is_queued() {
   assert_eq!(tx.try_send(Single, 2), Err(TrySendError::Closed(2)));
   assert_eq!(tx.try_reserve(Single).unwrap_err(), TryReserveError::Closed);
   assert_eq!(tx.send_blocking(Single, 3), Err(SendError(3)));
-  assert!(matches!(tx.reserve_blocking(Single), Err(Closed)));
+  assert!(matches!(tx.reserve_blocking(Single), Err(Closed(_))));
   assert_eq!(rx.try_recv().unwrap().unwrap().into_item(), 1);
-  assert!(matches!(rx.try_recv(), Err(Ended)));
-  assert!(matches!(rx.recv_blocking(), Err(Ended)));
+  assert!(matches!(rx.try_recv(), Err(Ended(_))));
+  assert!(matches!(rx.recv_blocking(), Err(Ended(_))));
   let mut batch = Vec::new();
   assert_eq!(rx.try_recv_many(&mut batch, 4), Err(RecvManyError::Ended));
   assert_eq!(
@@ -127,7 +127,7 @@ fn the_last_sender_closes_and_the_queue_drains() {
   drop(other);
   assert!(rx.is_closed());
   assert_eq!(rx.recv_blocking().unwrap().into_item(), 1);
-  assert!(matches!(rx.recv_blocking(), Err(Ended)));
+  assert!(matches!(rx.recv_blocking(), Err(Ended(_))));
 }
 
 #[test]
@@ -194,7 +194,7 @@ fn the_last_receiver_disconnects() {
   let SendError(item) = permit.send(Counted(drops.clone(), false)).unwrap_err();
   drop(item);
   assert_eq!(drops.load(SeqCst), 2);
-  assert!(matches!(tx.reserve_blocking(Single), Err(Closed)));
+  assert!(matches!(tx.reserve_blocking(Single), Err(Closed(_))));
   let snapshot = tx.snapshot();
   assert_eq!(
     (snapshot.remaining(Single), snapshot.queued(Single)),
@@ -354,7 +354,7 @@ fn a_disconnect_wakes_its_waiters_before_dropping_items() {
   let producer = {
     let tx = tx.clone();
     std::thread::spawn(move || {
-      assert!(matches!(tx.reserve_blocking(Single), Err(Closed)));
+      assert!(matches!(tx.reserve_blocking(Single), Err(Closed(_))));
     })
   };
   while tx.snapshot().senders_waiting(Single) == 0 {
