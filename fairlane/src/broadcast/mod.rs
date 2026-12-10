@@ -14,7 +14,7 @@ pub use self::shared::{Permit, Reserve, SubscriberId};
 #[cfg_attr(docsrs, doc(cfg(feature = "futures-sink")))]
 pub use crate::sink::broadcast::{LaneSink, RoutedSink, SinkError};
 
-const NS: NoSubscribers = NoSubscribers(());
+pub(crate) const NO_SUBSCRIBERS: NoSubscribers = NoSubscribers::new();
 
 /// A [`Broadcast`](crate::Broadcast) has no subscriber: none yet, or every one has left.
 ///
@@ -23,10 +23,11 @@ const NS: NoSubscribers = NoSubscribers(());
 /// so, and neither waits nor succeeds: it would wait for ever where the last subscriber has gone,
 /// and an item sent to nobody would be dropped unseen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct NoSubscribers(());
+pub struct NoSubscribers(pub(crate) ());
 
 impl NoSubscribers {
-  #[inline(always)]
+  /// Creates a new `NoSubscribers` error.
+  #[inline]
   pub(crate) const fn new() -> Self {
     Self(())
   }
@@ -55,7 +56,7 @@ impl fmt::Display for TryReserveError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Full => f.write_str("a subscriber's lane is full"),
-      Self::NoSubscribers => fmt::Display::fmt(&NS, f),
+      Self::NoSubscribers => fmt::Display::fmt(&NO_SUBSCRIBERS, f),
     }
   }
 }
@@ -149,7 +150,7 @@ impl<T> fmt::Display for RouteError<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::WrongLane(_) => fmt::Display::fmt(&crate::RouteError::WrongLane(()), f),
-      Self::NoSubscribers(_) => fmt::Display::fmt(&NS, f),
+      Self::NoSubscribers(_) => fmt::Display::fmt(&NO_SUBSCRIBERS, f),
     }
   }
 }
@@ -183,7 +184,7 @@ impl fmt::Display for ReserveTimeoutError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::Timeout => f.write_str("timed out waiting for room in every subscriber"),
-      Self::NoSubscribers => fmt::Display::fmt(&NS, f),
+      Self::NoSubscribers => fmt::Display::fmt(&NO_SUBSCRIBERS, f),
     }
   }
 }
