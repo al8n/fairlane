@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/ring/mod.rs b/fairlane/src/ring/mod.rs
+index e84ca49..9720282 100644
+--- a/fairlane/src/ring/mod.rs
++++ b/fairlane/src/ring/mod.rs
+@@ -334,6 +334,7 @@ impl<T, S: Copy> Ring<T, S> {
+     // `head + 1`, the pop of `head` has freed the cell, after its compare-and-swap moved the head:
+     // that store, or a later one of the cell, was read with `Acquire`, so this load reads a head
+     // above `head`.
++    return None;
+     let now = self.head.load(Ordering::SeqCst);
+     if now != head {
+       return Some(now);

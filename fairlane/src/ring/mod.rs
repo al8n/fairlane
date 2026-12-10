@@ -20,20 +20,32 @@
 //!   commits the item, and the position is its ordinal. The caller holds room for it (a permit),
 //!   so the position's cell has been popped, or is being popped, and the push waits only for that
 //!   pop's last instructions before it writes.
-//! - **A pop** decides "empty" from the head and the tail alone. Where the tail is past the head, a
-//!   pusher has committed that position, and the pop waits for its last instructions.
+//! - **A pop** reads the cell at the head first. Where that cell is published, one
+//!   compare-and-swap of the head claims its position, and the pop takes the item. Only a cell that
+//!   is not published leads it to the head and the tail, and decides "empty" from them alone.
+//!   Where the tail is past the head, a pusher has committed that position, and the pop waits for
+//!   its last instructions.
 //! - **Orderings.** Every modification of the head and of the tail is a `SeqCst` read-modify-write,
 //!   and every head or tail read that decides "empty" is a `SeqCst` load, head first. So each such
 //!   load reads the last modification before it in the single total order `S`, and the two loads
-//!   of one decision sit in `S` in program order. Pops move the head past `h` only after reading a
-//!   tail above `h`, so head never passes tail at any point of `S`. A decision that reads `h` and
-//!   then `t` with `h >= t` therefore saw head and tail meet at the tail read's place in `S`: the
-//!   ring was empty at that instant. A `Relaxed` head read would not do: a `SeqCst` load keeps
-//!   later accesses after it but not an earlier relaxed one before it, so the head read could
-//!   return a head written by a pop after the tail read (head 5, tail 6; A reads tail 6; a push
-//!   moves it to 7; a pop moves head to 6; A reads head 6 and answers empty over a ring that held
-//!   {5}, then {5, 6}, then {6}). Neither loom 0.7 nor miri can show that reordering: neither
-//!   lets a load read a write that comes later in its interleaving.
+//!   of one decision sit in `S` in program order.
+//!
+//!   Head never passes tail at any point of `S`. A pop moves the head past `h` only after it read
+//!   cell `h` published, with `Acquire`, and the push of `h` moved the tail above `h` before the
+//!   `Release` that published it. So that move of the tail strongly happens before the move of the
+//!   head, and `S`, in which an operation that strongly happens before another comes first, places
+//!   it first.
+//!
+//!   A decision that reads `h` and then `t` with `h >= t` therefore saw head and tail meet at the
+//!   tail read's place in `S`: the ring was empty at that instant. A pop's first load of the head
+//!   is `Relaxed`, and decides nothing: it only names the cell to read, and a head that is stale by
+//!   then costs one failed compare-and-swap, or one look at the head and the tail, and reaches no
+//!   item. A `Relaxed` head read would not do for the decision: a `SeqCst` load keeps later
+//!   accesses after it but not an earlier relaxed one before it, so the head read could return a
+//!   head written by a pop after the tail read (head 5, tail 6; A reads tail 6; a push moves it to
+//!   7; a pop moves head to 6; A reads head 6 and answers empty over a ring that held {5}, then
+//!   {5, 6}, then {6}). Neither loom 0.7 nor miri can show that reordering: neither lets a load
+//!   read a write that comes later in its interleaving.
 //! - **The close** sets the mark with one `fetch_or`. A push's compare-and-swap expects an unmarked
 //!   tail, so no push is committed after the mark; one that loses to it gets its item back. The
 //!   mark is its lane's one close instant, and it asks for proof that the lane's room is sealed
@@ -114,8 +126,8 @@ pub(crate) struct Ring<T, S> {
 }
 
 // SAFETY: a cell's item and stamp are reached only by the thread whose position owns the cell, in
-// the window the cell's sequence grants it (see `push` and `pop`); every other field is atomic.
-// Items and stamps move between threads, so both must be `Send`.
+// the window the cell's sequence grants it (see `push` and `read_out`); every other field is
+// atomic. Items and stamps move between threads, so both must be `Send`.
 unsafe impl<T: Send, S: Send> Sync for Ring<T, S> {}
 
 impl<T, S: Copy> Ring<T, S> {
@@ -254,68 +266,127 @@ impl<T, S: Copy> Ring<T, S> {
 
   /// Takes the oldest item, or answers `None` where the ring is empty: head and tail meet.
   ///
+  /// It reads the cell at the head first. Where that cell is published, one compare-and-swap of
+  /// the head takes its item. Only a cell that is not published leads to the look at the head and
+  /// the tail, which decides "empty", or waits for a push that has claimed the position and not
+  /// yet published it.
+  ///
   /// A receive that goes on to wait counts itself before it looks again, and a push reads that
   /// count after it moves the tail, so a push that an empty answer here missed wakes it.
   pub(crate) fn pop(&self) -> Option<Popped<T, S>> {
     counters::hit(Event::PopCalls);
+    // One for the whole call, lent to each look: a second wait backs off further than the first.
     let spin = Spin::new();
-    let mut head = self.head.load(Ordering::SeqCst);
+    // `Relaxed`: this load decides nothing. It only names the cell to read; a head that is stale
+    // by then fails the compare-and-swap below, or is read again by the look's `SeqCst` load, and
+    // reaches no cell's item.
+    let mut head = self.head.load(Ordering::Relaxed);
     loop {
-      // Head first, then tail, both `SeqCst`: `head == tail` here means head and tail met at the
-      // tail read's place in `S` (see the module's orderings).
-      let observed = self.tail.load(Ordering::SeqCst);
-      let tail = observed & !MARK;
-      if head >= tail {
-        counters::hit(Event::PopEmpty);
-        return None;
-      }
-      let index = (head & self.mask) as usize;
-      let cell = &self.cells[index];
+      let cell = &self.cells[(head & self.mask) as usize];
+      // `Acquire` pairs with the `Release` of the push that publishes the cell. Where it reads
+      // `head + 1`, that push's writes of the item and the stamp happen before this thread's reads
+      // of them, and its move of the tail past `head` comes before this pop's move of the head in
+      // `S` (see the module's orderings).
       let sequence = cell.sequence.load(Ordering::Acquire);
-      if sequence == head + 1 {
-        match self
-          .head
-          .compare_exchange_weak(head, head + 1, Ordering::SeqCst, Ordering::SeqCst)
-        {
-          Ok(_) => {
-            let item = cell.value.with(|value| {
-              // SAFETY: the compare-and-swap above made this thread the one owner of `head`, and
-              // the cell's sequence read `head + 1` with `Acquire`, which pairs with the push's
-              // `Release` after it wrote the value: the value is initialized, and no other thread
-              // reaches it until the store below hands the cell to the next lap. Reading moves
-              // the item out; the cell is treated as uninitialized from here on.
-              unsafe { value.read().assume_init() }
-            });
-            let stamp = self.stamps.as_ref().map(|stamps| {
-              stamps[index].with(|slot| {
-                // SAFETY: the push of `head` wrote the stamp before its `Release`, in its window,
-                // and this thread owns the window now. `S` is `Copy`, so the read moves nothing
-                // out.
-                unsafe { slot.read().assume_init() }
-              })
-            });
-            cell.sequence.store(head + self.mask + 1, Ordering::Release);
-            return Some(Popped {
-              ordinal: head,
-              item,
-              stamp,
-            });
-          }
-          Err(seen) => {
-            counters::hit(Event::PopCasFail);
-            head = seen
-          }
-        }
-      } else if sequence < head + 1 {
-        // The tail is past `head`, so a push owns `head` and has not published it yet, or the pop
-        // of the previous lap has not handed the cell over. Either is a few instructions away.
-        counters::hit(Event::PopSpin);
-        spin.wait([head, observed, sequence]);
-        head = self.head.load(Ordering::SeqCst);
-      } else {
-        // Another pop took `head`.
-        head = self.head.load(Ordering::SeqCst);
+      if sequence != head + 1 {
+        head = self.look(head, sequence, &spin)?;
+        continue;
       }
+      // `SeqCst`, as every modification of the head: the look's `SeqCst` loads read the last of
+      // them in `S`, and the move of the tail past `head` comes before this one there. On failure
+      // the head it read is checked by the next compare-and-swap.
+      match self
+        .head
+        .compare_exchange_weak(head, head + 1, Ordering::SeqCst, Ordering::SeqCst)
+      {
+        Ok(_) => {
+          // SAFETY: this compare-and-swap moved the head from `head`, so this thread owns
+          // `head`: until it succeeded the head read `head`, so no pop had claimed it, and none
+          // can now. Just before it, this thread read the cell's sequence as `head + 1`, with
+          // `Acquire`. It frees the cell only below, after this one read.
+          let popped = unsafe { self.read_out(head) };
+          // `Release`: the push of the next lap reads this with `Acquire` before it writes the
+          // cell, so the reads above happen before that write.
+          cell.sequence.store(head + self.mask + 1, Ordering::Release);
+          return Some(popped);
+        }
+        Err(seen) => {
+          counters::hit(Event::PopCasFail);
+          head = seen
+        }
+      }
+    }
+  }
+
+  /// The look, where the cell of `head` read `sequence`, which does not publish `head`: whether
+  /// the ring is empty, and where it is not, the head to read from again.
+  ///
+  /// `None` is "empty": a `SeqCst` load of the head that still reads `head`, then a `SeqCst` load
+  /// of the tail at or below it, so head and tail met at the tail load's place in `S`. Otherwise
+  /// the answer is a head that has moved, or the head as it reads after one wait for the push
+  /// that has claimed `head` and not yet published it. `spin` is the caller's, made once for its
+  /// call, so that its waits back off in turn.
+  ///
+  /// It is the only place in `pop` that loads the tail.
+  fn look(&self, head: u64, sequence: u64, spin: &Spin) -> Option<u64> {
+    // `SeqCst`, the head and then the tail: the two loads of the "empty" decision (see the
+    // module's orderings). A head that moved is the answer. Where `sequence` is above
+    // `head + 1`, the pop of `head` has freed the cell, after its compare-and-swap moved the head:
+    // that store, or a later one of the cell, was read with `Acquire`, so this load reads a head
+    // above `head`.
+    let now = self.head.load(Ordering::SeqCst);
+    if now != head {
+      return Some(now);
+    }
+    let observed = self.tail.load(Ordering::SeqCst);
+    if head >= observed & !MARK {
+      counters::hit(Event::PopEmpty);
+      return None;
+    }
+    if sequence < head + 1 {
+      // The tail is past `head`, so a push owns `head` and has not published it yet, or the pop
+      // of the previous lap has not handed the cell over. Either is a few instructions away.
+      counters::hit(Event::PopSpin);
+      spin.wait([head, observed, sequence]);
+    }
+    // This load decides nothing: the cell is read again, and only the look answers "empty".
+    Some(self.head.load(Ordering::SeqCst))
+  }
+
+  /// Moves the item and its stamp out of the cell of `position`, as the pop of `position`. The
+  /// cell holds nothing from here on: its owner frees it next, with the `Release` store of
+  /// `position + len`.
+  ///
+  /// # Safety
+  ///
+  /// The caller owns `position`: its compare-and-swap of the head moved the head over it. Before
+  /// that compare-and-swap, it read the cell's sequence as `position + 1`, with `Acquire`. It has
+  /// not freed the cell, and it reads `position` out this once.
+  #[inline(always)]
+  unsafe fn read_out(&self, position: u64) -> Popped<T, S> {
+    let index = (position & self.mask) as usize;
+    let item = self.cells[index].value.with(|value| {
+      // SAFETY: the `Acquire` read of `position + 1` pairs with the `Release` that the push of
+      // `position` stored after it wrote the item, so the item is initialized, and that write
+      // happens before this read. Only the owner of `position` stores the cell's next sequence,
+      // and the owner is the caller, which has not: so the cell still holds what that push wrote.
+      // No other pop reaches it, and the push of the next lap waits for that store before it
+      // writes. The caller reads `position` out once, so the item is moved out once; the cell is
+      // treated as uninitialized from here on.
+      unsafe { value.read().assume_init() }
+    });
+    let stamp = self.stamps.as_ref().map(|stamps| {
+      stamps[index].with(|slot| {
+        // SAFETY: the push of `position` wrote the stamp in the same window as the item, before
+        // its `Release`, and the caller owns that window now. `S` is `Copy`, so the read moves
+        // nothing out.
+        unsafe { slot.read().assume_init() }
+      })
+    });
+    Popped {
+      ordinal: position,
+      item,
+      stamp,
     }
   }
 
@@ -359,10 +430,12 @@ impl<T, S: Copy> Ring<T, S> {
     self.tail.load(Ordering::SeqCst) & !MARK
   }
 
-  /// Every pop ever claimed. A reading for the snapshot: no decision rests on it.
+  /// Every pop ever claimed. A `SeqCst` load: every modification of the head is a `SeqCst`
+  /// read-modify-write, so this load reads the last of them before it in `S`, the one total order
+  /// of the `SeqCst` operations, and a caller may order it against its own `SeqCst` steps.
   #[inline]
   pub(crate) fn received(&self) -> u64 {
-    self.head.load(Ordering::Relaxed)
+    self.head.load(Ordering::SeqCst)
   }
 
   /// Moves an empty, unshared ring's positions on to `start`, as if `start` items had passed:

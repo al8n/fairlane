@@ -18,3 +18,4 @@ unsubscribe-builds-its-list-before-the-lock.patch models::broadcast::mf6_a_subsc
 a-fan-out-records-drop-forgets-its-prefix.patch models::broadcast::mf7_a_reserve_dropped_at_a_signal_racing_its_grant_loses_no_room a dropped reserve lost a unit
 a-fan-out-answers-full-of-a-channel-that-left.patch models::broadcast::mf8_a_reserve_that_never_waits_answers_full_of_no_channel_that_left a reserve that never waits answered `Full` of a channel that had left
 a-closed-subscriber-refuses-the-fan-outs-reserve.patch models::broadcast::mf9_a_subscriber_that_dies_never_holds_a_send_that_blocks a subscriber that died refused the send
+a-pop-answers-empty-from-its-cell.patch models::ring::mk2_a_pop_waits_for_a_claimed_cell a pop beside a committed item returned nothing
