@@ -430,3 +430,5 @@ jobs:
         run: cargo clippy -p fairlane -p fairlane-bench --all-features --all-targets -- -D warnings
       - name: cargo test -p fairlane --lib --all-features
         run: cargo test -p fairlane --lib --all-features
+      - name: cargo run -p fairlane-bench --example probe --release -- --smoke
+        run: cargo run -p fairlane-bench --example probe --release -- --smoke
