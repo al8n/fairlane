@@ -7,8 +7,8 @@ use std::sync::{
 use super::*;
 use crate::{
   Closed, Ended, Quota, RecvManyError, SendError, TryReserveError, TrySendError,
+  receiver::Granted,
   testing::{Probe, poll_with},
-  wake::Staged,
 };
 
 fn cap(n: usize) -> NonZeroUsize {
@@ -270,8 +270,8 @@ struct Cramped<L: Lane> {
 }
 
 impl<L: Lane> crate::receiver::Collector<u32, L> for Cramped<L> {
-  fn room(&mut self) -> bool {
-    self.items.len() < self.room
+  fn room_for(&mut self, wanted: usize) -> usize {
+    wanted.min(self.room.saturating_sub(self.items.len()))
   }
 
   fn put(&mut self, received: crate::Received<u32, L>) {
@@ -297,7 +297,7 @@ fn a_batch_stops_where_its_collector_has_no_room() {
     room: 1,
   };
   assert!(matches!(
-    tx.shared().take(&Quota::up_to(8), &mut collector, &mut Staged::new()),
+    tx.shared().take(&Quota::up_to(8), &mut collector, &mut Granted::new(tx.shared())),
     Took::Items(held) if held.get() == 1
   ));
   assert_eq!(collector.items.len(), 1);
@@ -321,7 +321,7 @@ fn a_batch_stops_where_its_collector_has_no_room() {
     room: 2,
   };
   assert!(matches!(
-    tx.shared().take(&Quota::up_to(8), &mut collector, &mut Staged::new()),
+    tx.shared().take(&Quota::up_to(8), &mut collector, &mut Granted::new(tx.shared())),
     Took::Items(held) if held.get() == 2
   ));
   let snapshot = tx.snapshot();
@@ -418,7 +418,8 @@ fn a_disposal_drops_the_payload_its_payload_hands_on() {
 }
 
 /// A batch that grants the room of every item it takes to a waiting reserve wakes every one of
-/// them, past the few wakers it keeps inline: each waker's place is made before its item is taken.
+/// them: the first through the waker its pass took out, the rest through the wakes left owed in
+/// the line.
 #[test]
 fn a_batch_wakes_every_reserve_it_grants() {
   use crate::testing::Three;
@@ -472,7 +473,7 @@ fn a_batch_wakes_every_reserve_it_grants() {
 struct NoRoom;
 
 impl<L: Lane> crate::receiver::Collector<u32, L> for NoRoom {
-  fn room(&mut self) -> bool {
+  fn room_for(&mut self, _: usize) -> usize {
     panic!("no room");
   }
 
@@ -488,21 +489,30 @@ fn an_empty_lane_asks_its_collector_for_no_room() {
 
   let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
   assert!(matches!(
-    tx.shared()
-      .take(&Quota::up_to(4), &mut NoRoom, &mut Staged::new()),
+    tx.shared().take(
+      &Quota::up_to(4),
+      &mut NoRoom,
+      &mut Granted::new(tx.shared())
+    ),
     Took::Nothing
   ));
   tx.close();
   assert!(matches!(
-    tx.shared()
-      .take(&Quota::up_to(4), &mut NoRoom, &mut Staged::new()),
+    tx.shared().take(
+      &Quota::up_to(4),
+      &mut NoRoom,
+      &mut Granted::new(tx.shared())
+    ),
     Took::Ended
   ));
 
   let (tx, _rx) = channel::<u32, Three>(Options::from_fn(|_| LaneOptions::new(cap(1)))).unwrap();
   assert!(matches!(
-    tx.shared()
-      .take(&Quota::up_to(4), &mut NoRoom, &mut Staged::new()),
+    tx.shared().take(
+      &Quota::up_to(4),
+      &mut NoRoom,
+      &mut Granted::new(tx.shared())
+    ),
     Took::Nothing
   ));
 }

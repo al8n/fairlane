@@ -190,6 +190,13 @@ impl<T, S> LaneState<T, S> {
     self.reserves.leave(&self.grants, wait)
   }
 
+  /// Wakes the reserves whose wakes are owed in the lane's line, a chunk at a time, each chunk
+  /// after the line's lock: what a pass that granted more than one reserve left for its caller.
+  #[inline]
+  pub(crate) fn dispatch_reserves(&self, wakes: &mut Wakes) {
+    self.reserves.dispatch(wakes);
+  }
+
   /// Keeps what a pass left in `staged`: its first waker, and, where it left more wakes owed, every
   /// wake owed in the lane's reserve line, taken out now. None runs here.
   pub(crate) fn stage(&self, pass: Pass, staged: &mut Staged) {

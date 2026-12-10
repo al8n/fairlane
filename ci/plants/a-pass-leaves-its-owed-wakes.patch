@@ -1,14 +1,16 @@
-diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
-index 13b5aa1..af9e6c6 100644
---- a/fairlane/src/channel/mod.rs
-+++ b/fairlane/src/channel/mod.rs
-@@ -194,9 +194,6 @@ impl<T, S> LaneState<T, S> {
-   /// wake owed in the lane's reserve line, taken out now. None runs here.
-   pub(crate) fn stage(&self, pass: Pass, staged: &mut Staged) {
-     staged.keep(pass.first);
--    if pass.more {
--      self.reserves.take_owed(|waker| staged.keep(Some(waker)));
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index ff980b0..32951a6 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -629,11 +629,6 @@ impl<'a, T, L: Lane, Y: Policy<L>> Granted<'a, T, L, Y> {
+     for waker in self.first.as_mut_slice() {
+       wakes.wake(waker.take());
+     }
+-    for (index, more) in self.more.as_mut_slice().iter_mut().enumerate() {
+-      if mem::take(more) {
+-        self.shared.lane_at(index).dispatch_reserves(&mut wakes);
+-      }
 -    }
+     wakes.finish();
    }
  }
- 

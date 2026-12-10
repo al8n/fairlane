@@ -111,8 +111,7 @@ const STAGED_INLINE: usize = 8;
 
 /// The wakers of the reserves a call grants room to, kept until the call has made every change of
 /// its own state, and woken then: by [`wake`](Self::wake), or, where it is dropped first, as on an
-/// unwind, by its drop. A receive keeps the wakers of its passes until it has left its lines and
-/// chained; a fan-out's send, those of its give-backs.
+/// unwind, by its drop. A fan-out's send keeps those of its give-backs in one.
 ///
 /// Only a waker that exists is kept: a unit given back to nobody keeps nothing, so a call that
 /// grants room to nobody allocates nothing. The first wakers are inline; the rest go into a `Vec`,

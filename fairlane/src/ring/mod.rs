@@ -137,10 +137,6 @@ pub(crate) struct Popped<T, S> {
 /// frees their cells, even where an item's own drop panics. Those drops run while its later cells
 /// are still claimed.
 #[must_use = "a run that is dropped drops the items it has not handed over"]
-#[cfg_attr(
-  not(test),
-  allow(dead_code, reason = "the receive path does not take runs yet")
-)]
 pub(crate) struct Run<'a, T, S: Copy> {
   ring: &'a Ring<T, S>,
   /// The next position to hand over.
@@ -432,10 +428,6 @@ impl<T, S: Copy> Ring<T, S> {
   /// not, and never waits for one once it holds a position. Where its first position is claimed
   /// and not yet published, `pop_run` waits for it, as `pop` does. It loads no tail but in that
   /// look: it finds its length from its own cells.
-  #[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the receive path does not take runs yet")
-  )]
   pub(crate) fn pop_run(&self, max: NonZeroUsize) -> Option<Run<'_, T, S>> {
     counters::hit(Event::RunCalls);
     // One for the whole call, lent to each look, as in `pop`.
@@ -484,10 +476,6 @@ impl<T, S: Copy> Ring<T, S> {
   /// cell of `head`, which the look takes.
   ///
   /// It claims nothing: a position it counts may meanwhile be claimed by another pop.
-  #[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the receive path does not take runs yet")
-  )]
   #[inline]
   fn scan(&self, head: u64, limit: NonZeroUsize) -> (usize, u64) {
     let mut count = 0;
@@ -513,10 +501,6 @@ impl<T, S: Copy> Ring<T, S> {
   /// cells; zero for a `max` of zero. A hint, which claims nothing: its answer can be stale by the
   /// time it returns, in either direction, and no answer of "empty" may rest on it. A caller uses
   /// it to make room before it asks for a run, and to answer "an item is there" without the tail.
-  #[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the receive path does not read it yet")
-  )]
   pub(crate) fn published(&self, max: usize) -> usize {
     let Some(max) = NonZeroUsize::new(max) else {
       return 0;
