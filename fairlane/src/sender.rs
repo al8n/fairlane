@@ -107,7 +107,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///   loop {
   ///     let permit = match tx.reserve_blocking(Single) {
   ///       Ok(permit) => permit,
-  ///       Err(Closed) => return,
+  ///       Err(Closed { .. }) => return,
   ///     };
   ///     if permit.send(1).is_err() {
   ///       return;

@@ -790,7 +790,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   /// loop {
   ///   match rx.recv_blocking() {
   ///     Ok(received) => assert_eq!(received.into_item(), 1),
-  ///     Err(Ended) => break,
+  ///     Err(Ended { .. }) => break,
   ///   }
   /// }
   /// # Ok::<(), Box<dyn core::error::Error>>(())
