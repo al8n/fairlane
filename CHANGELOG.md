@@ -9,6 +9,10 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 
 ## Unreleased
 
+## 0.1.1 (2026-12-04)
+
+0.1.0 was published the same day; 0.1.1 is the release to use.
+
 - The first release: `fairlane`, a bounded MPMC channel of several lanes, and `fairlane-derive`,
   its `#[derive(Lane)]` and `#[derive(Routed)]`.
   - A message that names its own lane: `Routed`, and `#[derive(Routed)]`, which writes the
