@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
-index a19082e..a6aca05 100644
+index 6228544..db2eddc 100644
 --- a/fairlane/src/reserves/mod.rs
 +++ b/fairlane/src/reserves/mod.rs
-@@ -166,12 +166,6 @@ impl Reserves {
+@@ -200,12 +200,6 @@ impl Reserves {
      let mut fresh: Option<Waker> = None;
      let mut checked = false;
      loop {
@@ -13,5 +13,5 @@ index a19082e..a6aca05 100644
 -        return Poll::Ready(Err(sealed));
 -      }
        {
+         counters::hit(Event::ReserveLineLock);
          let mut line = lock(&self.line);
-         let Wait::Waiting(key) = &*wait else {
