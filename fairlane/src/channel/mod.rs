@@ -197,6 +197,13 @@ impl<T, S> LaneState<T, S> {
     self.reserves.dispatch(wakes);
   }
 
+  /// Every unit ever taken out of the lane's room and not given back: a reading of the grant word,
+  /// for the laws.
+  #[cfg(test)]
+  pub(crate) fn granted(&self) -> u64 {
+    granted(self.grants.load())
+  }
+
   /// Keeps what a pass left in `staged`: its first waker, and, where it left more wakes owed, every
   /// wake owed in the lane's reserve line, taken out now. None runs here.
   pub(crate) fn stage(&self, pass: Pass, staged: &mut Staged) {

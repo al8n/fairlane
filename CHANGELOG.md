@@ -11,6 +11,11 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 
 - A lane's life is 2^61 − 1 items, where 0.1 took 2^63 − 1: an item's ordinal stays below that
   number.
+- A lane's largest capacity is the smaller of 2^61 − 1 and `usize::MAX`, where 0.1 took
+  `usize::MAX >> 2`: a larger one is refused as `Malformed::Capacity`.
+- `Snapshot::remaining` is derived from two readings, where 0.1 read one word: while a reserve
+  waits, it can show a free unit for an instant, one that goes to the oldest waiting reserve before
+  the call that gave it back returns.
 
 ## 0.1.1 (2026-12-04)
 

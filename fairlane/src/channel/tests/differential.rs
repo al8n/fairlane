@@ -226,6 +226,7 @@ fn walk(seed: u64, steps: usize) {
       );
     }
     let ours = tx.snapshot();
+    three_counts(tx.shared(), &ours, &at);
     let theirs = model.counts(Single);
     assert_eq!(
       (

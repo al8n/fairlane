@@ -15,6 +15,34 @@ fn cap(n: usize) -> NonZeroUsize {
   NonZeroUsize::new(n).unwrap()
 }
 
+/// The law of the three counts, for every lane, read from the lane itself: `received ≤ committed ≤
+/// granted ≤ received + capacity`. And, the lane being still, its snapshot's queued, reserved and
+/// remaining add up to its capacity.
+fn three_counts<T, L: Lane, Y: Policy<L>>(
+  shared: &Shared<T, L, Y>,
+  snapshot: &Snapshot<L>,
+  at: &str,
+) {
+  for index in 0..lane_count::<L>() {
+    let state = shared.lane_at(index);
+    let received = state.received();
+    let committed = state.ring.committed();
+    let granted = state.granted();
+    let capacity = state.capacity as u64;
+    assert!(
+      received <= committed && committed <= granted && granted <= received + capacity,
+      "lane {index}: received {received}, committed {committed}, granted {granted}, capacity \
+       {capacity}, {at}"
+    );
+    let lane = lane_at::<L>(index);
+    assert_eq!(
+      snapshot.queued(lane) + snapshot.reserved(lane) + snapshot.remaining(lane),
+      state.capacity,
+      "lane {index}: queued, reserved and remaining, {at}"
+    );
+  }
+}
+
 #[test]
 fn one_lane_moves_items_in_order_with_their_ordinals() {
   let (tx, rx) = bounded::<u32>(cap(4)).unwrap();
