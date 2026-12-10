@@ -288,6 +288,11 @@ mod clock;
 #[cfg(not(fairlane_counters))]
 mod counters;
 mod error;
+#[cfg_attr(
+  not(test),
+  allow(dead_code, reason = "no lane counts its room on the grant word yet")
+)]
+mod grants;
 mod lane;
 mod options;
 mod park;
