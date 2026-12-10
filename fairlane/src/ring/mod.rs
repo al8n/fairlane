@@ -30,7 +30,8 @@
 //!   every position it read so. It loads no tail: it stops at the first position that is not
 //!   published, whether a push has claimed it or not. Only a run whose first cell is not published
 //!   looks at the head and the tail, as a pop does. It hands its items over in position order, and
-//!   frees each cell as it reads it.
+//!   frees each cell as it reads it. `published` reads the same cells and claims nothing: a hint
+//!   of how many positions a run would take.
 //! - **Orderings.** Every modification of the head and of the tail is a `SeqCst` read-modify-write,
 //!   and every head or tail read that decides "empty" is a `SeqCst` load, head first. So each such
 //!   load reads the last modification before it in the single total order `S`, and the two loads
@@ -506,6 +507,25 @@ impl<T, S: Copy> Ring<T, S> {
         return (count, sequence);
       }
     }
+  }
+
+  /// How many positions from the head read published, up to `max` and no more than the ring has
+  /// cells; zero for a `max` of zero. A hint, which claims nothing: its answer can be stale by the
+  /// time it returns, in either direction, and no answer of "empty" may rest on it. A caller uses
+  /// it to make room before it asks for a run, and to answer "an item is there" without the tail.
+  #[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the receive path does not read it yet")
+  )]
+  pub(crate) fn published(&self, max: usize) -> usize {
+    let Some(max) = NonZeroUsize::new(max) else {
+      return 0;
+    };
+    let limit = max.min(NonZeroUsize::MIN.saturating_add(self.mask as usize));
+    // `Relaxed`: it decides nothing. A stale head only makes the hint stale, and the scan reads
+    // the cells' sequences alone, never an item.
+    let head = self.head.load(Ordering::Relaxed);
+    self.scan(head, limit).0
   }
 
   /// Sets the close mark: its lane's one close instant. True where this call set it.

@@ -731,3 +731,34 @@ fn a_run_of_every_cell_against_the_next_lap() {
   assert_eq!(rest, [(2, 3), (3, 4)]);
   assert!(ring.pop().is_none());
 }
+
+/// On a quiescent ring that holds `n` items, `published(max)` reads the smaller of `n` and `max`,
+/// for every `max`: as the ring fills, as it empties, and as its positions lap the buffer.
+#[test]
+fn published_counts_the_published_positions_at_the_head() {
+  let ring = Ring::<u32, ()>::new(4, false).unwrap();
+  let check = |ring: &Ring<u32, ()>| {
+    let held = (ring.committed() - ring.received()) as usize;
+    for max in 0..=6 {
+      assert_eq!(
+        ring.published(max),
+        held.min(max),
+        "{held} items held, at most {max} asked for"
+      );
+    }
+  };
+  check(&ring);
+  let mut next = 0;
+  for round in 0..24 {
+    // Up to 1 + round % 4 items, then down to round % 2: the positions lap the buffer often.
+    while ring.committed() - ring.received() < 1 + round % 4 {
+      ring.push(next, || ()).unwrap();
+      next += 1;
+      check(&ring);
+    }
+    while ring.committed() - ring.received() > round % 2 {
+      ring.pop().unwrap();
+      check(&ring);
+    }
+  }
+}

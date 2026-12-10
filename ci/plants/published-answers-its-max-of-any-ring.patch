@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/ring/mod.rs b/fairlane/src/ring/mod.rs
+index 8e0efd0..a0a2cc0 100644
+--- a/fairlane/src/ring/mod.rs
++++ b/fairlane/src/ring/mod.rs
+@@ -525,7 +525,7 @@ impl<T, S: Copy> Ring<T, S> {
+     // `Relaxed`: it decides nothing. A stale head only makes the hint stale, and the scan reads
+     // the cells' sequences alone, never an item.
+     let head = self.head.load(Ordering::Relaxed);
+-    self.scan(head, limit).0
++    limit.get()
+   }
+ 
+   /// Sets the close mark: its lane's one close instant. True where this call set it.

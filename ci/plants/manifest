@@ -172,3 +172,4 @@ a-run-claims-past-what-it-was-asked.patch ring::tests::a_run_takes_no_more_than_
 a-run-frees-its-cells-at-its-claim.patch ring::tests::a_run_frees_a_cell_only_once_it_has_read_it
 a-dropped-run-leaves-its-cells-claimed.patch ring::tests::a_dropped_run_drops_its_items_once_and_frees_their_cells
 a-dropped-run-stops-at-an-item-whose-drop-panics.patch ring::tests::a_dropped_run_frees_its_cells_where_an_items_drop_panics
+published-answers-its-max-of-any-ring.patch ring::tests::published_counts_the_published_positions_at_the_head
