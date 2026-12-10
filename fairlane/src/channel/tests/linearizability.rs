@@ -11,7 +11,7 @@ use std::sync::{
 use super::*;
 use crate::{
   PassLimit, Policy, Quota, Strict,
-  model::check::{Event, Op, linearizable, perform},
+  model::check::{Answer, Event, Held, Op, linearizable, perform, perform_held},
   testing::{Rng, Three},
 };
 
@@ -106,4 +106,264 @@ fn x2_histories_are_linearizable() {
       );
     }
   }
+}
+
+/// One of today's two operations, or one of the four on what the thread holds.
+fn random_op_with_holds(rng: &mut Rng, thread: usize, item: u64) -> Op<Three> {
+  let lane = Three::ALL[rng.below(3)];
+  match rng.below(6) {
+    0 | 1 => random_op(rng, item),
+    2 => Op::TryReserve { thread, lane },
+    3 => Op::SendPermit { thread, item },
+    4 => Op::DropHeld { thread },
+    _ => Op::Reserve { thread, lane },
+  }
+}
+
+/// A history of three threads, four operations each, where a thread keeps what it holds between
+/// its operations: a permit, or a reserve that waits.
+fn history_with_holds<Y: Policy<Three, Stamp = ()>>(
+  seed: u64,
+  options: &Options<Three>,
+  policy: Y,
+) {
+  let mut rng = Rng::new(seed);
+  let threads: Vec<Vec<Op<Three>>> = (0..3_usize)
+    .map(|thread| {
+      (0..4_u64)
+        .map(|step| random_op_with_holds(&mut rng, thread, thread as u64 * 10 + step + 1))
+        .collect()
+    })
+    .collect();
+  let (tx, rx) = channel_with::<u64, Three, Y>(options.clone(), policy).unwrap();
+  let clock = AtomicU64::new(0);
+  let start = Barrier::new(threads.len());
+  let end = Barrier::new(threads.len());
+  let events: Vec<Event<Three>> = std::thread::scope(|scope| {
+    let handles: Vec<_> = threads
+      .iter()
+      .map(|ops| {
+        let (tx, rx, clock, start, end) = (&tx, &rx, &clock, &start, &end);
+        scope.spawn(move || {
+          start.wait();
+          let mut held = Held::Nothing;
+          let events = ops
+            .iter()
+            .map(|op| {
+              let call = clock.fetch_add(1, SeqCst);
+              let answer = perform_held(tx, rx, op, &mut held);
+              let ret = clock.fetch_add(1, SeqCst);
+              Event {
+                call,
+                ret,
+                op: op.clone(),
+                answer,
+              }
+            })
+            .collect::<Vec<_>>();
+          // Let go only once every thread has finished: a reserve dropped now passes a grant on,
+          // and no operation of the history records that step.
+          end.wait();
+          drop(held);
+          events
+        })
+      })
+      .collect();
+    handles
+      .into_iter()
+      .flat_map(|handle| handle.join().unwrap())
+      .collect()
+  });
+  assert!(
+    linearizable(options, tx.policy(), &events),
+    "seed {seed}: no order of the model explains {events:#?}"
+  );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn x2_histories_with_permits_and_waits_are_linearizable() {
+  for seed in 0..300 {
+    let mut rng = Rng::new(seed ^ 0x401d);
+    let capacity = 1 + rng.below(2);
+    let express = rng.one_in(3);
+    let options = Options::from_fn(|lane| {
+      let options = LaneOptions::new(cap(capacity));
+      if lane == Three::A {
+        options.with_express(express)
+      } else {
+        options
+      }
+    });
+    if rng.one_in(2) {
+      history_with_holds(seed, &options, Strict);
+    } else {
+      history_with_holds(
+        seed,
+        &options,
+        PassLimit::<Three>::new(core::num::NonZeroU32::MIN.saturating_add(1)),
+      );
+    }
+  }
+}
+
+/// A history whose operations each return before the next is called.
+fn one_after_another(ops: Vec<(Op<Three>, Answer<Three>)>) -> Vec<Event<Three>> {
+  ops
+    .into_iter()
+    .zip(0_u64..)
+    .map(|((op, answer), at)| Event {
+      call: 2 * at,
+      ret: 2 * at + 1,
+      op,
+      answer,
+    })
+    .collect()
+}
+
+/// Two sends fill lane B, of capacity 2; a reserve waits; two receives take an item each, and the
+/// first one's room is the waiting reserve's, the second's free. So a `try_reserve` after them, on
+/// another thread, has room.
+fn grant_then_free(last: Answer<Three>) -> Vec<(Op<Three>, Answer<Three>)> {
+  vec![
+    (
+      Op::Send {
+        lane: Three::B,
+        item: 1,
+      },
+      Answer::Sent,
+    ),
+    (
+      Op::Send {
+        lane: Three::B,
+        item: 2,
+      },
+      Answer::Sent,
+    ),
+    (
+      Op::Reserve {
+        thread: 0,
+        lane: Three::B,
+      },
+      Answer::Waiting,
+    ),
+    (
+      Op::Recv {
+        quota: Quota::up_to(1),
+      },
+      Answer::Took(vec![(Three::B, 0, 1)]),
+    ),
+    (
+      Op::Recv {
+        quota: Quota::up_to(1),
+      },
+      Answer::Took(vec![(Three::B, 1, 2)]),
+    ),
+    (
+      Op::TryReserve {
+        thread: 1,
+        lane: Three::B,
+      },
+      last,
+    ),
+  ]
+}
+
+/// The proof that the checker can refuse a history with a reserve that waits: a `try_reserve`
+/// that answers `Full` where a free unit stands is explained by no order.
+#[test]
+fn the_checker_refuses_a_full_that_no_order_explains() {
+  let options = Options::from_fn(|_| LaneOptions::new(cap(2)));
+  let history = one_after_another(grant_then_free(Answer::Full));
+  assert!(
+    !linearizable(&options, &Strict, &history),
+    "the checker explained a `Full` that no order explains"
+  );
+}
+
+/// The same history with the `try_reserve` answering `Kept`, and the waiting reserve polled again,
+/// holding the unit its grant gave it: explained.
+#[test]
+fn the_checker_accepts_a_grant_that_another_call_made() {
+  let options = Options::from_fn(|_| LaneOptions::new(cap(2)));
+  let mut ops = grant_then_free(Answer::Kept);
+  ops.push((
+    Op::Reserve {
+      thread: 0,
+      lane: Three::B,
+    },
+    Answer::Kept,
+  ));
+  let history = one_after_another(ops);
+  assert!(
+    linearizable(&options, &Strict, &history),
+    "no order of the model explains {history:#?}"
+  );
+}
+
+/// A send fills lane B, of capacity 1. A reserve's first poll overlaps everything after it, and
+/// waits. Inside it, a receive overlaps a `try_reserve` that keeps its permit, that permit's drop,
+/// and a second `try_reserve` that answers `Full`. Explained: the receive's room comes back before
+/// the first `try_reserve`, the reserve begins to wait while that permit is out, and the permit's
+/// drop grants it, so the second finds the lane full.
+#[test]
+fn the_checker_accepts_a_give_before_a_refusal() {
+  let options = Options::from_fn(|_| LaneOptions::new(cap(1)));
+  let event = |call: u64, ret: u64, op: Op<Three>, answer: Answer<Three>| Event {
+    call,
+    ret,
+    op,
+    answer,
+  };
+  let history = vec![
+    event(
+      0,
+      1,
+      Op::Send {
+        lane: Three::B,
+        item: 1,
+      },
+      Answer::Sent,
+    ),
+    event(
+      2,
+      13,
+      Op::Reserve {
+        thread: 0,
+        lane: Three::B,
+      },
+      Answer::Waiting,
+    ),
+    event(
+      3,
+      12,
+      Op::Recv {
+        quota: Quota::up_to(1),
+      },
+      Answer::Took(vec![(Three::B, 0, 1)]),
+    ),
+    event(
+      4,
+      5,
+      Op::TryReserve {
+        thread: 1,
+        lane: Three::B,
+      },
+      Answer::Kept,
+    ),
+    event(6, 7, Op::DropHeld { thread: 1 }, Answer::Dropped),
+    event(
+      8,
+      9,
+      Op::TryReserve {
+        thread: 1,
+        lane: Three::B,
+      },
+      Answer::Full,
+    ),
+  ];
+  assert!(
+    linearizable(&options, &Strict, &history),
+    "no order of the model explains {history:#?}"
+  );
 }
