@@ -72,7 +72,7 @@ use crossbeam_utils::CachePadded;
 
 use crate::{
   counters::{self, Event},
-  remaining::Sealed,
+  grants::Sealed,
   sync::{AtomicU64, Ordering, Spin, UnsafeCell},
 };
 
@@ -578,8 +578,12 @@ impl<T, S: Copy> Ring<T, S> {
 
   /// Moves an empty, unshared ring's positions on to `start`, as if `start` items had passed:
   /// how a test reaches the end of a ring's positions.
+  ///
+  /// It takes the ring by `&mut`: a run that still holds cells borrows the ring, so no run can be
+  /// under way. Head and tail meet under such a run while its cells hold items unread, and moving
+  /// the positions on would free those cells for a push.
   #[cfg(test)]
-  pub(crate) fn skip_to(&self, start: u64) {
+  pub(crate) fn skip_to(&mut self, start: u64) {
     assert!(self.is_empty() && start <= LAST + 1);
     let len = self.mask + 1;
     for (index, cell) in (0_u64..).zip(self.cells.iter()) {

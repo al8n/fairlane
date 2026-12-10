@@ -7,17 +7,45 @@
 //!   with no item. The lane's other count, `received`, is every item ever taken out of it. So the
 //!   lane holds `granted − received` units, in items queued and in units held, and its free room is
 //!   its capacity less that: the sending side moves the first count, and the receiving side the
-//!   second.
+//!   second. A receive gives room back by taking its item, and writes nothing here.
 //! - **`WAITING`** is set while a reserve waits in the lane's line. No take succeeds while it is
 //!   set: a unit that comes back is granted to the oldest reserve in line.
 //! - **`SEALED`** seals the lane's room: once set it stays set, and nothing is granted from then on.
-//!   It is a step of the lane's close, not the close itself, which is the mark on the lane's ring.
+//!   It is a step of the lane's close, not the close itself, which is the mark on the lane's ring;
+//!   a [`Sealed`] is the proof that the step is made, and the mark asks for it.
 //!
-//! The flags change only under the lane's reserve lock.
+//! The flags change only under the lane's reserve lock: the line sets `WAITING` and clears it, and
+//! the close seals ([`reserves`](crate::reserves)).
+//!
+//! **A take** is one compare-and-swap that expects both flags clear and `granted` below the lane's
+//! limit, `received + capacity`, so the bound and the gate are read in the step that acts on them.
+//! The limit is read from a cache first. Where the cache reads full, the take loads `received`
+//! once and compares again, with the truth: a refusal by the count is made only on a limit loaded
+//! after the word it compares.
+//!
+//! **While `WAITING` is set,** a unit that the counts show free is one that a call still in
+//! progress gave back and has not yet passed on. It is granted to the oldest reserve in line by the
+//! time that call returns: by its own pass, or by another call's pass that runs first. Where every
+//! reserve has left the line meanwhile, it is simply free, and the flag is clear.
+//!
+//! - **Who may take a unit.** While `WAITING` is set, no take succeeds: a unit that comes back is
+//!   granted by a holder of the line's lock, to the oldest place queued. Between a reserve's count
+//!   of itself in the line and its setting of the flag, its place is queued with the flag clear,
+//!   and a take may still spend a unit then: that take comes before the reserve begins to wait.
+//! - **What a refusal by the flag claims.** That some order of the overlapping calls explains it:
+//!   one in which the lane is full, with a reserve waiting, where the refusal stands. A unit given
+//!   back by a call that has returned can come before the refusal in that order.
 //!
 //! `granted` has 62 bits. It is at most every item ever committed to the lane, plus the lane's
-//! capacity: the items committed are below 2^61, so `granted` fits its bits wherever the capacity
-//! is below 2^61 too.
+//! capacity: the items committed are below 2^61, and so is the capacity, so `granted` fits its
+//! bits. A constant assertion below keeps that true.
+
+use crate::{
+  counters::{self, Event},
+  options::MAX_CAPACITY,
+  ring::LAST,
+  sync::{AtomicU64, Ordering},
+};
 
 /// A reserve waits in the lane's line: no take succeeds.
 pub(crate) const WAITING: u64 = 0b01;
@@ -25,6 +53,10 @@ pub(crate) const WAITING: u64 = 0b01;
 pub(crate) const SEALED: u64 = 0b10;
 /// One unit of `granted`.
 pub(crate) const UNIT: u64 = 0b100;
+
+// The most `granted` reaches: one past a lane's last position, plus the largest capacity. It fits
+// the word's 62 bits, and no later edit of either bound can break that and still compile.
+const _: () = assert!(LAST + 1 + (MAX_CAPACITY as u64) < 1 << 62);
 
 /// Why a take could not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,15 +120,225 @@ pub(crate) const fn emptied(word: u64) -> u64 {
 
 /// The word a seal leaves: the `settled` units of grants that no reserve took up given back,
 /// `WAITING` cleared, `SEALED` set.
+///
+/// It wraps rather than panics: a seal runs inside drops, and a count that a defect left short
+/// must show as a lane that reads full, never as a panic during an unwind.
 #[inline]
 pub(crate) const fn sealed(word: u64, settled: u64) -> u64 {
-  self::word(granted(word) - settled, SEALED)
+  self::word(granted(word).wrapping_sub(settled), SEALED)
 }
 
 /// Whether a word leaves room for one more unit where `limit` units may be out.
 #[inline]
 pub(crate) const fn room(word: u64, limit: u64) -> bool {
   granted(word) < limit
+}
+
+/// Proof that a lane's room is sealed: its word reads `SEALED`, for good, and no reserve of the
+/// lane is granted from now on.
+///
+/// It is made only here, where the word is read sealed ([`Grants::sealed`]) or made so
+/// ([`Grants::seal`]). A ring's mark asks for one, so no lane is marked before its room is sealed;
+/// and a reserve that holds one answers `Closed` only through its lane, which marks the ring first.
+///
+/// It names no lane: the type would take the proof of another lane's room as well. The lane's own
+/// state is the one caller of a ring's mark, and it pairs the proof of its room with its own ring;
+/// that pairing is the caller's to keep.
+#[derive(Debug)]
+#[must_use = "a sealed room is followed by its ring's mark"]
+pub(crate) struct Sealed(());
+
+/// A lane's grant word, with a cache of the lane's limit beside it. Every step that changes the
+/// word is one named method, each one read-modify-write: there is no general update, so no retry
+/// can carry an old verdict into a step.
+pub(crate) struct Grants {
+  /// `granted << 2 | WAITING | SEALED`.
+  word: AtomicU64,
+  /// A past `received + capacity`. Where it reads full, a take reads the truth.
+  limit: AtomicU64,
+  capacity: u64,
+}
+
+impl Grants {
+  /// The word of a lane of `capacity` that nothing has left: no unit out, no flag, and the cache
+  /// holding the truth, `received + capacity` with nothing received.
+  pub(crate) fn new(capacity: usize) -> Self {
+    let capacity = capacity as u64;
+    Self {
+      word: AtomicU64::new(0),
+      limit: AtomicU64::new(capacity),
+      capacity,
+    }
+  }
+
+  /// The word: one `SeqCst` load.
+  #[inline]
+  pub(crate) fn load(&self) -> u64 {
+    self.word.load(Ordering::SeqCst)
+  }
+
+  /// Whether `word` leaves room for one more unit beside `received`: the test of a look and of a
+  /// pass, against the truth.
+  #[inline]
+  pub(crate) fn has_room(&self, word: u64, received: u64) -> bool {
+    room(word, received + self.capacity)
+  }
+
+  /// Takes one unit, or answers why not: the first step of every reserve and every send.
+  ///
+  /// `received` is the lane's reading of every item taken out of it, a `SeqCst` load. It is called
+  /// only where the cache reads full, once for each word read, and never for a refusal by a flag.
+  ///
+  /// - **The bound.** `granted` rises only by a compare-and-swap that read `granted` below a
+  ///   limit, and every limit is at most the present `received + capacity`, since `received` never
+  ///   goes back. The word holds the count and both flags, so an equal word is an equal state, and
+  ///   a compare-and-swap that succeeds late is still right.
+  /// - **A refusal by the count** is answered only for a limit loaded after the word it compares:
+  ///   the lane was full when that word was read, since `received` only rises.
+  /// - **A refusal by a flag** reads this word alone. What one by `WAITING` claims is the module's
+  ///   to say.
+  pub(crate) fn try_take(&self, received: impl Fn() -> u64) -> Result<(), Refusal> {
+    counters::hit(Event::TakeCalls);
+    // `SeqCst`: a refusal is decided on this word, or on one that a failed compare-and-swap below
+    // answers, with no compare-and-swap after it.
+    let mut word = self.word.load(Ordering::SeqCst);
+    // `Relaxed`, both ways: a value stored here was the truth at its `SeqCst` load of `received`,
+    // and `received` never goes back, so a stale one is at most the truth now, and costs one more
+    // look. No refusal rests on it.
+    let mut limit = self.limit.load(Ordering::Relaxed);
+    // Whether `limit` is the truth, loaded after `word`.
+    let mut fresh = false;
+    loop {
+      match take(word, limit) {
+        Ok(next) => {
+          // `SeqCst` on success: the bound, the gate and the seal are read in this one step. And
+          // on failure: the word it answers can decide a refusal.
+          match self
+            .word
+            .compare_exchange_weak(word, next, Ordering::SeqCst, Ordering::SeqCst)
+          {
+            Ok(_) => return Ok(()),
+            Err(seen) => {
+              counters::hit(Event::TakeCasFail);
+              word = seen;
+              // A new word: a refusal by the count must load the truth again, after it.
+              fresh = false;
+            }
+          }
+        }
+        Err(Refusal::Full) if !fresh => {
+          counters::hit(Event::TakeLimitRead);
+          limit = received() + self.capacity;
+          self.limit.store(limit, Ordering::Relaxed);
+          fresh = true;
+        }
+        Err(refusal) => return Err(refusal),
+      }
+    }
+  }
+
+  /// One unit back with no item: a permit dropped, a guard's unwind, a fan-out's give-back. One
+  /// `fetch_sub`, `SeqCst`, which reads the flag in the same step. True where the word had
+  /// `WAITING`: a reserve waits in line, and the caller runs a pass before it returns.
+  ///
+  /// It asserts nothing. It runs in drops, where a panic during an unwind would abort the process:
+  /// a unit given back twice shows in the counts, as a lane that reads full.
+  #[must_use = "a give-back that read `WAITING` owes a pass"]
+  #[inline]
+  pub(crate) fn give_back(&self) -> bool {
+    counters::hit(Event::GiveCalls);
+    let waiting = self.word.fetch_sub(UNIT, Ordering::SeqCst) & WAITING != 0;
+    if waiting {
+      counters::hit(Event::GiveWaiting);
+    }
+    waiting
+  }
+
+  /// A grant, which a holder of the line's lock makes for the oldest reserve in line: one strong
+  /// compare-and-swap from `read`, the word that holder's look loaded, to [`grant`]. A grant is a
+  /// take made for that reserve, so a unit that comes back while `WAITING` is set goes to nobody
+  /// else. False where the word has moved since `read`: the holder loads it again.
+  #[inline]
+  pub(crate) fn grant(&self, read: u64, last: bool) -> bool {
+    // `SeqCst` on success: the bound and the seal are read in this step. On failure the word is
+    // not used: the holder loads it again, so the failure ordering could be weaker.
+    self
+      .word
+      .compare_exchange(read, grant(read, last), Ordering::SeqCst, Ordering::SeqCst)
+      .is_ok()
+  }
+
+  /// Sets `WAITING`: one strong compare-and-swap from `read`, the word a look loaded and found no
+  /// room beside. False where the word has moved since: the look runs again, at the word and at
+  /// `received`.
+  ///
+  /// It is the only place that sets the flag: never by `fetch_or`, and never by a retry that
+  /// carries one look's verdict into a second attempt. Where the word has moved since the look,
+  /// the step fails and the look runs again, which sees a unit given back meanwhile. The step can
+  /// succeed on a word that moved and moved back, a unit given back and taken again in between:
+  /// the word holds the count and both flags, and while the caller holds the line's lock only a
+  /// take raises the count, so every unit given back that this step cannot see was taken again. A
+  /// unit then free beside the flag came back through a receive after the look; that receive
+  /// loads the count of places queued once it has moved `received`, finds the caller's place
+  /// there, and so owes a pass. Set any other way, the flag could stand beside a free unit that no
+  /// call still owes a pass.
+  #[inline]
+  pub(crate) fn wait(&self, read: u64) -> bool {
+    // `SeqCst` on success: the gate is set in the step that reads the word unchanged. On failure
+    // the word is not used: the look loads it again, so the failure ordering could be weaker.
+    self
+      .word
+      .compare_exchange(read, waiting(read), Ordering::SeqCst, Ordering::SeqCst)
+      .is_ok()
+  }
+
+  /// Clears `WAITING`: the step of a leave, or of a grant passed on, that empties the line. The
+  /// holder of the line's lock alone calls it. `SeqCst`, as every step of the word.
+  #[inline]
+  pub(crate) fn clear_waiting(&self) {
+    self.word.fetch_and(!WAITING, Ordering::SeqCst);
+  }
+
+  /// Seals the room, under the line's lock: the word becomes [`sealed`], the `settled` units of
+  /// grants that no reserve took up given back. A compare-and-swap loop that decides each attempt
+  /// on the word as it reads then, so a retry carries no stale verdict.
+  pub(crate) fn seal(&self, settled: usize) -> Sealed {
+    let settled = settled as u64;
+    let mut word = self.word.load(Ordering::SeqCst);
+    loop {
+      // `SeqCst`: every take and every grant expects `SEALED` clear, so each comes before this
+      // step in the one total order, and this step before the ring's mark.
+      match self.word.compare_exchange_weak(
+        word,
+        sealed(word, settled),
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+      ) {
+        Ok(_) => return Sealed(()),
+        Err(seen) => word = seen,
+      }
+    }
+  }
+
+  /// The proof that the room is sealed, where the word reads `SEALED`: one `SeqCst` load, with no
+  /// lock. The flag is never cleared, so the proof holds from then on.
+  #[inline]
+  pub(crate) fn sealed(&self) -> Option<Sealed> {
+    if self.load() & SEALED != 0 {
+      Some(Sealed(()))
+    } else {
+      None
+    }
+  }
+
+  /// Moves an unused word on to `start` units, and its cache to the truth there, as if `start`
+  /// items had been granted, committed and received: a lane's door to the end of its positions.
+  #[cfg(test)]
+  pub(crate) fn skip_to(&self, start: u64) {
+    assert_eq!(self.load(), 0, "the word is unused");
+    self.word.store(word(start, 0), Ordering::SeqCst);
+    self.limit.store(start + self.capacity, Ordering::Relaxed);
+  }
 }
 
 #[cfg(test)]

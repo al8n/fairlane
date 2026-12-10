@@ -1,17 +1,17 @@
 diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
-index 6228544..bdbdf05 100644
+index 1bb2e51..49638e6 100644
 --- a/fairlane/src/reserves/mod.rs
 +++ b/fairlane/src/reserves/mod.rs
-@@ -141,12 +141,6 @@ impl Reserves {
+@@ -208,12 +208,6 @@ impl Reserves {
      fresh: Waker,
      spare: &mut Spare,
    ) -> Poll<Result<(), Sealed>> {
--    // The seal first: the waker's clone ran since the take was refused, and a close may have
--    // sealed the room meanwhile.
--    if let Some(sealed) = remaining.sealed() {
+-    // The seal first, with no lock: the waker's clone ran since the take was refused, and a close
+-    // may have sealed the room meanwhile.
+-    if let Some(sealed) = grants.sealed() {
 -      spare.keep(Some(fresh));
 -      return done(wait, Err(sealed));
 -    }
      counters::hit(Event::ReserveLineLock);
      let mut line = lock(&self.line);
-     let mut current = remaining.load();
+     // The seal again, under the lock. A seal takes this lock, so none can come later in this hold.

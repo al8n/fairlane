@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..68e514e 100644
+index 38fb4ab..0f84823 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1067,9 +1067,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
-         staged.keep(channel.lane_at(index).release());
+@@ -1104,9 +1104,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+         channel.lane_at(index).release_into(&mut staged);
          continue;
        };
 -      let (pushed, Settled { waker, shut }) = channel.land(index, copy, slot.stamp);

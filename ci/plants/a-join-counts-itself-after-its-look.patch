@@ -1,0 +1,20 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index 1bb2e51..18cde0a 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -232,7 +232,6 @@ impl Reserves {
+     // `received`, then loads this count. The later of the two loads in the one total order reads
+     // the other side's write: a pop that the look misses finds this place in the count, and runs a
+     // pass. The order of the line: the count rises before `WAITING` is set.
+-    self.quiet.in_line.fetch_add(1, Ordering::SeqCst);
+     self.quiet.parked.fetch_add(1, Ordering::SeqCst);
+     // The pair's point on this side, under loom: after the count, before the look.
+     pair_fence();
+@@ -277,6 +276,7 @@ impl Reserves {
+         break Poll::Pending;
+       }
+     };
++    self.quiet.in_line.fetch_add(1, Ordering::SeqCst);
+     self.check(&line);
+     polled
+   }

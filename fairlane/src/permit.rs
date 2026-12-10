@@ -8,7 +8,6 @@ use crate::{
   routed::Routed,
   sender::Sender,
   sync::Arc,
-  wake::wake,
 };
 
 /// Room held in one lane, borrowed from its sender. Its `send` commits an item there and never
@@ -217,7 +216,7 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Permit<'_, T, L, Y> {
 impl<T, L: Lane, Y: Policy<L>> Drop for Permit<'_, T, L, Y> {
   #[inline]
   fn drop(&mut self) {
-    wake(self.shared.lane_at(self.index).release());
+    self.shared.lane_at(self.index).release_and_wake();
   }
 }
 
@@ -294,7 +293,7 @@ impl<T, L: Lane, Y: Policy<L>> Drop for OwnedPermit<T, L, Y> {
   #[inline]
   fn drop(&mut self) {
     if let Some(sender) = self.sender.take() {
-      wake(sender.shared().lane_at(self.index).release());
+      sender.shared().lane_at(self.index).release_and_wake();
     }
   }
 }
@@ -356,7 +355,7 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Unit<T, L, Y> {
   #[inline]
   fn drop(&mut self) {
     if let Some(shared) = self.shared.take() {
-      wake(shared.lane_at(self.index).release());
+      shared.lane_at(self.index).release_and_wake();
     }
   }
 }

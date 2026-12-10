@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/grants/mod.rs b/fairlane/src/grants/mod.rs
+index 455c1af..d91f3be 100644
+--- a/fairlane/src/grants/mod.rs
++++ b/fairlane/src/grants/mod.rs
+@@ -226,7 +226,7 @@ impl Grants {
+             }
+           }
+         }
+-        Err(Refusal::Full) if !fresh => {
++        Err(Refusal::Full) if fresh => {
+           counters::hit(Event::TakeLimitRead);
+           limit = received() + self.capacity;
+           self.limit.store(limit, Ordering::Relaxed);

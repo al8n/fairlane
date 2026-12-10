@@ -6,6 +6,7 @@ use core::{
   task::{Poll, Waker},
 };
 
+use crossbeam_utils::CachePadded;
 use hybrid_array::Array;
 
 use crate::{
@@ -13,18 +14,18 @@ use crate::{
   choice::{Choice, table},
   counters::{self, Event},
   error::{Closed, TryReserveError},
+  grants::{Grants, Refusal, Sealed, granted},
   lane::{Lane, PerLane, Single, index_of, lane_at, lane_count},
   options::{LaneOptions, Malformed, Options},
   policy::{DefaultPolicy, Policy},
   receiver::Receiver,
-  remaining::{Refusal, Remaining, Sealed, free},
-  reserves::{Left, Reserves, Wait},
+  reserves::{Left, Pass, Reserves, Wait},
   ring::{Refused, Ring},
   sender::Sender,
   snapshot::{Reading, Snapshot},
   sync::{Arc, AtomicBool, AtomicU64, AtomicUsize, Mutex, Ordering, lock},
   waiters::{self, Key, State, Waiters},
-  wake::{Spare, Wakes, wake},
+  wake::{Spare, Staged, Wakes, wake},
 };
 
 /// A channel of several lanes, with the default policy: a count and a time, whichever comes first
@@ -115,6 +116,33 @@ pub(crate) fn pair<T, L: Lane, Y: Policy<L>>(
   Ok((Sender::new(shared.clone()), Receiver::new(shared)))
 }
 
+/// [`pair`], each lane's positions starting at `start(index)`, as if that many items had been
+/// granted, committed and received: how a test reaches the end of a lane's positions. Each lane is
+/// moved there before the channel is shared, so nothing is under way in it.
+#[cfg(test)]
+pub(crate) fn pair_from<T, L: Lane, Y: Policy<L>>(
+  options: &Options<L>,
+  policy: Y,
+  start: impl Fn(usize) -> u64,
+) -> Result<Halves<T, L, Y>, Malformed> {
+  let mut shared = Shared::new(options, policy)?;
+  for (index, state) in shared.lanes.iter_mut().enumerate() {
+    state.skip_to(start(index));
+  }
+  let shared = Arc::new(shared);
+  Ok((Sender::new(shared.clone()), Receiver::new(shared)))
+}
+
+/// [`bounded`], its one lane's positions starting at `start`: [`pair_from`].
+#[cfg(test)]
+pub(crate) fn bounded_from<T>(
+  capacity: NonZeroUsize,
+  start: u64,
+) -> Result<(Sender<T>, Receiver<T>), Malformed> {
+  let options = Options::<Single>::from_fn(|Single| LaneOptions::new(capacity));
+  pair_from(&options, DefaultPolicy::default(), |_| start)
+}
+
 /// One lane's whole state.
 ///
 /// **A lane is closed at one instant: the mark on its ring.** Its room is sealed before that, so
@@ -128,9 +156,18 @@ pub(crate) fn pair<T, L: Lane, Y: Policy<L>>(
 ///
 /// The room and its line are private to this module for that reason: a door reaches them through
 /// the lane, and cannot read the seal as the close.
+///
+/// **A lane's room is `granted − received`,** and each half lives on the side that moves it: the
+/// grant word on the sending side, and the ring's head, or `taken`, on the receiving side
+/// ([`received`](Self::received)). A send takes a unit from the word and pushes; a receive gives
+/// its room back by taking its item, and writes nothing the sending side writes. Each group of
+/// what moves together sits on a cache line of its own: the grant word with its cache, the ring's
+/// head and its tail, `taken`, the reserve line's counts, and the reserve line itself.
 pub(crate) struct LaneState<T, S> {
   pub(crate) ring: Ring<T, S>,
-  remaining: Remaining,
+  /// The grant word and its cache of the lane's limit: the senders write it, and the reserve
+  /// line's holder for a grant, a flag or the seal. It shares a cache line with no lock.
+  grants: CachePadded<Grants>,
   reserves: Reserves,
   pub(crate) arrivals: Arrivals,
   pub(crate) capacity: usize,
@@ -138,41 +175,123 @@ pub(crate) struct LaneState<T, S> {
   /// that is not express, of a channel of two lanes or more, under a policy whose stamp is not
   /// zero-sized.
   pub(crate) lookahead: bool,
-  /// On a lane with a lookahead, every item taken out: the snapshot's `received`, stored by the
-  /// holder of the choice lock and by the last receiver's drain. On a lane without one, that is
+  /// On a lane with a lookahead, every item taken out: the lane's `received`, stored by the holder
+  /// of the choice lock and by the last receiver's drain, `SeqCst`. On a lane without one, that is
   /// the ring's head.
-  pub(crate) taken: AtomicU64,
+  pub(crate) taken: CachePadded<AtomicU64>,
 }
 
 impl<T, S> LaneState<T, S> {
-  /// One unit of room back to the lane. Answers the waker of a reserve it granted, for the caller
-  /// to wake once its own state changes are done.
-  #[inline]
-  #[must_use = "the granted reserve's waker is to be woken"]
-  pub(crate) fn release(&self) -> Option<Waker> {
-    self.reserves.release(&self.remaining)
-  }
-
   /// A reserve dropped: one that waits leaves the line, passing on a grant it holds. It runs no
   /// waker: it answers the waker its place held and the waker of the reserve its grant passed to,
   /// for the caller to run once its own state changes are done.
   #[inline]
   pub(crate) fn leave_reserve(&self, wait: &mut Wait) -> Left {
-    self.reserves.leave(&self.remaining, wait)
+    self.reserves.leave(&self.grants, wait)
+  }
+
+  /// Keeps what a pass left in `staged`: its first waker, and, where it left more wakes owed, every
+  /// wake owed in the lane's reserve line, taken out now. None runs here.
+  pub(crate) fn stage(&self, pass: Pass, staged: &mut Staged) {
+    staged.keep(pass.first);
+    if pass.more {
+      self.reserves.take_owed(|waker| staged.keep(Some(waker)));
+    }
+  }
+}
+
+/// The lane's room: its one reading of `received`, the take, and the give-backs, each of which
+/// can run a pass.
+impl<T, S: Copy> LaneState<T, S> {
+  /// Every item ever taken out of the lane: the lane's one reading of `received`, a `SeqCst` load.
+  /// On a lane that looks ahead it is `taken`, which the holder of the choice lock stores at each
+  /// take; elsewhere it is the ring's head, which each pop moves. A pop into the lookahead moves
+  /// the head and nothing else: the item keeps its room until it is taken.
+  #[inline]
+  pub(crate) fn received(&self) -> u64 {
+    if self.lookahead {
+      self.taken.load(Ordering::SeqCst)
+    } else {
+      self.ring.received()
+    }
+  }
+
+  /// The take, with its three refusals: sealed, a reserve in line, full. A refusal by `WAITING`
+  /// is decided on the grant word alone, and one by the count on the truth of the lane's limit.
+  #[inline]
+  pub(crate) fn try_take(&self) -> Result<(), Refusal> {
+    self.grants.try_take(|| self.received())
+  }
+
+  /// One unit back to the lane with no item: one read-modify-write of the grant word, which reads
+  /// `WAITING` in the same step. Where it does, the pass runs before this returns. Answers what the
+  /// pass left, for the caller to run once its own state changes are done.
+  #[inline]
+  pub(crate) fn release(&self) -> Pass {
+    self.reserves.release(&self.grants, || self.received())
+  }
+
+  /// [`release`](Self::release), for a caller with no other state to change: a permit's drop, a
+  /// unit's, a commit guard's. The pass's first waker is woken and, where it left more wakes owed,
+  /// the line is dispatched, each under one `Wakes`' catch. Where the pass left nothing, no `Wakes`
+  /// is made.
+  pub(crate) fn release_and_wake(&self) {
+    let Pass { first, more } = self.release();
+    if first.is_none() && !more {
+      return;
+    }
+    let mut wakes = Wakes::new();
+    wakes.wake(first);
+    if more {
+      self.reserves.dispatch(&mut wakes);
+    }
+    wakes.finish();
+  }
+
+  /// [`release`](Self::release), its wakers kept in `staged`, for a caller that runs them later:
+  /// the fan-out's give-backs.
+  pub(crate) fn release_into(&self, staged: &mut Staged) {
+    let pass = self.release();
+    self.stage(pass, staged);
+  }
+
+  /// A receive's half of the room, once it has taken items of this lane: their room is back at
+  /// their pops, or at the store of `taken`. One load of `in_line`, and the pass where it is not
+  /// zero. Answers what the pass left, for the receive to run after it has left its lines and
+  /// chained.
+  #[inline]
+  pub(crate) fn after_receive(&self) -> Pass {
+    self
+      .reserves
+      .after_receive(&self.grants, || self.received())
+  }
+
+  /// Moves an unused lane's positions on to `start`, as if `start` items had been granted,
+  /// committed and received: its ring, its grant word and the word's cache, and `taken`. How a
+  /// test reaches the end of a lane's positions; `start` may be one past the last.
+  ///
+  /// It takes the lane by `&mut`, so it runs before the channel is shared ([`pair_from`]): no
+  /// receive, and no run of the ring, is under way.
+  #[cfg(test)]
+  fn skip_to(&mut self, start: u64) {
+    self.ring.skip_to(start);
+    self.grants.skip_to(start);
+    self.taken.store(start, Ordering::SeqCst);
   }
 }
 
 /// The doors that can find the lane closed, and the close itself: each reaches the ring's mark.
 impl<T, S: Copy> LaneState<T, S> {
-  /// One unit of room now, or why not.
+  /// One unit of room now, or why not. A refusal by a reserve in line and one by the count both
+  /// answer `Full`.
   pub(crate) fn try_reserve(&self) -> Result<(), TryReserveError> {
-    match self.remaining.try_take() {
+    match self.try_take() {
       Ok(()) => Ok(()),
-      Err(Refusal::Busy) => Err(TryReserveError::Full),
-      Err(Refusal::Closed) => {
+      Err(Refusal::Waiting | Refusal::Full) => Err(TryReserveError::Full),
+      Err(Refusal::Sealed) => {
         // The word was read sealed, and the lane is closed only at its ring's mark: the answer
         // comes from the lane, which makes the mark first.
-        let _: Closed = self.closed(self.reserves.close(&self.remaining).0);
+        let _: Closed = self.closed(self.reserves.close(&self.grants).0);
         Err(TryReserveError::Closed)
       }
     }
@@ -189,7 +308,14 @@ impl<T, S: Copy> LaneState<T, S> {
   ) -> Poll<Result<(), Closed>> {
     self
       .reserves
-      .poll(&self.remaining, wait, waker, spare, channel)
+      .poll(
+        &self.grants,
+        || self.received(),
+        wait,
+        waker,
+        spare,
+        channel,
+      )
       .map_err(|sealed| self.closed(sealed))
   }
 
@@ -201,7 +327,7 @@ impl<T, S: Copy> LaneState<T, S> {
   /// reserve line, so it never waits for the closer that sealed, which may be paused inside that
   /// lock. The wakes of the receivers in the lane's arrivals are every caller's to deliver.
   fn close(&self) -> bool {
-    let (sealed, mine) = self.reserves.close(&self.remaining);
+    let (sealed, mine) = self.reserves.close(&self.grants);
     self.mark(&sealed);
     mine
   }
@@ -228,30 +354,42 @@ impl<T, S: Copy> LaneState<T, S> {
 /// A settle takes it by value instead, and consumes it by one of its two forms. So no path of a
 /// settle has an armed guard beside a give-back, which would be one unit given back twice, and a
 /// lane over its capacity.
-struct Refund<'a, T, S>(&'a LaneState<T, S>);
+///
+/// It is bounded as its drop is: a give-back that can run a pass reads the lane's `received`.
+struct Refund<'a, T, S: Copy>(&'a LaneState<T, S>);
 
-impl<T, S> Refund<'_, T, S> {
+impl<T, S: Copy> Refund<'_, T, S> {
   /// The push claimed its position: the unit is the item's room now, and nothing goes back.
   #[inline]
   fn spend(self) {
     mem::forget(self);
   }
 
-  /// The push was refused: the one give-back. The guard is disarmed first, and the unit released
-  /// only then, so that not even an unwind out of the release finds the guard armed. Answers the
-  /// waker of a reserve the unit was granted to, for the caller to wake.
+  /// The push was refused: the one give-back. The guard is disarmed first, and the unit given back
+  /// only then, so that not even an unwind out of the give-back finds the guard armed.
+  ///
+  /// It runs no pass. A push is refused by a closed lane, whose room was sealed before its ring was
+  /// marked, or by a spent lane, which the settle shuts first. Either way the word reads `SEALED`,
+  /// and the seal cleared `WAITING`, which never stands beside it: the give-back reads no reserve
+  /// in line, and owes no pass. A settle is no drop, so the check below never runs during an
+  /// unwind.
   #[inline]
-  #[must_use = "the granted reserve's waker is to be woken"]
-  fn give_back(self) -> Option<Waker> {
+  fn give_back(self) {
     let state = self.0;
     mem::forget(self);
-    state.release()
+    let waiting = state.grants.give_back();
+    debug_assert!(
+      !waiting,
+      "a refused push's give-back read a reserve in line"
+    );
   }
 }
 
-impl<T, S> Drop for Refund<'_, T, S> {
+impl<T, S: Copy> Drop for Refund<'_, T, S> {
+  /// An unwind out of the policy's `stamp`, on a lane that may be open: the unit goes back, and is
+  /// granted to a reserve in line where one waits.
   fn drop(&mut self) {
-    wake(self.0.release());
+    self.0.release_and_wake();
   }
 }
 
@@ -259,8 +397,8 @@ impl<T, S> Drop for Refund<'_, T, S> {
 /// ran in the settle.
 #[must_use = "the waker is to be woken, and a shut lane's wakes dispatched"]
 pub(crate) struct Settled {
-  /// The waker of the receive the landing notified, or of a reserve the give-back granted: to be
-  /// woken.
+  /// The waker of the receive the landing notified: to be woken. A refused push's give-back grants
+  /// nobody, so it leaves none.
   pub(crate) waker: Option<Waker>,
   /// What the lane left owed, where the settle shut it, its positions spent: to be dispatched.
   pub(crate) shut: Option<Shut>,
@@ -339,12 +477,12 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     for index in 0..count {
       states.push(LaneState {
         ring: Ring::new(capacity(index), stamped(index)).ok_or(Malformed::Capacity(index))?,
-        remaining: Remaining::new(capacity(index)),
+        grants: CachePadded::new(Grants::new(capacity(index))),
         reserves: Reserves::new(),
         arrivals: Arrivals::new(),
         capacity: capacity(index),
         lookahead: stamped(index) && size_of::<Y::Stamp>() != 0,
-        taken: AtomicU64::new(0),
+        taken: CachePadded::new(AtomicU64::new(0)),
       });
     }
     let names = table(count, lane_at::<L>).ok_or(Malformed::Capacity(0))?;
@@ -525,16 +663,22 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         (Ok(()), Settled { waker, shut: None })
       }
       Err(Refused::Closed(item)) => {
-        let waker = refund.give_back();
-        (Err(item), Settled { waker, shut: None })
-      }
-      Err(Refused::Exhausted(item)) => {
-        let shut = self.shut_lane(index);
-        let waker = refund.give_back();
+        refund.give_back();
         (
           Err(item),
           Settled {
-            waker,
+            waker: None,
+            shut: None,
+          },
+        )
+      }
+      Err(Refused::Exhausted(item)) => {
+        let shut = self.shut_lane(index);
+        refund.give_back();
+        (
+          Err(item),
+          Settled {
+            waker: None,
             shut: Some(shut),
           },
         )
@@ -763,21 +907,23 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   pub(crate) fn snapshot(&self) -> Snapshot<L> {
     let readings = Array::from_fn(|index| {
       let state = &self.lanes[index];
-      // One reading each. An item the choice lock holds ahead is popped and not taken, so a lane
-      // with a lookahead counts its takes apart: its head moves when an item moves into the
-      // lookahead, before any receive takes it.
-      let received = if state.lookahead {
-        state.taken.load(Ordering::Relaxed)
-      } else {
-        state.ring.received()
-      };
+      // In this order: `received`, `committed`, then the grant word. An item the choice lock holds
+      // ahead is popped and not taken, so a lane with a lookahead counts its takes apart: its head
+      // moves when an item moves into the lookahead, before any receive takes it. The lane's one
+      // reading of `received` knows which.
+      let received = state.received();
       let committed = state.ring.committed();
-      // Derived from two readings: received first, so that the difference is never below what
-      // was queued at the second; clamped to what the lane can hold.
+      let word = state.grants.load();
+      // Each derived from two readings, `received` first, so that a difference is never below
+      // what it was at the later reading; clamped to what the lane can hold, with no arithmetic
+      // that can wrap or panic. A word that a defect drove below zero reads as a full lane.
       let queued = usize::try_from(committed.saturating_sub(received))
         .unwrap_or(usize::MAX)
         .min(state.capacity);
-      let remaining = free(state.remaining.load());
+      let held = usize::try_from(granted(word).saturating_sub(received))
+        .unwrap_or(usize::MAX)
+        .min(state.capacity);
+      let remaining = state.capacity - held;
       Reading {
         queued,
         reserved: state
@@ -863,8 +1009,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     let (_, sealed) = self.shut();
     let mut wakes = Wakes::new();
     self.dispatch_close(&sealed, &mut wakes);
-    // Each item is dropped with every lock let go. The close has emptied every line, so a room
-    // given back here grants no reserve.
+    // Each item is dropped with every lock let go. Its pop is its room: nothing is given back here,
+    // and the close has emptied every line before the first item is dropped.
     let mut drain = Drain {
       left: Leftovers {
         shared: self,
@@ -872,7 +1018,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         ring: 0,
       },
     };
-    while let Some(item) = drain.left.next(&mut wakes) {
+    while let Some(item) = drain.left.next() {
       drop(item);
     }
     // Nothing is left: its drop finds nothing.
@@ -881,8 +1027,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   }
 }
 
-/// What a teardown has left: the lookahead's items, then each ring's, each answered with its room
-/// given back and every lock let go.
+/// What a teardown has left: the lookahead's items, then each ring's, each answered with every lock
+/// let go.
 struct Leftovers<'a, T, L: Lane, Y: Policy<L>> {
   shared: &'a Shared<T, L, Y>,
   /// The next lookahead slot to look at; past the last, the rings'.
@@ -892,9 +1038,12 @@ struct Leftovers<'a, T, L: Lane, Y: Policy<L>> {
 }
 
 impl<T, L: Lane, Y: Policy<L>> Leftovers<'_, T, L, Y> {
-  /// The next item left, `None` once every lane is empty. The waker of a reserve its room is
-  /// granted to goes to `wakes`.
-  fn next(&mut self, wakes: &mut Wakes) -> Option<T> {
+  /// The next item left, `None` once every lane is empty. Its room is back once it is out: at its
+  /// pop, or on a lane that looks ahead at the store of `taken`, which the snapshot reads.
+  ///
+  /// One item at a time: each cell is freed before its item is dropped, so a destructor that sends
+  /// into the same lane waits on no cell that its own thread holds.
+  fn next(&mut self) -> Option<T> {
     let shared = self.shared;
     if let Some(choice) = &shared.choice {
       // No re-entry check: a receive inside this choice borrows a live receiver, so none is last.
@@ -902,16 +1051,11 @@ impl<T, L: Lane, Y: Policy<L>> Leftovers<'_, T, L, Y> {
         let index = self.ahead;
         // A slot holds one item at most.
         self.ahead += 1;
-        let popped = {
-          let mut choice = lock(choice);
-          let popped = choice.ahead[index].take();
-          if let Some(popped) = &popped {
-            state.taken.store(popped.ordinal + 1, Ordering::Relaxed);
-          }
-          popped
-        };
-        if let Some(popped) = popped {
-          wakes.wake(state.release());
+        let mut choice = lock(choice);
+        if let Some(popped) = choice.ahead[index].take() {
+          // Under the choice lock, as every store of `taken`, and `SeqCst`: on a lane that looks
+          // ahead it is the lane's `received`. The item goes out after the lock is let go.
+          state.taken.store(popped.ordinal + 1, Ordering::SeqCst);
           return Some(popped.item);
         }
       }
@@ -919,9 +1063,9 @@ impl<T, L: Lane, Y: Policy<L>> Leftovers<'_, T, L, Y> {
     while let Some(state) = shared.lanes.get(self.ring) {
       if let Some(popped) = state.ring.pop() {
         if state.lookahead {
-          state.taken.store(popped.ordinal + 1, Ordering::Relaxed);
+          // `SeqCst`, as every store of `taken`.
+          state.taken.store(popped.ordinal + 1, Ordering::SeqCst);
         }
-        wakes.wake(state.release());
         return Some(popped.item);
       }
       self.ring += 1;
@@ -931,19 +1075,17 @@ impl<T, L: Lane, Y: Policy<L>> Leftovers<'_, T, L, Y> {
 }
 
 /// Drops what a teardown has left, as a `Vec` drops its items: where a destructor panics, its drop
-/// goes on with the rest, and gives their room back, while the panic unwinds. A second destructor
-/// that panics then aborts the process, as Rust does. After a complete drain it finds nothing.
+/// goes on with the rest while the panic unwinds. A second destructor that panics then aborts the
+/// process, as Rust does. After a complete drain it finds nothing.
 struct Drain<'a, T, L: Lane, Y: Policy<L>> {
   left: Leftovers<'a, T, L, Y>,
 }
 
 impl<T, L: Lane, Y: Policy<L>> Drop for Drain<'_, T, L, Y> {
   fn drop(&mut self) {
-    let mut wakes = Wakes::new();
-    while let Some(item) = self.left.next(&mut wakes) {
+    while let Some(item) = self.left.next() {
       drop(item);
     }
-    wakes.finish();
   }
 }
 

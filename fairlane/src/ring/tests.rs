@@ -9,11 +9,11 @@ use std::{
 };
 
 use super::*;
-use crate::{remaining::Remaining, testing::Rng};
+use crate::{grants::Grants, testing::Rng};
 
 /// A proof that a lane's room is sealed, as a ring's mark asks for: here, of a room made for it.
 fn sealed() -> Sealed {
-  Remaining::new(1).seal(0)
+  Grants::new(1).seal(0)
 }
 
 /// Counts its drops, so a test sees every item dropped exactly once.
@@ -317,7 +317,7 @@ fn ring_takes_a_stamp_only_where_it_keeps_one() {
 /// Every item committed is still popped, with its ordinal.
 #[test]
 fn ring_refuses_a_push_past_its_last_position() {
-  let ring = Ring::<u32, u64>::new(2, true).unwrap();
+  let mut ring = Ring::<u32, u64>::new(2, true).unwrap();
   ring.skip_to(LAST - 1);
   assert_eq!(ring.push(1, || 0), Ok(LAST - 1));
   assert_eq!(ring.push(2, || 0), Ok(LAST));

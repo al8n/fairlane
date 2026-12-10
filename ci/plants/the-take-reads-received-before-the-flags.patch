@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/grants/mod.rs b/fairlane/src/grants/mod.rs
+index 455c1af..2444110 100644
+--- a/fairlane/src/grants/mod.rs
++++ b/fairlane/src/grants/mod.rs
+@@ -205,7 +205,7 @@ impl Grants {
+     // `Relaxed`, both ways: a value stored here was the truth at its `SeqCst` load of `received`,
+     // and `received` never goes back, so a stale one is at most the truth now, and costs one more
+     // look. No refusal rests on it.
+-    let mut limit = self.limit.load(Ordering::Relaxed);
++    let mut limit = received() + self.capacity;
+     // Whether `limit` is the truth, loaded after `word`.
+     let mut fresh = false;
+     loop {

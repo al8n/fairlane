@@ -584,6 +584,7 @@ mod handles;
 mod lanes;
 mod limit;
 mod linearizability;
+mod room;
 mod routed;
 mod stress;
 

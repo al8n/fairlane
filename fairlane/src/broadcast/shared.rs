@@ -1017,7 +1017,11 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
         .take(keep)
         .any(|entry| Arc::ptr_eq(entry, mine));
       if !kept {
-        staged.keep(mine.sender.shared().lane_at(index).release());
+        mine
+          .sender
+          .shared()
+          .lane_at(index)
+          .release_into(&mut staged);
       }
     }
     let mut left = None;
@@ -1097,7 +1101,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
         slot.item.take()
       };
       let Some(copy) = copy else {
-        staged.keep(channel.lane_at(index).release());
+        channel.lane_at(index).release_into(&mut staged);
         continue;
       };
       let (pushed, Settled { waker, shut }) = channel.land(index, copy, slot.stamp);
@@ -1186,7 +1190,11 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Record<T, L, Y> {
       let at = self.from;
       self.from = at + 1;
       if let Some(entry) = list.get(at) {
-        staged.keep(entry.sender.shared().lane_at(index).release());
+        entry
+          .sender
+          .shared()
+          .lane_at(index)
+          .release_into(&mut staged);
       }
     }
     let mut left = None;

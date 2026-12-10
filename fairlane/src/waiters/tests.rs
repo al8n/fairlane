@@ -251,3 +251,67 @@ fn a_waiter_that_leaves_before_its_owed_wake_takes_its_waker_and_the_rest_stay_o
     assert!(matches!(waiters.remove(key), (State::Closed, None)));
   }
 }
+
+/// A notice to the oldest waiter that leaves its wake owed: the waiter is out of the line and
+/// `Notified`, counted as notified, and its waker comes out through `take_owed` once.
+#[test]
+fn an_owed_notice_wakes_through_take_owed_once() {
+  let tasks = Tasks::new(2);
+  let mut waiters = Waiters::new();
+  let first = insert(&mut waiters, tasks.waker(0));
+  let second = insert(&mut waiters, tasks.waker(1));
+  assert!(waiters.notify_oldest_owed());
+  assert_eq!(waiters.state(&first), State::Notified);
+  assert_eq!((waiters.queued(), waiters.notified()), (1, 1));
+  assert_eq!(
+    tasks.owed(&mut waiters),
+    [0],
+    "the oldest waiter's wake is owed"
+  );
+  assert!(tasks.owed(&mut waiters).is_empty(), "and comes out once");
+  assert!(matches!(waiters.remove(first), (State::Notified, None)));
+  assert_eq!(waiters.notified(), 0);
+  assert!(matches!(waiters.remove(second), (State::Queued, Some(_))));
+}
+
+/// A holder polled before its owed wake reaches it takes its place off the owed list, and its
+/// waker is answered, to be dropped: nothing is owed after it.
+#[test]
+fn a_holder_that_collects_first_takes_its_owed_wake_with_it() {
+  let tasks = Tasks::new(2);
+  let mut waiters = Waiters::new();
+  let first = insert(&mut waiters, tasks.waker(0));
+  let second = insert(&mut waiters, tasks.waker(1));
+  assert!(waiters.notify_oldest_owed());
+  let (state, waker) = waiters.remove(first);
+  assert_eq!(state, State::Notified);
+  assert_eq!(tasks.which(&waker.expect("its own waker comes back")), 0);
+  assert_eq!(waiters.notified(), 0);
+  assert!(
+    tasks.owed(&mut waiters).is_empty(),
+    "nothing is owed once its holder took it"
+  );
+  let _ = waiters.remove(second);
+}
+
+/// A close turns a notified waiter whose wake is owed `Closed`, counts it among the grants not
+/// taken up, and leaves its wake owed: every wake then comes out once, that one first.
+#[test]
+fn a_close_turns_an_owed_notice_closed_and_leaves_its_wake_owed() {
+  let tasks = Tasks::new(2);
+  let mut waiters = Waiters::new();
+  let keys: Vec<Key> = (0..2)
+    .map(|task| insert(&mut waiters, tasks.waker(task)))
+    .collect();
+  assert!(waiters.notify_oldest_owed());
+  assert_eq!(waiters.close_all(), 1, "one grant to settle");
+  assert_eq!(waiters.state(&keys[0]), State::Closed);
+  assert_eq!(
+    tasks.owed(&mut waiters),
+    [0, 1],
+    "the owed notice's wake, then the line's"
+  );
+  for key in keys {
+    assert!(matches!(waiters.remove(key), (State::Closed, None)));
+  }
+}

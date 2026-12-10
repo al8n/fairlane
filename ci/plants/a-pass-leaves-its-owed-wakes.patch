@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
+index 13b5aa1..af9e6c6 100644
+--- a/fairlane/src/channel/mod.rs
++++ b/fairlane/src/channel/mod.rs
+@@ -194,9 +194,6 @@ impl<T, S> LaneState<T, S> {
+   /// wake owed in the lane's reserve line, taken out now. None runs here.
+   pub(crate) fn stage(&self, pass: Pass, staged: &mut Staged) {
+     staged.keep(pass.first);
+-    if pass.more {
+-      self.reserves.take_owed(|waker| staged.keep(Some(waker)));
+-    }
+   }
+ }
+ 

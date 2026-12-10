@@ -1,0 +1,16 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index 1bb2e51..26b7e0e 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -419,7 +419,10 @@ impl Reserves {
+   /// One unit back with no item: [`Grants::give_back`], and the pass where it read a reserve in
+   /// line. Answers what the pass left, for the caller to run once its own state changes are done.
+   pub(crate) fn release(&self, grants: &Grants, received: impl Fn() -> u64) -> Pass {
+-    let waiting = grants.give_back();
++    let waiting = {
++      let _ = grants.give_back();
++      false
++    };
+     if !waiting {
+       return Pass::nothing();
+     }

@@ -47,16 +47,19 @@ macro_rules! events {
 }
 
 events! {
-  /// One call of `Remaining::try_take`.
+  /// One call of `Grants::try_take`.
   TakeCalls => "take_calls",
-  /// One compare-and-swap in `Remaining::try_take` that lost.
+  /// One compare-and-swap in `Grants::try_take` that lost.
   TakeCasFail => "take_cas_fail",
-  /// One call of `Remaining::try_give`.
+  /// One load of a lane's `received` by `Grants::try_take`, whose cache of the lane's limit read
+  /// full.
+  TakeLimitRead => "take_limit_read",
+  /// One unit given back with no item: one call of `Grants::give_back`.
   GiveCalls => "give_calls",
-  /// One give that found a reserve waiting, and answered that its unit goes to the line.
+  /// One give-back that read a reserve in line, and owes a grant pass.
   GiveWaiting => "give_waiting",
-  /// One compare-and-swap in `Remaining::try_give` that lost.
-  GiveCasFail => "give_cas_fail",
+  /// One grant pass of a lane's reserve line, which took the line's lock.
+  PassCalls => "pass_calls",
   /// One compare-and-swap of the ring's tail that lost.
   PushCasFail => "push_cas_fail",
   /// One turn of a push's wait for its cell.

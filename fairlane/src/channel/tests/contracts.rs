@@ -19,9 +19,9 @@ use std::panic::catch_unwind;
 use super::*;
 use crate::{
   LaneView, Policy, Strict,
+  grants::granted,
   lane::Lane,
   permit::Unit,
-  remaining::free,
   reserves::Wait,
   sender::OwnedWait,
   testing::{Faults, Three},
@@ -474,9 +474,15 @@ fn a_receive_whose_take_unwinds_passes_its_notifications_on() {
   );
 }
 
-/// A lane's raw room: the free units of its word, with nothing derived beside it.
+/// A lane's raw room: its capacity less the units out, `granted − received`, read from the grant
+/// word and the lane's `received`, with no other reading beside them. A count driven below zero
+/// reads as no room.
 fn raw<T, L: Lane, Y: Policy<L>>(shared: &Shared<T, L, Y>, index: usize) -> usize {
-  free(shared.lane_at(index).remaining.load())
+  let state = shared.lane_at(index);
+  let held = granted(state.grants.load()).saturating_sub(state.received());
+  state
+    .capacity
+    .saturating_sub(usize::try_from(held).unwrap_or(usize::MAX))
 }
 
 /// An owned wait leaves as a dropped reserve does, and counts as no sender. (a) Queued, then
@@ -691,8 +697,7 @@ fn a_refused_commit_gives_its_unit_back_once() {
     assert_eq!(raw(tx.shared(), 0), 1, "the unit went back once");
   }
   {
-    let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
-    tx.shared().lane_at(0).ring.skip_to(LAST + 1);
+    let (tx, rx) = bounded_from::<u32>(cap(2), LAST + 1).unwrap();
     let first = tx.try_reserve(Single).unwrap();
     let second = tx.try_reserve(Single).unwrap();
     let (reserve_probe, reserve_waker) = Probe::new();
@@ -870,10 +875,9 @@ fn a_push_and_its_settle_answer_their_wakers_and_run_none() {
     assert_eq!(raw(shared, 0), 2, "the item's room came back with it");
   }
   {
-    let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+    let (tx, rx) = bounded_from::<u32>(cap(2), LAST + 1).unwrap();
     let shared = tx.shared();
     let state = shared.lane_at(0);
-    state.ring.skip_to(LAST + 1);
     state.try_reserve().unwrap();
     state.try_reserve().unwrap();
     let (reserve_probe, reserve_waker) = Probe::new();
@@ -947,10 +951,9 @@ fn a_land_on_a_lane_another_call_sealed_takes_no_lock_of_its_line() {
 
   use crate::ring::LAST;
 
-  let (tx, _rx) = bounded::<u32>(cap(2)).unwrap();
+  let (tx, _rx) = bounded_from::<u32>(cap(2), LAST + 1).unwrap();
   let shared = tx.shared();
   let state = shared.lane_at(0);
-  state.ring.skip_to(LAST + 1);
   state.try_reserve().unwrap();
   state.try_reserve().unwrap();
   let (verdict, settled) = shared.land(0, 1, shared.stamp(0));

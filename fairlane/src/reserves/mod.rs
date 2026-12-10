@@ -1,11 +1,38 @@
-//! A lane's waiting reserves: oldest first, and a unit that comes back is granted, not freed.
+//! A lane's waiting reserves: oldest first, and a unit that comes back while one waits is granted
+//! to it by a holder of the line's lock.
 //!
-//! - **The line** is a [`Waiters`] queue under the lane's reserve lock. A release that finds a
-//!   reserve in line GRANTS the oldest one its unit by making it `Notified`, under the lock, and
-//!   `free` does not move. A close makes every reserve `Closed`, and settles each grant not yet
-//!   taken up back into the remaining capacity. A reserve reads its verdict from its own state, so
-//!   a wake carries nothing; a reserve that leaves reads what it holds, and passes a grant on or
-//!   gives up its place.
+//! - **The line** is a [`Waiters`] queue under the lane's reserve lock. A place is *queued* while it
+//!   is in line with no grant, and `in_line` counts the places queued. A grant makes the oldest
+//!   queued place `Notified`, with its unit; a close makes every place `Closed`. A reserve reads
+//!   its verdict from its own state, so a wake carries nothing.
+//! - **The invariant of the line.** At every exit from the line's lock, on a lane whose room is not
+//!   sealed, `WAITING` is set exactly while a place is queued.
+//! - **One order, at every instant.** `in_line` rises before `WAITING` is set, and `WAITING` is
+//!   cleared before `in_line` falls. So a call that gives a unit back while `WAITING` is set always
+//!   reads a place in `in_line`.
+//! - **One rule.** Wherever a grant or a leave empties the queue, `WAITING` is cleared in that hold
+//!   of the lock.
+//! - **A grant is a take** that the lock's holder makes for the oldest queued place: one
+//!   compare-and-swap of the grant word, from a word that read `SEALED` clear and the lane below
+//!   its limit. While `WAITING` is set no other take succeeds, so a unit that comes back then goes
+//!   to nobody but that place.
+//! - **A call that gives a unit back and learns of a reserve in line runs a pass before it
+//!   returns:** under the lock, while a place is queued and the lane has room, the oldest is
+//!   granted. A unit given back with no item learns of it from its own read-modify-write of the
+//!   word, which reads `WAITING`; a receive, from its load of `in_line` once it has moved
+//!   `received`. The pass's first waker is taken out for the caller; each further one is left owed
+//!   in its place, for the caller to dispatch. No waker runs in the pass, and none under the lock.
+//! - **No instant of a grant is fixed at the pop.** A unit that comes back is granted within the
+//!   call that gave it, by its return, where its pass runs. With two gives and one reserve in
+//!   line, the pass that runs first grants it, whichever pop came first.
+//! - **A join** counts its place, then looks at the word and at `received`: a receive moves
+//!   `received`, then loads the count. In the one total order of the `SeqCst` operations, the
+//!   later of the two loads follows the other side's write, and reads it. So a join that ends with
+//!   its place queued is seen by every receive from then on, and each of them runs a pass before it
+//!   returns.
+//! - **When a reserve begins to wait:** at some instant between its join's look that found no room
+//!   and the compare-and-swap that set `WAITING`; or behind others, within the hold of the lock in
+//!   which it read the flag set.
 //! - **A close seals the room here, and no more.** The lane is closed at its ring's mark, which
 //!   comes after. So a reserve that finds the room sealed does not answer `Closed` itself: it
 //!   answers with the proof, a [`Sealed`], and its lane marks the ring before it says `Closed`.
@@ -15,13 +42,12 @@
 //!   lets the lock go. A reserve in line then leaves its place where it is. The close closed that
 //!   place and settled a grant it held, so nothing of the lane's rests on it; the place, and the
 //!   wake owed in it, are the closer's, in a line that takes no waiter again.
-//! - **The word's flags** change only under the lock, through the line's transitions in
-//!   [`remaining`](crate::remaining): `WAITING` is set exactly while a reserve is in line.
 //! - **No user code runs under the lock.** A waker is cloned before the lock is taken; one taken
 //!   out under it is woken or dropped after it is let go. So even a waker that breaks its contract
 //!   by taking this lock again, through a fairlane call, finds it free.
-//! - **A release and a leave run no waker at all.** Each answers the wakers it took out, a leave
-//!   in a [`Left`], for its caller to run once the caller's own state changes are done.
+//! - **A pass and a leave run no waker at all.** Each answers the wakers it took out, a pass in a
+//!   [`Pass`] and a leave in a [`Left`], for its caller to run once the caller's own state changes
+//!   are done.
 //! - **No user code runs while a place or a grant has no owner.** A reserve's [`Key`] stays in its
 //!   future across every waker clone. It leaves it under the lock, in the step that frees its
 //!   place; or with no lock where the room reads sealed, and the place is then the closer's.
@@ -33,11 +59,13 @@ use core::{
   task::{Poll, Waker},
 };
 
+use crossbeam_utils::CachePadded;
+
 use crate::{
   counters::{self, Event},
+  grants::{Grants, Refusal, SEALED, Sealed, WAITING},
   reentry,
-  remaining::{Back, Join, Refusal, Remaining, Sealed, back, join, left},
-  sync::{AtomicUsize, Mutex, Ordering, lock},
+  sync::{AtomicUsize, Mutex, Ordering, lock, pair_fence},
   waiters::{self, Key, State, Waiters},
   wake::{Spare, Wakes},
 };
@@ -78,8 +106,40 @@ impl Left {
   }
 }
 
+/// What a grant pass leaves its caller to run, once the caller's own state changes are done. No
+/// waker ran in the pass.
+#[must_use = "the first grant's waker is to be woken, and the line dispatched where more are owed"]
+pub(crate) struct Pass {
+  /// The waker of the first reserve the pass granted, taken out of its place: to be woken.
+  pub(crate) first: Option<Waker>,
+  /// The pass granted more than one reserve, and left the wakes of the others owed in their
+  /// places: the line is to be dispatched.
+  pub(crate) more: bool,
+}
+
+impl Pass {
+  /// A pass that granted nobody, or none that ran.
+  #[inline]
+  pub(crate) const fn nothing() -> Self {
+    Self {
+      first: None,
+      more: false,
+    }
+  }
+}
+
 pub(crate) struct Reserves {
-  line: Mutex<Waiters>,
+  /// The line, under its lock, on a cache line of its own.
+  line: CachePadded<Mutex<Waiters>>,
+  /// The counts that the slow paths alone write, on a cache line of their own: a receive loads
+  /// `in_line` at each take, and a reserve's join, grant or leave writes it.
+  quiet: CachePadded<Quiet>,
+}
+
+/// A reserve line's counts.
+struct Quiet {
+  /// The places queued: in line with no grant. Written under the line's lock.
+  in_line: AtomicUsize,
   /// Reserves that wait and have not resolved: the snapshot's `senders_waiting`.
   parked: AtomicUsize,
 }
@@ -87,8 +147,11 @@ pub(crate) struct Reserves {
 impl Reserves {
   pub(crate) fn new() -> Self {
     Self {
-      line: Mutex::new(Waiters::new()),
-      parked: AtomicUsize::new(0),
+      line: CachePadded::new(Mutex::new(Waiters::new())),
+      quiet: CachePadded::new(Quiet {
+        in_line: AtomicUsize::new(0),
+        parked: AtomicUsize::new(0),
+      }),
     }
   }
 
@@ -101,97 +164,131 @@ impl Reserves {
   /// Reserves that wait now.
   #[inline]
   pub(crate) fn parked(&self) -> usize {
-    self.parked.load(Ordering::SeqCst)
+    self.quiet.parked.load(Ordering::SeqCst)
   }
 
   /// Polls the reserve at `wait`, of the channel at `channel`, to its verdict: a unit, or the
-  /// proof that the lane's room is sealed. Wakers it no longer needs go to `spare`, for the caller
-  /// to drop once it owns the verdict.
+  /// proof that the lane's room is sealed. `received` is the lane's reading of every item taken
+  /// out of it. Wakers the poll no longer needs go to `spare`, for the caller to drop once it owns
+  /// the verdict.
   pub(crate) fn poll(
     &self,
-    remaining: &Remaining,
+    grants: &Grants,
+    received: impl Fn() -> u64,
     wait: &mut Wait,
     waker: &Waker,
     spare: &mut Spare,
     channel: usize,
   ) -> Poll<Result<(), Sealed>> {
     match wait {
-      Wait::Start => match remaining.try_take() {
+      Wait::Start => match grants.try_take(&received) {
         Ok(()) => done(wait, Ok(())),
-        Err(Refusal::Closed) => done(wait, Err(self.close(remaining).0)),
-        Err(Refusal::Busy) => {
+        Err(Refusal::Sealed) => done(wait, Err(self.close(grants).0)),
+        Err(Refusal::Waiting | Refusal::Full) => {
           // A reserve that must wait, inside its own channel's choice, would wait for a receive
           // that can never come. Only this slow path pays for the check.
           reentry::refuse(channel, "waited for room");
-          self.begin(remaining, wait, waker.clone(), spare)
+          self.begin(grants, received, wait, waker.clone(), spare)
         }
       },
-      Wait::Waiting(_) => self.again(remaining, wait, waker, spare, channel),
+      Wait::Waiting(_) => self.again(grants, wait, waker, spare, channel),
       // Polled after it resolved: the future's contract leaves this open, and it never wakes.
       Wait::Done => Poll::Pending,
     }
   }
 
-  /// A reserve whose `take` was refused, with its waker's clone: it takes a unit that came back
-  /// meanwhile, or joins the line.
+  /// The join: a reserve whose take was refused, with its waker's clone. It reads the seal with no
+  /// lock; then, in one hold of the line's lock, it reads the seal again, puts its place in line,
+  /// and looks. It grants no place but its own, and wakes nobody.
   fn begin(
     &self,
-    remaining: &Remaining,
+    grants: &Grants,
+    received: impl Fn() -> u64,
     wait: &mut Wait,
     fresh: Waker,
     spare: &mut Spare,
   ) -> Poll<Result<(), Sealed>> {
-    // The seal first: the waker's clone ran since the take was refused, and a close may have
-    // sealed the room meanwhile.
-    if let Some(sealed) = remaining.sealed() {
+    // The seal first, with no lock: the waker's clone ran since the take was refused, and a close
+    // may have sealed the room meanwhile.
+    if let Some(sealed) = grants.sealed() {
       spare.keep(Some(fresh));
       return done(wait, Err(sealed));
     }
     counters::hit(Event::ReserveLineLock);
     let mut line = lock(&self.line);
-    let mut current = remaining.load();
-    loop {
-      // Classified first, each time round: a closed lane or a unit that came back needs no place
-      // in line, so only a reserve that joins it can fail to find room.
-      let step = join(current);
-      let next = match step {
-        Join::Closed => {
-          let (sealed, _) = Self::seal(&mut line, remaining);
-          drop(line);
-          spare.keep(Some(fresh));
-          return done(wait, Err(sealed));
-        }
-        Join::Take(next) => next,
-        Join::Queue(next) => {
-          // Before the word changes, and before the waker is handed over.
-          line.make_room();
-          next
-        }
-      };
-      match remaining.replace(current, next) {
-        Ok(()) if matches!(step, Join::Take(_)) => {
-          drop(line);
-          spare.keep(Some(fresh));
-          return done(wait, Ok(()));
-        }
-        Ok(()) => {
-          *wait = Wait::Waiting(line.insert(fresh, ()));
-          self.parked.fetch_add(1, Ordering::SeqCst);
-          return Poll::Pending;
-        }
-        Err(seen) => current = seen,
-      }
+    // The seal again, under the lock. A seal takes this lock, so none can come later in this hold.
+    // A place that went into a line already sealed would be closed by nobody, and woken by nobody.
+    if let Some(sealed) = grants.sealed() {
+      self.check(&line);
+      drop(line);
+      spare.keep(Some(fresh));
+      return done(wait, Err(sealed));
     }
+    // The place goes in, room first, and its key into the future at once, before anything that
+    // follows.
+    line.make_room();
+    *wait = Wait::Waiting(line.insert(fresh, ()));
+    // `SeqCst`: one half of the pair. This join counts its place, then looks; a receive moves
+    // `received`, then loads this count. The later of the two loads in the one total order reads
+    // the other side's write: a pop that the look misses finds this place in the count, and runs a
+    // pass. The order of the line: the count rises before `WAITING` is set.
+    self.quiet.in_line.fetch_add(1, Ordering::SeqCst);
+    self.quiet.parked.fetch_add(1, Ordering::SeqCst);
+    // The pair's point on this side, under loom: after the count, before the look.
+    pair_fence();
+    let polled = loop {
+      // `SeqCst`, though it could be weaker: every decision on its count is checked by a
+      // compare-and-swap below, and its flags change only under the lock this holder holds.
+      let word = grants.load();
+      // Older places are queued, and every unit the counts show free is owed a pass by a call
+      // that has not returned, which grants them in line order. A join that granted them would
+      // hold wakers it has nowhere to run: it waits behind them.
+      if word & WAITING != 0 {
+        break Poll::Pending;
+      }
+      // The seal read clear in this hold, so the word cannot read sealed here. Where it does all
+      // the same, the look stops: the read of the seal under the lock is what keeps a place out of
+      // a sealed line.
+      if word & SEALED != 0 {
+        break Poll::Pending;
+      }
+      // No flag: this place is the only one queued, by the invariant. `received` is loaded after
+      // the word, `SeqCst`.
+      if grants.has_room(word, received()) {
+        // The grant is this place's own, the oldest and the only one queued. Where the word moved
+        // meanwhile, the look runs again.
+        let Some(own) = self.grant_oldest(&mut line, grants, word, false) else {
+          continue;
+        };
+        // The place is collected in this same hold: its grant took out its own waker, and the
+        // remove answers none.
+        let Wait::Waiting(key) = mem::replace(wait, Wait::Done) else {
+          unreachable!("the place went in above");
+        };
+        let (_, stored) = line.remove(key);
+        self.quiet.parked.fetch_sub(1, Ordering::SeqCst);
+        spare.keep(own);
+        spare.keep(stored);
+        break Poll::Ready(Ok(()));
+      }
+      // No room: `WAITING`, set only on the word this look read. Where the word moved since, the
+      // look runs again, at the word and at `received`.
+      if grants.wait(word) {
+        break Poll::Pending;
+      }
+    };
+    self.check(&line);
+    polled
   }
 
   /// A reserve in the line, polled again: its verdict, read from its own state, or its waker kept
-  /// up to date.
+  /// up to date. The collect.
   ///
   /// A verdict is collected at once. A reserve still in line, polled inside its own channel's
   /// choice, is refused by name before it waits again, as one that joins the line is.
   fn again(
     &self,
-    remaining: &Remaining,
+    grants: &Grants,
     wait: &mut Wait,
     waker: &Waker,
     spare: &mut Spare,
@@ -202,7 +299,7 @@ impl Reserves {
     loop {
       // The seal first, before each taking of the lock: where it reads set, the verdict needs no
       // lock.
-      if let Some(sealed) = self.sealed_in_line(remaining, wait) {
+      if let Some(sealed) = self.sealed_in_line(grants, wait) {
         spare.keep(fresh);
         return Poll::Ready(Err(sealed));
       }
@@ -210,11 +307,13 @@ impl Reserves {
         counters::hit(Event::ReserveLineLock);
         let mut line = lock(&self.line);
         let Wait::Waiting(key) = &*wait else {
+          self.check(&line);
           return Poll::Pending;
         };
         match line.state(key) {
           State::Queued if !checked => {
             // Checked with the lock let go: a panic there leaves the line as it is.
+            self.check(&line);
             drop(line);
             reentry::refuse(channel, "waited for room");
             checked = true;
@@ -222,11 +321,13 @@ impl Reserves {
           }
           State::Queued => {
             if line.will_wake(key, waker) {
+              self.check(&line);
               spare.keep(fresh);
               return Poll::Pending;
             }
             if let Some(new) = fresh.take() {
               spare.keep(line.set_waker(key, new));
+              self.check(&line);
               return Poll::Pending;
             }
           }
@@ -235,16 +336,19 @@ impl Reserves {
               unreachable!("the reserve is in the line");
             };
             let (state, stored) = line.remove(key);
-            self.parked.fetch_sub(1, Ordering::SeqCst);
+            self.quiet.parked.fetch_sub(1, Ordering::SeqCst);
             spare.keep(stored);
             spare.keep(fresh);
-            return Poll::Ready(match state {
+            let verdict = match state {
               State::Notified => Ok(()),
               // Closed by the close that sealed the room, in one hold of this lock.
-              _ => Err(Self::seal(&mut line, remaining).0),
-            });
+              _ => Err(self.seal(&mut line, grants).0),
+            };
+            self.check(&line);
+            return Poll::Ready(verdict);
           }
         }
+        self.check(&line);
       }
       // The waker changed. Its clone is user code: it is made with the lock let go, and with the
       // key still in `wait`, so a panic in it leaves the reserve to its future's drop.
@@ -258,12 +362,12 @@ impl Reserves {
   /// It runs no waker. It answers the waker its place held, to be dropped, and the waker of the
   /// reserve its grant passed to, to be woken; and neither, where the room read sealed or the
   /// reserve was in no line.
-  pub(crate) fn leave(&self, remaining: &Remaining, wait: &mut Wait) -> Left {
+  pub(crate) fn leave(&self, grants: &Grants, wait: &mut Wait) -> Left {
     if !matches!(wait, Wait::Waiting(_)) {
       return Left::nothing();
     }
     // The seal first: where it reads set, the close has settled what this place held.
-    if self.sealed_in_line(remaining, wait).is_some() {
+    if self.sealed_in_line(grants, wait).is_some() {
       return Left::nothing();
     }
     let (stored, granted) = {
@@ -273,16 +377,21 @@ impl Reserves {
         unreachable!("the reserve is in the line");
       };
       let (state, stored) = line.remove(key);
-      self.parked.fetch_sub(1, Ordering::SeqCst);
+      self.quiet.parked.fetch_sub(1, Ordering::SeqCst);
       let granted = match state {
         State::Queued => {
-          let queued = line.queued();
-          remaining.update(|current| left(current, queued));
+          // The rule of the line: where this was the last place queued, `WAITING` is cleared in
+          // this hold. And its order: the flag is cleared before the count falls.
+          if line.queued() == 0 {
+            grants.clear_waiting();
+          }
+          self.quiet.in_line.fetch_sub(1, Ordering::SeqCst);
           None
         }
-        State::Notified => Self::pass_on(&mut line, remaining),
+        State::Notified => self.pass_on(&mut line, grants),
         State::Closed => None,
       };
+      self.check(&line);
       (stored, granted)
     };
     Left { stored, granted }
@@ -291,54 +400,151 @@ impl Reserves {
   /// Ends the wait of a reserve in line whose lane's room reads sealed, with no lock, and answers
   /// the proof; `None` where the room is not sealed.
   ///
-  /// The close that set the seal closed every place in the line first, this one among them, and
-  /// settled a grant it held: the seal is the last change that close makes under the lock. So the
-  /// verdict is `Closed`, and nothing of the lane's rests on the place. The place stays in the
-  /// line, with the wake that close left owed in it: both are the closer's, so neither this call
-  /// nor the future's drop after it waits for this line's lock, which that closer may still hold.
-  fn sealed_in_line(&self, remaining: &Remaining, wait: &mut Wait) -> Option<Sealed> {
+  /// The close that set the seal closed every place in the line, this one among them, and settled
+  /// a grant it held, before its seal showed. So the verdict is `Closed`, and nothing of the
+  /// lane's rests on the place. The place stays in the line, with the wake that close left owed
+  /// in it: both are the closer's, so neither this call nor the future's drop after it waits for
+  /// this line's lock, which that closer may still hold.
+  fn sealed_in_line(&self, grants: &Grants, wait: &mut Wait) -> Option<Sealed> {
     debug_assert!(
       matches!(wait, Wait::Waiting(_)),
       "the reserve is in the line"
     );
-    let sealed = remaining.sealed()?;
+    let sealed = grants.sealed()?;
     *wait = Wait::Done;
-    self.parked.fetch_sub(1, Ordering::SeqCst);
+    self.quiet.parked.fetch_sub(1, Ordering::SeqCst);
     Some(sealed)
   }
 
-  /// One unit back: free again where nobody is in line, else granted to the oldest reserve in
-  /// line. Answers the granted reserve's waker, for the caller to wake once its own state changes
-  /// are done.
-  #[must_use = "the granted reserve's waker is to be woken"]
-  pub(crate) fn release(&self, remaining: &Remaining) -> Option<Waker> {
-    if remaining.try_give().is_ok() {
-      return None;
+  /// One unit back with no item: [`Grants::give_back`], and the pass where it read a reserve in
+  /// line. Answers what the pass left, for the caller to run once its own state changes are done.
+  pub(crate) fn release(&self, grants: &Grants, received: impl Fn() -> u64) -> Pass {
+    let waiting = grants.give_back();
+    if !waiting {
+      return Pass::nothing();
     }
+    self.pass(grants, received)
+  }
+
+  /// A receive's half, once it has taken items: their room is back already, at the pop or at the
+  /// store of the lane's `received`. One load of `in_line`, and the pass where it is not zero.
+  /// Answers what the pass left, for the caller to run after the receive.
+  #[inline]
+  pub(crate) fn after_receive(&self, grants: &Grants, received: impl Fn() -> u64) -> Pass {
+    // The pair's point on this side, under loom: after the move of `received`, before the load.
+    pair_fence();
+    // `SeqCst`: the pair's other half. A join counts its place, then looks; this receive moved
+    // `received` before this load. Of the two loads, the later in the one total order reads the
+    // other side's write: where the join's look missed this receive's room, this load reads its
+    // place.
+    if self.quiet.in_line.load(Ordering::SeqCst) == 0 {
+      return Pass::nothing();
+    }
+    self.pass(grants, received)
+  }
+
+  /// The grant pass. Under the line's lock, while a place is queued: it stops where the word reads
+  /// sealed, or where the lane has no room; else it grants the oldest queued place. The first
+  /// grant's waker is taken out for the caller; each further one is left owed in its place, and
+  /// `more` is set.
+  ///
+  /// A unit that the counts showed free is granted here by the time the call that gave it
+  /// returns, or by another call's pass that ran first. A unit given back while the pass runs
+  /// fails its compare-and-swap, and the pass loads the word again.
+  fn pass(&self, grants: &Grants, received: impl Fn() -> u64) -> Pass {
+    counters::hit(Event::PassCalls);
     counters::hit(Event::ReserveLineLock);
     let mut line = lock(&self.line);
-    Self::pass_on(&mut line, remaining)
+    let mut pass = Pass::nothing();
+    let mut granted = false;
+    while line.queued() > 0 {
+      // `SeqCst`, though it could be weaker: every decision on its count is checked by the grant's
+      // compare-and-swap, and its flags change only under the lock this holder holds.
+      let word = grants.load();
+      // Nothing is granted on a sealed lane: a seal waits for this lock, and after it nobody is
+      // queued.
+      if word & SEALED != 0 {
+        break;
+      }
+      // `received`, `SeqCst`, after the word.
+      if !grants.has_room(word, received()) {
+        break;
+      }
+      let Some(waker) = self.grant_oldest(&mut line, grants, word, granted) else {
+        continue;
+      };
+      if granted {
+        pass.more = true;
+      } else {
+        pass.first = waker;
+        granted = true;
+      }
+    }
+    self.check(&line);
+    pass
   }
 
-  /// Under the lock: a unit goes to the oldest reserve in line, or to `free` where nobody is in
+  /// The one grant: a take that the lock's holder makes for the oldest queued place, one
+  /// compare-and-swap of the grant word from `read`, the word its look loaded. It clears `WAITING`
+  /// in that same step where the place is the last one queued: the rule of the line. Where it
+  /// stands, the place is `Notified`, and `in_line` falls by one, after the flag: the order of the
   /// line.
-  fn pass_on(line: &mut Waiters, remaining: &Remaining) -> Option<Waker> {
-    // Where to is decided by the line, which only this lock changes; the compare-and-swap loop
-    // only absorbs a `take` or a `give`, which move `free` while `WAITING` is clear.
-    let queued = line.queued();
-    remaining.update(|current| match back(current, queued) {
-      Back::Grant(next) | Back::Add(next) => next,
-    });
-    if queued > 0 {
-      line.notify_oldest().flatten()
-    } else {
+  ///
+  /// The place's wake is taken out and answered, or, with `owed`, left owed in its place for
+  /// [`dispatch`](Self::dispatch). `None` where the word has moved since `read`: the caller looks
+  /// again.
+  fn grant_oldest(
+    &self,
+    line: &mut Waiters,
+    grants: &Grants,
+    read: u64,
+    owed: bool,
+  ) -> Option<Option<Waker>> {
+    if !grants.grant(read, line.queued() == 1) {
+      return None;
+    }
+    let waker = if owed {
+      let notified = line.notify_oldest_owed();
+      debug_assert!(notified, "a place is queued");
       None
+    } else {
+      line.notify_oldest().flatten()
+    };
+    // `SeqCst`: the lock orders it, and `SeqCst` is the simplest.
+    self.quiet.in_line.fetch_sub(1, Ordering::SeqCst);
+    Some(waker)
+  }
+
+  /// Under the lock: the unit of a granted place that left before it was told. It passes to the
+  /// oldest queued place, which is `Notified` and holds it, and no count of units moves: where
+  /// that place was the last queued, `WAITING` is cleared first, by the rule of the line, and
+  /// `in_line` falls after. Its waker is answered, for the caller to wake.
+  ///
+  /// With no place queued the unit is free again, given back: `WAITING` is clear already, by the
+  /// invariant of the line.
+  fn pass_on(&self, line: &mut Waiters, grants: &Grants) -> Option<Waker> {
+    match line.queued() {
+      0 => {
+        // No place is queued, and the room is not sealed: a seal takes this lock, and would have
+        // closed the leaving place. So the word reads no `WAITING`, and nobody is owed a pass.
+        let _ = grants.give_back();
+        None
+      }
+      queued => {
+        if queued == 1 {
+          grants.clear_waiting();
+        }
+        let waker = line.notify_oldest().flatten();
+        // `SeqCst`: the lock orders it, and `SeqCst` is the simplest.
+        self.quiet.in_line.fetch_sub(1, Ordering::SeqCst);
+        waker
+      }
     }
   }
 
-  /// Seals the lane's room, and answers the proof, with whether THIS call sealed it: `CLOSED` set,
-  /// every grant not taken up settled back, and every reserve in line closed, its wake owed. A
-  /// second call changes nothing, and answers the same proof with `false`.
+  /// Seals the lane's room, and answers the proof, with whether THIS call sealed it: `SEALED`
+  /// set, every grant not taken up settled back, and every reserve in line closed, its wake owed.
+  /// A second call changes nothing, and answers the same proof with `false`.
   ///
   /// **The call that seals owes the line's wakes,** and delivers them with
   /// [`dispatch`](Self::dispatch) once every state change of its close is done. A call that finds
@@ -347,30 +553,60 @@ impl Reserves {
   /// A room sealed already answers its proof with no lock. A reserve that read the seal comes
   /// here for it, and must not wait for the closer that set the seal, which may be paused before
   /// it lets the lock go. For a reserve the answer is always `false`: the seal it read is never
-  /// taken back. The seal is the last change a closer makes under the lock, so every reserve in
-  /// line is closed by the time the seal reads set.
-  pub(crate) fn close(&self, remaining: &Remaining) -> (Sealed, bool) {
-    if let Some(sealed) = remaining.sealed() {
+  /// taken back. A closer closes every place before its seal shows, so every reserve in line is
+  /// closed by the time the seal reads set.
+  pub(crate) fn close(&self, grants: &Grants) -> (Sealed, bool) {
+    if let Some(sealed) = grants.sealed() {
       return (sealed, false);
     }
     counters::hit(Event::ReserveLineLock);
     let mut line = lock(&self.line);
-    Self::seal(&mut line, remaining)
+    let sealed = self.seal(&mut line, grants);
+    self.check(&line);
+    sealed
   }
 
   /// Under the lock: the proof that the room is sealed, and whether this call sealed it.
-  fn seal(line: &mut Waiters, remaining: &Remaining) -> (Sealed, bool) {
-    if let Some(sealed) = remaining.sealed() {
+  ///
+  /// Every place is closed and every grant not taken up is counted first; then one step on the
+  /// word gives those units back, clears `WAITING` and sets `SEALED`. So every place is closed and
+  /// every grant settled before the seal shows. Every take and every grant expects `SEALED` clear,
+  /// so each comes before the seal, which comes before the ring's mark.
+  fn seal(&self, line: &mut Waiters, grants: &Grants) -> (Sealed, bool) {
+    if let Some(sealed) = grants.sealed() {
       return (sealed, false);
     }
-    let granted = line.close_all();
-    (remaining.seal(granted), true)
+    let settled = line.close_all();
+    let sealed = grants.seal(settled);
+    // Nobody is queued in a sealed line. The order of the line: the flag was cleared in the step
+    // above, before the count falls. `SeqCst`, the simplest.
+    self.quiet.in_line.store(0, Ordering::SeqCst);
+    (sealed, true)
   }
 
-  /// Wakes the reserves a close left owed, a chunk at a time, each chunk after the lock. It is the
-  /// sealing call's to run: only that call left a wake owed here.
+  /// Wakes the reserves whose wakes are owed in the line, a chunk at a time, each chunk after the
+  /// lock. A wake is left owed by a close, or by a pass that granted more than one reserve: the
+  /// call that left it owed delivers it, and delivers whatever else it finds owed there. A wake
+  /// is delivered by the thread that took it from its waiter's place.
   pub(crate) fn dispatch(&self, wakes: &mut Wakes) {
     waiters::dispatch(&self.line, wakes);
+  }
+
+  /// Takes out every wake owed in the line, a chunk at a time under the lock, and hands each waker
+  /// to `each` after the lock: [`dispatch`](Self::dispatch), for a caller that wakes them later.
+  pub(crate) fn take_owed(&self, each: impl FnMut(Waker)) {
+    waiters::drain_owed(&self.line, each);
+  }
+
+  /// The check of the count, at each exit from the line's lock, in debug builds: `in_line` is the
+  /// line's own count of the places queued. It checks nothing else.
+  #[inline]
+  fn check(&self, line: &Waiters) {
+    debug_assert_eq!(
+      self.quiet.in_line.load(Ordering::SeqCst),
+      line.queued(),
+      "`in_line` counts the places queued"
+    );
   }
 
   /// Holds the line's lock, as a close paused inside it does: how a test stands a reserve beside

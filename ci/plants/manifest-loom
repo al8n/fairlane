@@ -21,3 +21,16 @@ a-closed-subscriber-refuses-the-fan-outs-reserve.patch models::broadcast::mf9_a_
 a-pop-answers-empty-from-its-cell.patch models::ring::mk2_a_pop_waits_for_a_claimed_cell a pop beside a committed item returned nothing
 a-pop-answers-empty-from-its-cell.patch models::ring::mk8_a_run_waits_for_a_claimed_cell a run beside a committed item returned nothing
 a-run-claims-without-comparing-the-head.patch models::ring::mk7_two_runs_take_disjoint_positions an item was taken twice
+the-take-compares-past-its-limit.patch models::channel::mr3_two_takers_and_a_popper_through_a_stale_limit a lane of capacity 1 held two units
+the-take-trusts-a-cache-that-reads-full.patch models::channel::mr3_two_takers_and_a_popper_through_a_stale_limit `Full` was answered of a lane that had room throughout the call
+the-take-does-not-read-waiting.patch models::channel::mr2_a_run_grants_two_reserves_in_line a reserve that never waited passed a reserve in line
+a-join-sets-waiting-before-its-look.patch models::channel::mr5_a_try_reserve_after_two_receives a try_reserve after two receives answered `Full`
+a-join-sets-waiting-without-comparing.patch models::channel::mr6_a_dropped_permit_and_a_reserve_about_to_wait a reserve sleeps beside a free unit, and nobody woke it
+a-join-reads-no-seal-under-the-lock.patch models::channel::mc15_a_reserve_about_to_join_beside_a_close a reserve waits in a closed lane, and nobody woke it
+a-join-counts-itself-after-its-look.patch models::channel::mr1_a_pop_and_a_reserve_about_to_wait a reserve sleeps beside a free unit, and nobody woke it
+a-join-looks-past-a-reserve-in-line.patch models::channel::mr7_a_join_behind_a_line_grants_nobody a reserve in line was granted, and nobody woke it
+a-receive-reads-no-reserve-in-line.patch models::channel::mr1_a_pop_and_a_reserve_about_to_wait a reserve sleeps beside a free unit, and nobody woke it
+a-give-back-ignores-the-flag-it-read.patch models::channel::mr6_a_dropped_permit_and_a_reserve_about_to_wait a reserve sleeps beside a free unit, and nobody woke it
+the-seal-keeps-the-grants-not-taken-up.patch models::channel::mc14_a_close_and_a_pass_settle_each_grant_once a grant not taken up was settled twice, or not at all
+a-pass-leaves-its-owed-wakes.patch models::channel::mr2_a_run_grants_two_reserves_in_line a reserve was granted, and nobody woke it
+leave-on-a-granted-place-frees-nothing.patch models::channel::mr4_a_granted_reserve_leaves_beside_a_pass the unit of a reserve that left went to nobody

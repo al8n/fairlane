@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index 1bb2e51..605e0fa 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -577,7 +577,7 @@ impl Reserves {
+       return (sealed, false);
+     }
+     let settled = line.close_all();
+-    let sealed = grants.seal(settled);
++    let sealed = grants.seal(0);
+     // Nobody is queued in a sealed line. The order of the line: the flag was cleared in the step
+     // above, before the count falls. `SeqCst`, the simplest.
+     self.quiet.in_line.store(0, Ordering::SeqCst);

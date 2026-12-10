@@ -4,10 +4,10 @@
 //!   the holder of the owner's lock changes. A waiter learns what happened to it by reading its own
 //!   state, so a wake carries nothing.
 //! - **Its waker is stored with it.** A notice to one waiter takes the waker out, for the caller to
-//!   wake after the lock. A notice to all changes every waiter's state and leaves each waker in its
-//!   place, on the owed list; [`dispatch`] then wakes them a fixed number at a time, each chunk
-//!   after the lock. So a notice to all needs no memory beyond the places themselves. Nothing here
-//!   clones, wakes or drops a waker under the lock.
+//!   wake after the lock, or leaves it owed. A notice to all changes every waiter's state and leaves
+//!   each waker in its place, on the owed list; [`dispatch`] then wakes them a fixed number at a
+//!   time, each chunk after the lock. So a notice to all, or to several, needs no memory beyond the
+//!   places themselves. Nothing here clones, wakes or drops a waker under the lock.
 //! - **The places live in one vector,** reused. The queued ones form a list through it, oldest
 //!   first, and the owed ones another, so a waiter that leaves leaves its list at once. The vector
 //!   keeps the most places ever taken at once: as many as there were waiters at one time. It grows
@@ -212,6 +212,28 @@ impl<X> Waiters<X> {
     Some(self.notify_at(index))
   }
 
+  /// Notifies the oldest waiter in line, and leaves its wake owed: out of the line, `Notified`,
+  /// and onto the owed list with its waker left in its place, for [`dispatch`] to wake. It counts
+  /// as notified, as a waiter whose waker was taken out does: a close reads that count for the
+  /// grants not taken up. False where nobody is in line.
+  ///
+  /// A holder that is polled before the wake reaches it takes its place off the owed list, and its
+  /// waker with it ([`remove`](Self::remove)); a close turns it `Closed`, and leaves its wake owed
+  /// ([`close_all`](Self::close_all)).
+  pub(crate) fn notify_oldest_owed(&mut self) -> bool {
+    let Some(index) = self.first_queued() else {
+      return false;
+    };
+    self.unlink(Which::Line, index);
+    self.queued -= 1;
+    self.notified += 1;
+    let entry = self.entry_at_mut(index);
+    entry.state = State::Notified;
+    entry.owed = true;
+    self.link_back(Which::Owed, index);
+    true
+  }
+
   /// The oldest place in line, where any is.
   #[inline]
   pub(crate) fn first_queued(&self) -> Option<usize> {
@@ -400,15 +422,23 @@ impl<X> Waiters<X> {
   }
 }
 
-/// Wakes every waker a notice to all left owed in `line`, [`CHUNK`] at a time: each chunk is taken
-/// out under the lock into a buffer on the stack, and woken after it. Fairlane allocates nothing
-/// here, so no allocation of its own stands between the notice's state changes and their wakes.
+/// Wakes every waker left owed in `line`, [`CHUNK`] at a time: [`drain_owed`], each waker woken
+/// under `wakes`'s catch. Fairlane allocates nothing here, so no allocation of its own stands
+/// between the notices' state changes and their wakes.
 pub(crate) fn dispatch<X>(line: &Mutex<Waiters<X>>, wakes: &mut Wakes) {
+  drain_owed(line, |waker| wakes.wake(Some(waker)));
+}
+
+/// Takes out every waker left owed in `line`, [`CHUNK`] at a time: each chunk is taken out under
+/// the lock into a buffer on the stack, and handed to `each` after it, one waker at a time. For a
+/// caller that wakes them now, [`dispatch`]; for one that keeps them for later, a closure that
+/// keeps.
+pub(crate) fn drain_owed<X>(line: &Mutex<Waiters<X>>, mut each: impl FnMut(Waker)) {
   loop {
     let mut chunk: [Option<Waker>; CHUNK] = [const { None }; CHUNK];
     let taken = lock(line).take_owed(&mut chunk);
-    for waker in &mut chunk[..taken] {
-      wakes.wake(waker.take());
+    for waker in chunk[..taken].iter_mut().filter_map(Option::take) {
+      each(waker);
     }
     if taken < CHUNK {
       return;

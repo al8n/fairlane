@@ -167,8 +167,9 @@ fn mk3_a_push_of_the_next_lap_waits_for_a_slow_popper() {
 #[test]
 fn mk5_the_last_position_is_committed_once() {
   model(|| {
-    let ring = Arc::new(Ring::<u32, ()>::new(2, false).unwrap());
+    let mut ring = Ring::<u32, ()>::new(2, false).unwrap();
     ring.skip_to(LAST);
+    let ring = Arc::new(ring);
     let pushers: Vec<_> = [1, 2]
       .into_iter()
       .map(|item| {

@@ -173,3 +173,16 @@ a-run-frees-its-cells-at-its-claim.patch ring::tests::a_run_frees_a_cell_only_on
 a-dropped-run-leaves-its-cells-claimed.patch ring::tests::a_dropped_run_drops_its_items_once_and_frees_their_cells
 a-dropped-run-stops-at-an-item-whose-drop-panics.patch ring::tests::a_dropped_run_frees_its_cells_where_an_items_drop_panics
 published-answers-its-max-of-any-ring.patch ring::tests::published_counts_the_published_positions_at_the_head
+the-take-compares-past-its-limit.patch channel::tests::room::a_lane_of_one_never_holds_two_units
+the-take-trusts-a-cache-that-reads-full.patch channel::tests::room::a_take_looks_past_a_cache_that_reads_full
+the-take-reads-received-before-the-flags.patch grants::tests::a_take_refused_by_a_reserve_in_line_reads_no_received
+a-grant-adds-no-unit.patch channel::tests::room::a_grant_is_a_take
+a-grant-goes-to-the-newest-reserve.patch reserves::tests::a_release_grants_the_oldest_waiter
+a-pass-grants-without-room.patch reserves::tests::a_release_grants_the_oldest_waiter
+a-passed-on-grant-keeps-waiting.patch channel::tests::room::waiting_is_cleared_where_a_passed_on_grant_empties_the_line
+a-pass-keeps-waiting-at-its-last-grant.patch channel::tests::room::waiting_is_cleared_where_a_pass_grants_the_last_in_line
+a-leave-that-empties-the-line-keeps-waiting.patch reserves::tests::a_dropped_unnotified_waiter_leaves_the_line
+the-seal-keeps-the-grants-not-taken-up.patch reserves::tests::a_close_settles_grants_not_taken_up
+a-lane-that-looks-ahead-reads-its-head-as-received.patch channel::tests::room::an_item_looked_ahead_keeps_its_room
+a-receive-that-unwinds-runs-no-pass.patch channel::tests::room::a_receive_that_unwinds_runs_its_passes
+a-pass-leaves-its-owed-wakes.patch channel::tests::a_batch_wakes_every_reserve_it_grants

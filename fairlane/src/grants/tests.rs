@@ -140,3 +140,50 @@ fn the_line_transitions_keep_its_invariant() {
     }
   }
 }
+
+/// The atomic word on one thread: takes up to the limit, a refusal by the count, a give-back, a
+/// refusal by the flag, and a refusal by the seal.
+#[test]
+fn the_atomic_word_takes_and_gives() {
+  let grants = Grants::new(2);
+  let received = || 0;
+  assert_eq!(grants.try_take(received), Ok(()));
+  assert_eq!(grants.try_take(received), Ok(()));
+  assert_eq!(grants.try_take(received), Err(Refusal::Full));
+  assert!(!grants.give_back(), "nobody is in line");
+  assert_eq!(granted(grants.load()), 1);
+  assert!(grants.wait(grants.load()), "the word did not move");
+  assert_eq!(grants.try_take(received), Err(Refusal::Waiting));
+  assert!(grants.give_back(), "the give-back read the flag");
+  assert!(
+    !grants.grant(word(9, 0), false),
+    "a grant from a word that moved"
+  );
+  grants.clear_waiting();
+  assert_eq!(grants.load(), word(0, 0));
+  let _sealed = grants.seal(0);
+  assert_eq!(grants.try_take(received), Err(Refusal::Sealed));
+  assert!(grants.sealed().is_some());
+}
+
+/// A take refused by a flag reads the word alone: with `WAITING` set, and with the room sealed,
+/// it answers its refusal and never loads `received`.
+#[test]
+fn a_take_refused_by_a_reserve_in_line_reads_no_received() {
+  let read = core::cell::Cell::new(false);
+  let received = || {
+    read.set(true);
+    0
+  };
+  let waiting = Grants::new(2);
+  assert!(waiting.wait(waiting.load()));
+  assert_eq!(waiting.try_take(received), Err(Refusal::Waiting));
+  assert!(
+    !read.get(),
+    "a take refused by a reserve in line loaded `received`"
+  );
+  let sealed = Grants::new(2);
+  let _sealed = sealed.seal(0);
+  assert_eq!(sealed.try_take(received), Err(Refusal::Sealed));
+  assert!(!read.get(), "a take refused by the seal loaded `received`");
+}

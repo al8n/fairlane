@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index 1bb2e51..985a007 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -382,9 +382,6 @@ impl Reserves {
+         State::Queued => {
+           // The rule of the line: where this was the last place queued, `WAITING` is cleared in
+           // this hold. And its order: the flag is cleared before the count falls.
+-          if line.queued() == 0 {
+-            grants.clear_waiting();
+-          }
+           self.quiet.in_line.fetch_sub(1, Ordering::SeqCst);
+           None
+         }
