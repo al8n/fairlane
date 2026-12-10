@@ -15,6 +15,7 @@ use crate::{
   arrivals::Receive,
   channel::Shared,
   choice::{Choice, Cut, choose, fits},
+  counters::{self, Event},
   error::{ENDED, Ended, RecvManyTimeoutError, RecvTimeoutError},
   lane::{Lane, PerLane, Single, lane_count},
   park::{Deadline, park_on, park_on_until},
@@ -272,6 +273,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       granted,
     };
     reentry::refuse(self.address(), "received");
+    counters::hit(Event::ChoiceLock);
     let mut guard = lock(choice);
     // Dropped first, on every exit, an unwind out of the policy included.
     let _choosing = Choosing::enter(self.address());
@@ -289,6 +291,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
           if holds && ahead.is_none() && state.lookahead {
             // The oldest stamp is read from the item itself: pop it ahead. Only this lock's holder
             // pops, so the ring keeps the item it showed.
+            counters::hit(Event::LookaheadPop);
             *ahead = state.ring.pop();
             holds = ahead.is_some();
           }
@@ -308,7 +311,10 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
           if lanes.next().is_none() {
             first
           } else {
-            let now = *now.get_or_insert_with(|| self.policy().stamp());
+            let now = *now.get_or_insert_with(|| {
+              counters::hit(Event::RecvNowStamp);
+              self.policy().stamp()
+            });
             let mut lane_view = LaneView::new(now);
             for index in (0..count).filter(|&index| in_view(index)) {
               let state = self.lane_at(index);
@@ -417,6 +423,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     }
     let holds: PerLane<bool, L> = match self.choice() {
       Some(choice) => {
+        counters::hit(Event::ChainLock);
         let choice = lock(choice);
         PerLane::from_array(Array::from_fn(|index| {
           waited(index) && (choice.ahead[index].is_some() || !self.lane_at(index).ring.is_empty())
@@ -606,7 +613,10 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   ) -> Result<NonZeroUsize, RecvManyError> {
     let quota = quota.into();
     match self.try_recv_many(into, &quota)? {
-      0 => park_on(self.recv_many(into, quota)),
+      0 => {
+        counters::hit(Event::ParkOnRecv);
+        park_on(self.recv_many(into, quota))
+      }
       held => NonZeroUsize::new(held).ok_or(RecvManyError::Ended),
     }
   }
@@ -853,7 +863,10 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   pub fn recv_blocking(&self) -> Result<Received<T, L>, Ended> {
     match self.try_recv()? {
       Some(received) => Ok(received),
-      None => park_on(self.recv()),
+      None => {
+        counters::hit(Event::ParkOnRecv);
+        park_on(self.recv())
+      }
     }
   }
 
@@ -1189,6 +1202,7 @@ impl<L: Lane> Arrival<L> {
       "a receive joins the lines only from outside them"
     );
     // A fresh identity each time it joins the lines, made before its first place.
+    counters::hit(Event::ReceiveArcAlloc);
     let receive = Arc::new(Receive::new());
     self.receive = Some(receive.clone());
     self.asleep = true;

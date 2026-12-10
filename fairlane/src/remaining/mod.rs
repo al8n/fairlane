@@ -14,7 +14,10 @@
 //! is a step of the lane's close, not the close itself, which is the mark on the lane's ring; a
 //! [`Sealed`] is the proof that the step is made, and the mark asks for it.
 
-use crate::sync::{AtomicUsize, Ordering};
+use crate::{
+  counters::{self, Event},
+  sync::{AtomicUsize, Ordering},
+};
 
 pub(crate) const WAITING: usize = 0b01;
 pub(crate) const CLOSED: usize = 0b10;
@@ -161,6 +164,7 @@ impl Remaining {
 
   /// Takes one unit where `take` allows it.
   pub(crate) fn try_take(&self) -> Result<(), Refusal> {
+    counters::hit(Event::TakeCalls);
     let mut current = self.load();
     loop {
       let next = take(current)?;
@@ -169,7 +173,10 @@ impl Remaining {
         .compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst)
       {
         Ok(_) => return Ok(()),
-        Err(seen) => current = seen,
+        Err(seen) => {
+          counters::hit(Event::TakeCasFail);
+          current = seen
+        }
       }
     }
   }
@@ -177,9 +184,11 @@ impl Remaining {
   /// Gives one unit back where `give` allows it; `Err(())` where a reserve waits and the unit is
   /// to be granted instead.
   pub(crate) fn try_give(&self) -> Result<(), ()> {
+    counters::hit(Event::GiveCalls);
     let mut current = self.load();
     loop {
       let Give::Added(next) = give(current) else {
+        counters::hit(Event::GiveWaiting);
         return Err(());
       };
       match self
@@ -187,7 +196,10 @@ impl Remaining {
         .compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst)
       {
         Ok(_) => return Ok(()),
-        Err(seen) => current = seen,
+        Err(seen) => {
+          counters::hit(Event::GiveCasFail);
+          current = seen
+        }
       }
     }
   }

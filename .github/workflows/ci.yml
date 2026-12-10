@@ -403,3 +403,30 @@ jobs:
         run: rustup update stable --no-self-update && rustup default stable
       - name: cargo test -p fairlane --features derive --test derive_ui -- --ignored
         run: cargo test -p fairlane --features derive --test derive_ui -- --ignored
+
+  # The build that counts the channel's events, behind `--cfg fairlane_counters`. The switch is a
+  # build flag, not a feature, and no release is built with it. The job's `env` replaces the
+  # workflow's, so the other flags are written out again.
+  counters:
+    name: counters
+    runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: --cfg fairlane_counters -Dwarnings -C debuginfo=0 -C codegen-units=16
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-counters-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-counters-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy
+      - name: cargo clippy -p fairlane -p fairlane-bench --all-features --all-targets
+        run: cargo clippy -p fairlane -p fairlane-bench --all-features --all-targets -- -D warnings
+      - name: cargo test -p fairlane --lib --all-features
+        run: cargo test -p fairlane --lib --all-features

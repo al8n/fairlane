@@ -25,6 +25,7 @@
 use core::task::Waker;
 
 use crate::{
+  counters::{self, Event},
   sync::{Arc, AtomicUsize, Mutex, Ordering, lock, pair_fence},
   waiters::{self, Key, State, Waiters},
   wake::Wakes,
@@ -79,6 +80,7 @@ impl Arrivals {
 
   /// Takes the line's lock once, at the channel's construction: no later call is its first use.
   pub(crate) fn warm(&self) {
+    counters::hit(Event::ArrivalsLineLock);
     drop(lock(&self.line));
   }
 
@@ -86,6 +88,7 @@ impl Arrivals {
   /// receive, and counts itself. The receive looks again after this.
   pub(crate) fn listen(&self, waker: Waker, receive: Arc<Receive>) -> Key {
     let key = {
+      counters::hit(Event::ArrivalsLineLock);
       let mut line = lock(&self.line);
       line.make_room();
       let key = line.insert(waker, receive);
@@ -102,6 +105,7 @@ impl Arrivals {
     let mut fresh: Option<Waker> = None;
     loop {
       {
+        counters::hit(Event::ArrivalsLineLock);
         let mut line = lock(&self.line);
         match line.state(key) {
           State::Queued => {
@@ -135,6 +139,7 @@ impl Arrivals {
   /// leave ([`Receive::leave`]), not by this line.
   #[must_use = "the stored waker is to be dropped after the lock"]
   pub(crate) fn leave(&self, key: Key) -> Option<Waker> {
+    counters::hit(Event::ArrivalsLineLock);
     let mut line = lock(&self.line);
     let (_, stored) = line.remove(key);
     self.count.fetch_sub(1, Ordering::SeqCst);
@@ -150,6 +155,8 @@ impl Arrivals {
     if self.count.load(Ordering::SeqCst) == 0 {
       return None;
     }
+    counters::hit(Event::ArrivalsLineLock);
+    counters::hit(Event::ArrivalsNotifyLocked);
     let mut line = lock(&self.line);
     let mut at = line.first_queued();
     while let Some(index) = at {
@@ -169,6 +176,7 @@ impl Arrivals {
   /// Notifies every waiting receiver, at a close, each wake owed, for
   /// [`dispatch`](Self::dispatch) once every state change of the close is done.
   pub(crate) fn close(&self) {
+    counters::hit(Event::ArrivalsLineLock);
     lock(&self.line).notify_all();
   }
 

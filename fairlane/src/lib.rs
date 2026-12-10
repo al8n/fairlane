@@ -272,6 +272,9 @@ pub struct CallerEdition;
 
 pub mod broadcast;
 pub mod choice;
+#[cfg(fairlane_counters)]
+#[doc(hidden)]
+pub mod counters;
 #[cfg(feature = "futures-sink")]
 #[cfg_attr(docsrs, doc(cfg(feature = "futures-sink")))]
 pub mod sink;
@@ -282,6 +285,8 @@ pub mod stream;
 mod arrivals;
 mod channel;
 mod clock;
+#[cfg(not(fairlane_counters))]
+mod counters;
 mod error;
 mod lane;
 mod options;

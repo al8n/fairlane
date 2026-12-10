@@ -11,6 +11,7 @@ use hybrid_array::Array;
 use crate::{
   arrivals::Arrivals,
   choice::{Choice, table},
+  counters::{self, Event},
   error::{Closed, TryReserveError},
   lane::{Lane, PerLane, Single, index_of, lane_at, lane_count},
   options::{LaneOptions, Malformed, Options},
@@ -428,11 +429,10 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// push, with the item still its own.
   #[inline]
   pub(crate) fn stamp(&self, index: usize) -> Option<Y::Stamp> {
-    self
-      .lane_at(index)
-      .ring
-      .takes_stamp()
-      .then(|| self.policy.stamp())
+    self.lane_at(index).ring.takes_stamp().then(|| {
+      counters::hit(Event::StampSome);
+      self.policy.stamp()
+    })
   }
 
   /// Commits `item` through a permit of lane `index`, or hands it back where the lane closed after

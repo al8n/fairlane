@@ -48,6 +48,7 @@ use core::{alloc::Layout, mem::MaybeUninit};
 use crossbeam_utils::CachePadded;
 
 use crate::{
+  counters::{self, Event},
   remaining::Sealed,
   sync::{AtomicU64, Ordering, Spin, UnsafeCell},
 };
@@ -186,7 +187,10 @@ impl<T, S: Copy> Ring<T, S> {
         .compare_exchange_weak(tail, tail + 1, Ordering::SeqCst, Ordering::Relaxed)
       {
         Ok(_) => break tail,
-        Err(seen) => tail = seen,
+        Err(seen) => {
+          counters::hit(Event::PushCasFail);
+          tail = seen
+        }
       }
     };
 
@@ -200,6 +204,7 @@ impl<T, S: Copy> Ring<T, S> {
       if sequence == position {
         break;
       }
+      counters::hit(Event::PushSpin);
       spin.wait([position, sequence, 0]);
     }
     cell.value.with_mut(|value| {
@@ -246,6 +251,7 @@ impl<T, S: Copy> Ring<T, S> {
   /// A receive that goes on to wait counts itself before it looks again, and a push reads that
   /// count after it moves the tail, so a push that an empty answer here missed wakes it.
   pub(crate) fn pop(&self) -> Option<Popped<T, S>> {
+    counters::hit(Event::PopCalls);
     let spin = Spin::new();
     let mut head = self.head.load(Ordering::SeqCst);
     loop {
@@ -254,6 +260,7 @@ impl<T, S: Copy> Ring<T, S> {
       let observed = self.tail.load(Ordering::SeqCst);
       let tail = observed & !MARK;
       if head >= tail {
+        counters::hit(Event::PopEmpty);
         return None;
       }
       let index = (head & self.mask) as usize;
@@ -288,11 +295,15 @@ impl<T, S: Copy> Ring<T, S> {
               stamp,
             });
           }
-          Err(seen) => head = seen,
+          Err(seen) => {
+            counters::hit(Event::PopCasFail);
+            head = seen
+          }
         }
       } else if sequence < head + 1 {
         // The tail is past `head`, so a push owns `head` and has not published it yet, or the pop
         // of the previous lap has not handed the cell over. Either is a few instructions away.
+        counters::hit(Event::PopSpin);
         spin.wait([head, observed, sequence]);
         head = self.head.load(Ordering::SeqCst);
       } else {

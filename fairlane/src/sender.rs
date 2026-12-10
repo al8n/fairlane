@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use crate::{
   channel::Shared,
+  counters::{self, Event},
   error::{
     Closed, ReserveTimeoutError, SendError, SendTimeoutError, TryReserveError, TrySendError,
   },
@@ -360,10 +361,13 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
     match self.try_send_at(index, lane, item) {
       Ok(()) => Ok(()),
       Err(TrySendError::Closed(item)) => Err(SendError(item)),
-      Err(TrySendError::Full(item)) => park_on(Sending {
-        reserve: self.reserve_at(index, lane),
-        item: Some(item),
-      }),
+      Err(TrySendError::Full(item)) => {
+        counters::hit(Event::ParkOnSend);
+        park_on(Sending {
+          reserve: self.reserve_at(index, lane),
+          item: Some(item),
+        })
+      }
     }
   }
 

@@ -49,6 +49,7 @@ use std::collections::VecDeque;
 use super::{AlreadySubscribed, NoSubscribers, SendError, TryReserveError};
 use crate::{
   channel::{Settled, Shut},
+  counters::{self, Event},
   error::{self, Closed},
   lane::{Lane, Single, index_of},
   policy::{DefaultPolicy, Policy},
@@ -389,6 +390,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   fn dispatch(&self, wakes: &mut Wakes) {
     loop {
       let mut chunk: [Option<Waker>; CHUNK] = [const { None }; CHUNK];
+      counters::hit(Event::BroadcastLock);
       let taken = lock(&self.subscribers).waiting.take_owed(&mut chunk);
       for waker in chunk.iter_mut().take(taken) {
         wakes.wake(waker.take());
@@ -451,6 +453,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     // the lock. An id taken for a channel that is then refused is never used.
     let fresh = next_id();
     let (answer, old) = {
+      counters::hit(Event::BroadcastLock);
       let mut subscribers = lock(&shared.subscribers);
       let present = subscribers
         .list
@@ -524,6 +527,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   pub fn unsubscribe(&self, id: SubscriberId) -> bool {
     let shared = &*self.shared;
     let old = {
+      counters::hit(Event::BroadcastLock);
       let mut subscribers = lock(&shared.subscribers);
       let Some(entry) = subscribers.list.iter().find(|entry| entry.id == id) else {
         return false;
@@ -567,6 +571,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     if shared.recorded.load(Ordering::Relaxed) == 0 {
       return None;
     }
+    counters::hit(Event::BroadcastLock);
     let mut subscribers = lock(&shared.subscribers);
     let id = subscribers.departed.pop_front()?;
     shared.recorded.fetch_sub(1, Ordering::Relaxed);
@@ -646,6 +651,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
 impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// The ids of the present subscribers, in the list's order: the order a send reserves in.
   pub(crate) fn order(&self) -> Vec<SubscriberId> {
+    counters::hit(Event::BroadcastLock);
     let list = lock(&self.shared.subscribers).list.clone();
     list.iter().map(|entry| entry.id).collect()
   }
@@ -653,6 +659,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// The places taken in the list of waiting sends: those in line, and those a change notified
   /// whose sends have not given them back yet.
   pub(crate) fn waiting(&self) -> usize {
+    counters::hit(Event::BroadcastLock);
     let subscribers = lock(&self.shared.subscribers);
     subscribers.waiting.queued() + subscribers.waiting.notified()
   }
@@ -877,6 +884,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
       return self.shared.version.load(Ordering::SeqCst) == version;
     };
     let (current, stored) = {
+      counters::hit(Event::BroadcastLock);
       let mut subscribers = lock(&self.shared.subscribers);
       let current = self.shared.version.load(Ordering::SeqCst);
       let (_, stored) = subscribers.waiting.remove(key);
@@ -914,6 +922,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
     };
     let sleeps = loop {
       {
+        counters::hit(Event::BroadcastLock);
         let mut subscribers = lock(&shared.subscribers);
         if shared.version.load(Ordering::SeqCst) != version {
           break false;
@@ -969,6 +978,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
     // one, with the list made without the subscriber; and the present list, whose address is
     // the version in this hold.
     let (present, stored, replaced) = {
+      counters::hit(Event::BroadcastLock);
       let mut subscribers = lock(&shared.subscribers);
       let stored = match self.listed.take() {
         Some(key) => subscribers.waiting.remove(key).1,
@@ -1109,6 +1119,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
     // the one list without them, after the last push: no push waits behind this lock.
     let replaced = if refused {
       let shared = &*self.shared;
+      counters::hit(Event::BroadcastLock);
       let mut subscribers = lock(&shared.subscribers);
       let mut marked = false;
       for (entry, slot) in paired(entries(&self.snapshot), &mut slots) {
@@ -1190,6 +1201,7 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Record<T, L, Y> {
     }
     let stored = match self.listed.take() {
       Some(key) => {
+        counters::hit(Event::BroadcastLock);
         let (_, stored) = lock(&self.shared.subscribers).waiting.remove(key);
         stored
       }

@@ -34,6 +34,7 @@ use core::{
 };
 
 use crate::{
+  counters::{self, Event},
   reentry,
   remaining::{Back, Join, Refusal, Remaining, Sealed, back, join, left},
   sync::{AtomicUsize, Mutex, Ordering, lock},
@@ -93,6 +94,7 @@ impl Reserves {
 
   /// Takes the line's lock once, at the channel's construction: no later call is its first use.
   pub(crate) fn warm(&self) {
+    counters::hit(Event::ReserveLineLock);
     drop(lock(&self.line));
   }
 
@@ -145,6 +147,7 @@ impl Reserves {
       spare.keep(Some(fresh));
       return done(wait, Err(sealed));
     }
+    counters::hit(Event::ReserveLineLock);
     let mut line = lock(&self.line);
     let mut current = remaining.load();
     loop {
@@ -204,6 +207,7 @@ impl Reserves {
         return Poll::Ready(Err(sealed));
       }
       {
+        counters::hit(Event::ReserveLineLock);
         let mut line = lock(&self.line);
         let Wait::Waiting(key) = &*wait else {
           return Poll::Pending;
@@ -263,6 +267,7 @@ impl Reserves {
       return Left::nothing();
     }
     let (stored, granted) = {
+      counters::hit(Event::ReserveLineLock);
       let mut line = lock(&self.line);
       let Wait::Waiting(key) = mem::replace(wait, Wait::Done) else {
         unreachable!("the reserve is in the line");
@@ -310,6 +315,7 @@ impl Reserves {
     if remaining.try_give().is_ok() {
       return None;
     }
+    counters::hit(Event::ReserveLineLock);
     let mut line = lock(&self.line);
     Self::pass_on(&mut line, remaining)
   }
@@ -347,6 +353,7 @@ impl Reserves {
     if let Some(sealed) = remaining.sealed() {
       return (sealed, false);
     }
+    counters::hit(Event::ReserveLineLock);
     let mut line = lock(&self.line);
     Self::seal(&mut line, remaining)
   }
@@ -370,6 +377,7 @@ impl Reserves {
   /// a closer that has not let the lock go.
   #[cfg(test)]
   pub(crate) fn hold(&self) -> crate::sync::MutexGuard<'_, Waiters> {
+    counters::hit(Event::ReserveLineLock);
     lock(&self.line)
   }
 }
