@@ -92,8 +92,9 @@ mod std_driver {
       if let Poll::Ready(output) = Pin::new(&mut *future).poll(&mut cx) {
         return Some(output);
       }
+      let left = deadline.left()?;
       counters::hit(Event::ThreadPark);
-      thread::park_timeout(deadline.left()?);
+      thread::park_timeout(left);
     }
   }
 }
