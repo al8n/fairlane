@@ -1,12 +1,12 @@
 diff --git a/fairlane/src/arrivals.rs b/fairlane/src/arrivals.rs
-index 64ac6da..5195f04 100644
+index d8364e0..a63d519 100644
 --- a/fairlane/src/arrivals.rs
 +++ b/fairlane/src/arrivals.rs
-@@ -224,7 +224,6 @@ impl Arrivals {
-     let mut line = lock(&self.line);
+@@ -243,7 +243,6 @@ impl Arrivals {
+     let notified = line.state(&key) != State::Queued;
      let stored = line.leave(key);
      self.quiet.waiting.fetch_sub(1, Ordering::SeqCst);
 -    self.publish(&line);
-     stored
+     (stored, notified)
    }
  

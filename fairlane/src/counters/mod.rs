@@ -94,7 +94,8 @@ events! {
   ThreadPark => "thread_park",
   /// One wake of the blocking driver's waker.
   UnparkerWake => "unparker_wake",
-  /// One `Arc` allocated for the identity of a receive.
+  /// One identity allocated for a receive that sleeps on several lanes: its thread's pool held
+  /// none, or its thread's storage was gone. A receive of one lane takes none.
   ReceiveArcAlloc => "receive_arc_alloc",
   /// One acquisition of the choice lock by the take of several lanes.
   ChoiceLock => "choice_lock",

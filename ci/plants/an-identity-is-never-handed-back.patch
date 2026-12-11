@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index 357b93e..73ca6db 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -1608,7 +1608,7 @@ impl<L: Lane> Arrival<L> {
+     }
+     // Every line is left, and no lock is held.
+     if let Some(receive) = receive {
+-      pool::put(receive);
++      drop(receive);
+     }
+     // A notice not spent is given again in its lane, once every line is left.
+     let passed = held.filter(|_| !spend).and_then(|lane| shared.notify(lane));

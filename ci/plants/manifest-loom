@@ -42,3 +42,4 @@ a-single-receive-of-one-lane-runs-no-pass.patch models::channel::mr1_a_pop_and_a
 a-commit-reads-no-receive-in-line.patch models::channel::ma11_a_commit_and_a_receive_about_to_sleep a receive sleeps beside an item, and nobody woke it
 a-join-does-not-publish-its-place.patch models::channel::ma11_a_commit_and_a_receive_about_to_sleep a receive sleeps beside an item, and nobody woke it
 a-receive-waits-without-its-look-again.patch models::channel::ma11_a_commit_and_a_receive_about_to_sleep a receive sleeps beside an item, and nobody woke it
+a-receive-of-one-lane-drops-its-notice.patch models::channel::ma13_a_receive_of_one_lane_dropped_with_its_notice_passes_it_on a notice dropped with its receive went to nobody

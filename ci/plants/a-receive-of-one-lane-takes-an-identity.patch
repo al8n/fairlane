@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index 357b93e..442a901 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -1545,7 +1545,7 @@ impl<L: Lane> Arrival<L> {
+       .filter(|&index| quota.admits_at(index))
+       .nth(1)
+       .is_some();
+-    let receive = several.then(pool::take);
++    let receive = Some(pool::take());
+     self.receive = receive.clone();
+     self.asleep = true;
+     for (index, key) in self.keys.as_mut_slice().iter_mut().enumerate() {

@@ -767,3 +767,130 @@ fn woken_receives_polled_promptly_serve_every_item() {
   let lanes = [ab[0].lane(), bc[0].lane(), c[0].lane()];
   assert_eq!(lanes, [Three::A, Three::B, Three::C]);
 }
+
+/// An identity goes back to its thread's pool: on a thread of its own, whose pool starts empty, a
+/// receive of three lanes sleeps and leaves three times, and one identity is allocated.
+#[cfg(not(loom))]
+#[test]
+fn an_identity_goes_back_to_its_threads_pool() {
+  use crate::arrivals::pool;
+
+  let allocated = std::thread::spawn(|| {
+    let (_tx, rx) = channel_with::<u32, Three, _>(three(1, false), Strict).unwrap();
+    let (_, waker) = Probe::new();
+    for _ in 0..3 {
+      let mut recv = rx.recv();
+      assert!(poll_with(&mut recv, &waker).is_pending());
+      drop(recv);
+    }
+    pool::allocated()
+  })
+  .join()
+  .unwrap();
+  assert_eq!(
+    allocated, 1,
+    "each sleep allocated an identity: none went back to its thread's pool"
+  );
+}
+
+/// The pool keeps eight identities and drops the rest: on a thread of its own, nine receives of
+/// three lanes sleep at once, then leave. Nine identities were allocated, and the pool keeps eight:
+/// the ninth was dropped.
+#[cfg(not(loom))]
+#[test]
+fn the_pool_keeps_eight_identities_and_drops_the_rest() {
+  use crate::arrivals::pool;
+
+  let (allocated, kept) = std::thread::spawn(|| {
+    let (_tx, rx) = channel_with::<u32, Three, _>(three(1, false), Strict).unwrap();
+    let (_, waker) = Probe::new();
+    let mut receives: Vec<_> = (0..9).map(|_| rx.recv()).collect();
+    for recv in &mut receives {
+      assert!(poll_with(recv, &waker).is_pending());
+    }
+    drop(receives);
+    (pool::allocated(), pool::kept())
+  })
+  .join()
+  .unwrap();
+  assert_eq!(
+    allocated, 9,
+    "nine receives that sleep at once hold nine identities"
+  );
+  assert_eq!(
+    kept,
+    pool::KEPT,
+    "the pool keeps eight identities, and no more"
+  );
+}
+
+/// An identity that a place still holds is not pooled. On a thread of its own, a receive of lanes
+/// A and B joins; lane A's own close notifies its places and delivers nothing; the receive leaves,
+/// and leaves its place in A, with the wake owed in it, for a delivery. That place holds a clone of
+/// the identity, so the identity does not go back to the pool, and the receive's next sleep
+/// allocates a fresh one.
+#[cfg(not(loom))]
+#[test]
+fn an_identity_that_a_place_still_holds_is_not_pooled() {
+  use crate::arrivals::pool;
+
+  let allocated = std::thread::spawn(|| {
+    let (tx, rx) = channel_with::<u32, Three, _>(three(1, false), Strict).unwrap();
+    let (_, waker) = Probe::new();
+    let a_and_b = || Quota::up_to(1).lanes(Three::A..=Three::B);
+    let mut batch = Vec::new();
+    let mut recv = rx.recv_many(&mut batch, a_and_b());
+    assert!(poll_with(&mut recv, &waker).is_pending());
+    tx.shared().lane_at(0).arrivals.close();
+    drop(recv);
+    let mut recv = rx.recv_many(&mut batch, a_and_b());
+    assert!(poll_with(&mut recv, &waker).is_pending());
+    drop(recv);
+    pool::allocated()
+  })
+  .join()
+  .unwrap();
+  assert_eq!(
+    allocated, 2,
+    "an identity that a place still held went back to its thread's pool"
+  );
+}
+
+/// A receive inside a thread-local's destructor uses no pool where its thread's storage is gone:
+/// it takes a fresh identity, and drops it at its leave. A thread-local's destructor makes a
+/// receive of lanes A and B sleep and leave, and the thread ends cleanly.
+#[test]
+fn a_receive_inside_a_thread_locals_destructor_uses_no_pool() {
+  type Rx = Receiver<u32, Three, Strict>;
+
+  /// Makes a receive of lanes A and B sleep and leave when it is dropped, and records whether it
+  /// slept.
+  struct SleepsAtExit(Option<(Rx, StdArc<AtomicBool>)>);
+
+  impl Drop for SleepsAtExit {
+    fn drop(&mut self) {
+      if let Some((rx, slept)) = self.0.take() {
+        let mut batch = Vec::new();
+        let mut recv = rx.recv_many(&mut batch, Quota::up_to(1).lanes(Three::A..=Three::B));
+        let polled = poll_with(&mut recv, core::task::Waker::noop());
+        slept.store(polled.is_pending(), Ordering::SeqCst);
+      }
+    }
+  }
+
+  std::thread_local! {
+    static AT_EXIT: core::cell::RefCell<SleepsAtExit> =
+      const { core::cell::RefCell::new(SleepsAtExit(None)) };
+  }
+
+  let (_tx, rx) = channel_with::<u32, Three, _>(three(1, false), Strict).unwrap();
+  let slept = StdArc::new(AtomicBool::new(false));
+  let at_exit = (rx.clone(), slept.clone());
+  std::thread::spawn(move || AT_EXIT.with(|cell| cell.borrow_mut().0 = Some(at_exit)))
+    .join()
+    .expect("the thread ends cleanly");
+  assert!(
+    slept.load(Ordering::SeqCst),
+    "the receive in the destructor did not sleep"
+  );
+}

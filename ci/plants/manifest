@@ -208,3 +208,6 @@ a-leave-leaves-the-count-as-it-was.patch channel::tests::a_commit_after_a_waitin
 the-chain-reads-no-receive-in-line.patch channel::tests::lanes::a_granted_waker_that_blocks_holds_back_no_chain
 a-receive-in-line-answers-pending-without-reading-its-place.patch channel::tests::a_notified_receive_that_finds_nothing_waits_in_line_again
 a-receive-in-line-answers-pending-without-reading-its-place.patch channel::tests::a_receive_polled_again_under_another_waker_is_woken_by_it
+a-receive-of-one-lane-drops-its-notice.patch channel::tests::a_cancelled_notified_receive_passes_its_notice_on_while_another_is_outstanding
+a-receive-of-one-lane-takes-an-identity.patch channel::tests::a_receive_of_one_lane_sleeps_with_no_identity
+an-identity-is-never-handed-back.patch channel::tests::lanes::an_identity_goes_back_to_its_threads_pool
