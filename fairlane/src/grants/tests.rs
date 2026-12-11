@@ -166,6 +166,45 @@ fn the_atomic_word_takes_and_gives() {
   assert!(grants.sealed().is_some());
 }
 
+/// The flag is set only on the word a look read: one compare-and-swap from it. On a word that a
+/// take or a give-back moved since, the step answers false and leaves the word as it is. A word
+/// that moved and moved back is the word the look read, and the flag is set on it.
+#[test]
+fn the_flag_is_set_only_on_the_word_a_look_read() {
+  let grants = Grants::new(2);
+  let received = || 0;
+  let read = grants.load();
+  assert_eq!(grants.try_take(received), Ok(()));
+  assert!(
+    !grants.wait(read),
+    "the flag was set on a word that a take moved"
+  );
+  assert_eq!(
+    grants.load(),
+    word(1, 0),
+    "a step that failed moved the word"
+  );
+  let read = grants.load();
+  assert!(!grants.give_back(), "nobody is in line");
+  assert!(
+    !grants.wait(read),
+    "the flag was set on a word that a give-back moved"
+  );
+  assert_eq!(
+    grants.load(),
+    word(0, 0),
+    "a step that failed moved the word"
+  );
+  let read = grants.load();
+  assert_eq!(grants.try_take(received), Ok(()));
+  assert!(!grants.give_back(), "nobody is in line");
+  assert!(
+    grants.wait(read),
+    "a word that moved and moved back is the word the look read"
+  );
+  assert_eq!(grants.load(), word(0, WAITING));
+}
+
 /// A take refused by a flag reads the word alone: with `WAITING` set, and with the room sealed,
 /// it answers its refusal and never loads `received`.
 #[test]
