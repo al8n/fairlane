@@ -2,25 +2,45 @@ name: perf
 
 # ── THE MEASUREMENT LANE ────────────────────────────────────────────────────────────────────
 #
-# The criterion benches, each run once in test mode (`-- --test`): a smoke check that they still
-# compile and run, and not a measurement. A shared GitHub runner is far too noisy for timings that
-# mean anything, so no number is read and nothing here can regress; real timings are taken off CI.
+# Five jobs beside today's blocking smoke check (`bench (smoke)`), modeled on `smear`'s lane:
 #
-# It is a workflow of its own because `[profile.bench]` (`opt-level = 3`, thin LTO, one codegen
-# unit) builds the crate and criterion's whole dependency tree fully optimised, which is the
-# slowest compile in the repository, and because a lane that measures is where a timing gate would
-# go if the crate ever wants one (an instruction-count or same-run A/B comparison, as in tokora and
-# smear), and it should not share a verdict with the merge gate.
+#   * `bench (smoke)`: compiles every bench target (`throughput`, `lanes`, `latency`, `broadcast`
+#     and `solo`) and runs each once in `--test` mode. Blocking on every trigger.
+#   * `perf`, `perf-floor` and `perf-against`: build both sides in one run and compare `solo`'s
+#     allocation events per iteration, allocation bytes per iteration, and single-thread wall clock
+#     on x86 (`ubuntu-latest`), against the pull request's merge-base, against `HEAD` itself
+#     (`--self`), or against a dispatched revision (`--against`).
+#   * `instruction counts (<image>)`: runs `solo`'s count mode under callgrind (`PERF_ONLY=icount`)
+#     on `ubuntu-26.04` and `ubuntu-26.04-arm` on every trigger, uploading raw JSON readings.
+#   * `concurrent`: runs the four criterion executables (`PERF_ONLY=concurrent`) interleaved one
+#     criterion group at a time across base and head, reporting head/base medians against each
+#     group's non-oversubscribed competitor reference floor, plus head-against-reference and
+#     oversubscribed-shape tables, and uploading the raw criterion JSON outputs.
 #
-# Pause it (Actions > perf > ... > Disable workflow) while you work. A crate with no benches
-# deletes this workflow together with `benches/`, the `[[bench]]` entry and the `criterion`
-# dev-dependency.
+# `ci/perf/run.sh` builds both trees in one run with no committed baseline, laying the head's
+# standalone `fairlane-bench` workspace member over the base revision's library tree under the
+# pinned `[profile.bench]` settings.
 #
-# `-Dwarnings` is not set, unlike `ci.yml`: a deprecation in criterion should not fail a smoke
-# check, and lints are `ci.yml`'s business.
+# ── ADVISORY FIRST, AND CRITERIA FOR MAKING A CHECK REQUIRED ────────────────────────────────
+#
+# Every comparison job starts with `continue-on-error: true`. Promoting one to a required check is
+# the owner's decision once its empirical criteria hold:
+#
+#   * **Allocation (`perf`), and instruction counts per image (`ubuntu-26.04` and
+#     `ubuntu-26.04-arm`):** ten consecutive pushes to `main` whose `--self` comparison reads
+#     exactly zero (`+0.000%`) on every workload at both sizes, with no workload `NOT MEASURED`.
+#   * **Instruction counts** also require the image's drift sample (merged commits replayed against
+#     their parents by dispatch) to stay under the `+1%` threshold on that image.
+#   * **Single-thread wall clock:** promoted only if those same ten `--self` runs on `main` stay
+#     under half of its `+12%` threshold (`+6%`); otherwise it remains advisory or is retired.
+#   * **`concurrent`:** never promoted. Shared runners are too noisy to block merges on multi-thread
+#     wall-clock timings, so this job only reports.
+#
+# ── PYTHON >= 3.9 ───────────────────────────────────────────────────────────────────────────
+#
+# Every script in `ci/perf/` uses only the Python 3.9 standard library, so `compare_selftest.sh`
+# runs identically on stock macOS and on GitHub's Ubuntu images with `python3 -I`.
 
-# Triggers, `paths-ignore` and the concurrency group are `ci.yml`'s; its comments say why. There is
-# no `schedule`: a smoke run of unchanged code proves nothing new.
 on:
   push:
     branches:
@@ -35,17 +55,32 @@ on:
       - 'LICENSE-*'
       - '**.txt'
   workflow_dispatch:
+    inputs:
+      base:
+        description: >-
+          Compare the dispatched ref against this revision itself: a hash, a tag or a branch.
+          Empty runs the self-comparison.
+        required: false
+        default: ''
+        type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}${{ inputs.base && format('-against-{0}', inputs.base) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  # `-Dwarnings` is omitted because the base side compiles older library code; lints belong to
+  # `ci.yml`, `macos.yml` and `windows.yml`.
+  RUSTFLAGS: -C debuginfo=0
 
 jobs:
   bench-smoke:
@@ -65,7 +100,205 @@ jobs:
             ${{ runner.os }}-bench-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
-      # `--all-features` because cargo SKIPS a bench whose `required-features` are unmet instead of
-      # failing it, and a skipped bench is a green job over a bench that never ran.
       - name: cargo bench -p fairlane-bench --all-features -- --test
         run: cargo bench -p fairlane-bench --all-features -- --test
+
+  perf:
+    name: perf
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      PERF_RUNNER_IMAGE: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Self-test comparators before building
+        run: bash ci/perf/compare_selftest.sh
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache cargo registry and both sides' target directories
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}/fairlane-perf/target-head
+            ${{ runner.temp }}/fairlane-perf/target-base
+          key: ${{ runner.os }}-${{ runner.arch }}-perf-solo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-perf-solo-
+      - name: ci/perf/run.sh ${{ github.base_ref }}
+        run: ci/perf/run.sh "origin/${{ github.base_ref }}"
+
+  perf-floor:
+    name: perf-floor
+    if: >-
+      github.event_name != 'pull_request'
+      && !(github.event_name == 'workflow_dispatch' && inputs.base != '')
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      PERF_RUNNER_IMAGE: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Self-test comparators before building
+        run: bash ci/perf/compare_selftest.sh
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache cargo registry and both sides' target directories
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}/fairlane-perf/target-head
+            ${{ runner.temp }}/fairlane-perf/target-base
+          key: ${{ runner.os }}-${{ runner.arch }}-perf-solo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-perf-solo-
+      - name: ci/perf/run.sh --self
+        env:
+          PERF_ROUNDS: 6
+        run: ci/perf/run.sh --self
+
+  perf-against:
+    name: perf-against
+    if: github.event_name == 'workflow_dispatch' && inputs.base != ''
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      PERF_RUNNER_IMAGE: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Self-test comparators before building
+        run: bash ci/perf/compare_selftest.sh
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache cargo registry and both sides' target directories
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}/fairlane-perf/target-head
+            ${{ runner.temp }}/fairlane-perf/target-base
+          key: ${{ runner.os }}-${{ runner.arch }}-perf-solo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-perf-solo-
+      - name: ci/perf/run.sh --against "$PERF_BASE"
+        env:
+          PERF_BASE: ${{ inputs.base }}
+        run: ci/perf/run.sh --against "$PERF_BASE"
+
+  icount:
+    name: instruction counts (${{ matrix.image }})
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
+    runs-on: ${{ matrix.image }}
+    continue-on-error: true
+    timeout-minutes: 60
+    env:
+      PERF_ONLY: icount
+      PERF_RUNNER_IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Self-test comparators before building
+        run: bash ci/perf/compare_selftest.sh
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Install valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+          valgrind --version
+      - name: Cache cargo registry and both sides' target directories
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}/fairlane-perf/target-head
+            ${{ runner.temp }}/fairlane-perf/target-base
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.image }}-perf-solo-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-${{ matrix.image }}-perf-solo-
+      - name: ci/perf/run.sh ${{ github.base_ref }}, counts only
+        if: github.event_name == 'pull_request'
+        run: ci/perf/run.sh "origin/${{ github.base_ref }}"
+      - name: ci/perf/run.sh --self, counts only
+        if: >-
+          github.event_name != 'pull_request'
+          && !(github.event_name == 'workflow_dispatch' && inputs.base != '')
+        run: ci/perf/run.sh --self
+      - name: ci/perf/run.sh --against "$PERF_BASE", counts only
+        if: github.event_name == 'workflow_dispatch' && inputs.base != ''
+        env:
+          PERF_BASE: ${{ inputs.base }}
+        run: ci/perf/run.sh --against "$PERF_BASE"
+      - name: Upload raw callgrind readings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: icount-readings-${{ matrix.image }}
+          path: ${{ runner.temp }}/fairlane-perf/icount/*.json
+          if-no-files-found: warn
+
+  concurrent:
+    name: concurrent
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 90
+    env:
+      PERF_ONLY: concurrent
+      PERF_RUNNER_IMAGE: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Self-test comparators before building
+        run: bash ci/perf/compare_selftest.sh
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache cargo registry and both sides' target directories
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ runner.temp }}/fairlane-perf/target-head
+            ${{ runner.temp }}/fairlane-perf/target-base
+          key: ${{ runner.os }}-${{ runner.arch }}-perf-concurrent-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-perf-concurrent-
+      - name: ci/perf/run.sh ${{ github.base_ref }}, concurrent only
+        if: github.event_name == 'pull_request'
+        run: ci/perf/run.sh "origin/${{ github.base_ref }}"
+      - name: ci/perf/run.sh --self, concurrent only
+        if: >-
+          github.event_name != 'pull_request'
+          && !(github.event_name == 'workflow_dispatch' && inputs.base != '')
+        run: ci/perf/run.sh --self
+      - name: ci/perf/run.sh --against "$PERF_BASE", concurrent only
+        if: github.event_name == 'workflow_dispatch' && inputs.base != ''
+        env:
+          PERF_BASE: ${{ inputs.base }}
+        run: ci/perf/run.sh --against "$PERF_BASE"
+      - name: Upload raw criterion readings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: concurrent-readings
+          path: ${{ runner.temp }}/fairlane-perf/concurrent/**/*.json
+          if-no-files-found: warn
