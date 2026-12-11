@@ -38,7 +38,7 @@ cargo miri setup
 
 export MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbolic-alignment-check -Zmiri-tree-borrows"
 
-# fairlane's unit tests: the ring, the remaining-capacity word, the reserves and the permits, and
+# fairlane's unit tests: the ring, the grant word, the reserves and the permits, and
 # the channel's smoke tests. Its only `unsafe` is the ring's, and every test that reaches it is a
 # unit test. Suites that only repeat the sequential laws over many random seeds carry
 # `#[cfg_attr(miri, ignore)]`: interpreting them re-proves what one seed proves. The derive and the

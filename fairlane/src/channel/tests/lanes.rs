@@ -357,8 +357,8 @@ fn a_single_receive_asks_the_policy_once() {
 fn a_lane_closes_alone_at_its_last_position() {
   use crate::ring::LAST;
 
-  let (tx, rx) = channel_with::<u32, Three, _>(three(1, false), Strict).unwrap();
-  tx.shared().lane_at(1).ring.skip_to(LAST);
+  let last = |index: usize| if index == 1 { LAST } else { 0 };
+  let (tx, rx) = pair_from::<u32, Three, _>(&three(1, false), Strict, last).unwrap();
   tx.try_send(Three::B, 1).unwrap();
   let (probe, waker) = Probe::new();
   let mut waiting = tx.reserve(Three::B);

@@ -7,12 +7,40 @@ use std::sync::{
 use super::*;
 use crate::{
   Closed, Ended, Quota, RecvManyError, SendError, TryReserveError, TrySendError,
+  receiver::Granted,
   testing::{Probe, poll_with},
-  wake::Staged,
 };
 
 fn cap(n: usize) -> NonZeroUsize {
   NonZeroUsize::new(n).unwrap()
+}
+
+/// The law of the three counts, for every lane, read from the lane itself: `received ≤ committed ≤
+/// granted ≤ received + capacity`. And, the lane being still, its snapshot's queued, reserved and
+/// remaining add up to its capacity.
+fn three_counts<T, L: Lane, Y: Policy<L>>(
+  shared: &Shared<T, L, Y>,
+  snapshot: &Snapshot<L>,
+  at: &str,
+) {
+  for index in 0..lane_count::<L>() {
+    let state = shared.lane_at(index);
+    let received = state.received();
+    let committed = state.ring.committed();
+    let granted = state.granted();
+    let capacity = state.capacity as u64;
+    assert!(
+      received <= committed && committed <= granted && granted <= received + capacity,
+      "lane {index}: received {received}, committed {committed}, granted {granted}, capacity \
+       {capacity}, {at}"
+    );
+    let lane = lane_at::<L>(index);
+    assert_eq!(
+      snapshot.queued(lane) + snapshot.reserved(lane) + snapshot.remaining(lane),
+      state.capacity,
+      "lane {index}: queued, reserved and remaining, {at}"
+    );
+  }
 }
 
 #[test]
@@ -270,8 +298,8 @@ struct Cramped<L: Lane> {
 }
 
 impl<L: Lane> crate::receiver::Collector<u32, L> for Cramped<L> {
-  fn room(&mut self) -> bool {
-    self.items.len() < self.room
+  fn room_for(&mut self, wanted: usize) -> usize {
+    wanted.min(self.room.saturating_sub(self.items.len()))
   }
 
   fn put(&mut self, received: crate::Received<u32, L>) {
@@ -297,7 +325,12 @@ fn a_batch_stops_where_its_collector_has_no_room() {
     room: 1,
   };
   assert!(matches!(
-    tx.shared().take(&Quota::up_to(8), &mut collector, &mut Staged::new()),
+    tx.shared().take(
+      &Quota::up_to(8),
+      &mut collector,
+      &mut Granted::new(tx.shared()),
+      &mut false
+    ),
     Took::Items(held) if held.get() == 1
   ));
   assert_eq!(collector.items.len(), 1);
@@ -321,7 +354,12 @@ fn a_batch_stops_where_its_collector_has_no_room() {
     room: 2,
   };
   assert!(matches!(
-    tx.shared().take(&Quota::up_to(8), &mut collector, &mut Staged::new()),
+    tx.shared().take(
+      &Quota::up_to(8),
+      &mut collector,
+      &mut Granted::new(tx.shared()),
+      &mut false
+    ),
     Took::Items(held) if held.get() == 2
   ));
   let snapshot = tx.snapshot();
@@ -418,7 +456,8 @@ fn a_disposal_drops_the_payload_its_payload_hands_on() {
 }
 
 /// A batch that grants the room of every item it takes to a waiting reserve wakes every one of
-/// them, past the few wakers it keeps inline: each waker's place is made before its item is taken.
+/// them: the first through the waker its pass took out, the rest through the wakes left owed in
+/// the line.
 #[test]
 fn a_batch_wakes_every_reserve_it_grants() {
   use crate::testing::Three;
@@ -472,7 +511,7 @@ fn a_batch_wakes_every_reserve_it_grants() {
 struct NoRoom;
 
 impl<L: Lane> crate::receiver::Collector<u32, L> for NoRoom {
-  fn room(&mut self) -> bool {
+  fn room_for(&mut self, _: usize) -> usize {
     panic!("no room");
   }
 
@@ -488,21 +527,33 @@ fn an_empty_lane_asks_its_collector_for_no_room() {
 
   let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
   assert!(matches!(
-    tx.shared()
-      .take(&Quota::up_to(4), &mut NoRoom, &mut Staged::new()),
+    tx.shared().take(
+      &Quota::up_to(4),
+      &mut NoRoom,
+      &mut Granted::new(tx.shared()),
+      &mut false
+    ),
     Took::Nothing
   ));
   tx.close();
   assert!(matches!(
-    tx.shared()
-      .take(&Quota::up_to(4), &mut NoRoom, &mut Staged::new()),
+    tx.shared().take(
+      &Quota::up_to(4),
+      &mut NoRoom,
+      &mut Granted::new(tx.shared()),
+      &mut false
+    ),
     Took::Ended
   ));
 
   let (tx, _rx) = channel::<u32, Three>(Options::from_fn(|_| LaneOptions::new(cap(1)))).unwrap();
   assert!(matches!(
-    tx.shared()
-      .take(&Quota::up_to(4), &mut NoRoom, &mut Staged::new()),
+    tx.shared().take(
+      &Quota::up_to(4),
+      &mut NoRoom,
+      &mut Granted::new(tx.shared()),
+      &mut false
+    ),
     Took::Nothing
   ));
 }
@@ -584,6 +635,7 @@ mod handles;
 mod lanes;
 mod limit;
 mod linearizability;
+mod room;
 mod routed;
 mod stress;
 

@@ -1,13 +1,13 @@
 diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
-index 03cd223..4bc95d6 100644
+index d28d2ac..e0bbb87 100644
 --- a/fairlane/src/reserves/mod.rs
 +++ b/fairlane/src/reserves/mod.rs
-@@ -241,7 +241,7 @@ impl Reserves {
-           remaining.update(|current| left(current, queued));
-           None
+@@ -425,7 +425,7 @@ impl Reserves {
          }
--        State::Notified => Self::pass_on(&mut line, remaining),
-+        State::Notified => None,
-         State::Closed => None,
-       };
-       (stored, granted)
+         State::Notified => {
+           let (_, stored) = line.remove(key);
+-          (stored, self.pass_on(&mut line, grants))
++          (stored, None)
+         }
+         // Closed by the close that sealed the room, after this call read the seal clear. The
+         // place stays, with the wake that close left owed in it, as it does where the seal reads

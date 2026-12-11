@@ -20,7 +20,7 @@ fn a_reserve_that_reads_closed_has_closed_its_lane() {
   let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
   let permit = tx.try_reserve(Single).unwrap();
   let state = tx.shared().lane_at(0);
-  let _sealed = state.reserves.close(&state.remaining);
+  let _sealed = state.reserves.close(&state.grants);
   assert!(!state.ring.is_closed(), "the seal alone marks nothing");
   assert_eq!(tx.try_reserve(Single).err(), Some(TryReserveError::Closed));
   assert!(
@@ -44,7 +44,7 @@ fn a_waiting_reserve_that_reads_closed_has_closed_its_lane() {
   let mut waiting = tx.reserve(Single);
   assert!(poll_with(&mut waiting, &waker).is_pending());
   let state = tx.shared().lane_at(0);
-  let _sealed = state.reserves.close(&state.remaining);
+  let _sealed = state.reserves.close(&state.grants);
   assert!(!state.ring.is_closed(), "the seal alone marks nothing");
   assert!(matches!(
     poll_with(&mut waiting, &waker),
@@ -66,10 +66,10 @@ fn a_waiting_reserve_that_reads_closed_has_closed_its_lane() {
 #[test]
 fn a_spent_lane_is_open_until_its_room_is_sealed() {
   let options = Options::from_fn(|_| LaneOptions::new(cap(2)));
-  let (tx, rx) = channel_with::<u32, Three, _>(options, Strict).unwrap();
+  let spent = |index: usize| if index == 1 { LAST + 1 } else { 0 };
+  let (tx, rx) = pair_from::<u32, Three, _>(&options, Strict, spent).unwrap();
   let only_b = || Quota::up_to(1).lanes(Three::B..=Three::B);
   let state = tx.shared().lane_at(1);
-  state.ring.skip_to(LAST + 1);
   assert_eq!(state.ring.push(1, || ()), Err(Refused::Exhausted(1)));
   let mut batch = Vec::new();
   assert_eq!(
@@ -111,18 +111,18 @@ fn a_channel_reads_closed_once_every_lane_is_marked() {
 
 /// A channel is closed once every lane is. Where every lane closes alone, at its last position,
 /// the send that closes the last one finishes the channel's close, and wakes its `closed()`
-/// futures. No call closed the channel, so a `close` after it answers `false`.
+/// futures. No call closed the channel, so a `close` after it answers `false`. Every lane's
+/// positions are spent from the start, and each lane closes at the send that finds them so.
 #[test]
 fn a_channel_whose_lanes_all_close_alone_wakes_its_closed_futures() {
   let options = Options::from_fn(|_| LaneOptions::new(cap(1)));
-  let (tx, _rx) = channel_with::<u32, Three, _>(options, Strict).unwrap();
+  let (tx, _rx) = pair_from::<u32, Three, _>(&options, Strict, |_| LAST + 1).unwrap();
   let (probe, waker) = Probe::new();
   let mut closed = tx.closed();
   assert!(poll_with(&mut closed, &waker).is_pending());
-  for (index, lane) in Three::ALL.into_iter().enumerate() {
+  for lane in Three::ALL {
     assert!(!tx.is_closed(), "a lane is still open");
     assert!(!probe.take(), "no wake before the last lane closes");
-    tx.shared().lane_at(index).ring.skip_to(LAST + 1);
     assert_eq!(tx.try_send(lane, 1), Err(TrySendError::Closed(1)));
   }
   assert!(tx.is_closed());
@@ -140,7 +140,7 @@ fn a_channel_whose_lanes_all_close_alone_wakes_its_closed_futures() {
 fn beside_a_paused_closer(door: fn(&Sender<u32>) -> bool) -> (bool, bool) {
   let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
   let state = tx.shared().lane_at(0);
-  let _sealed = state.reserves.close(&state.remaining);
+  let _sealed = state.reserves.close(&state.grants);
   thread::scope(|scope| {
     // This thread is the closer: its seal is set, and it has not let the line's lock go.
     let held = state.reserves.hold();
@@ -199,7 +199,7 @@ fn a_reserve_in_line_told_closed_does_not_wait_for_a_paused_closer() {
   let mut waiting = tx.reserve(Single);
   assert!(poll_with(&mut waiting, &waker).is_pending());
   let state = tx.shared().lane_at(0);
-  let _sealed = state.reserves.close(&state.remaining);
+  let _sealed = state.reserves.close(&state.grants);
   let (closed, waited) = thread::scope(|scope| {
     // This thread is the closer: its seal is set, and it has not let the line's lock go.
     let held = state.reserves.hold();
@@ -236,7 +236,7 @@ fn a_reserve_dropped_in_line_does_not_wait_for_a_paused_closer() {
   let mut waiting = tx.reserve(Single);
   assert!(poll_with(&mut waiting, &waker).is_pending());
   let state = tx.shared().lane_at(0);
-  let _sealed = state.reserves.close(&state.remaining);
+  let _sealed = state.reserves.close(&state.grants);
   let waited = thread::scope(|scope| {
     // This thread is the closer: its seal is set, and it has not let the line's lock go.
     let held = state.reserves.hold();
@@ -272,7 +272,7 @@ fn the_last_senders_close_does_not_wait_for_the_closer_that_sealed() {
   assert!(poll_with(&mut waiting, &waker).is_pending());
   drop(tx);
   let state = rx.shared().lane_at(0);
-  let _sealed = state.reserves.close(&state.remaining);
+  let _sealed = state.reserves.close(&state.grants);
   let (closed, waited) = thread::scope(|scope| {
     // This thread is the receiving side's close: its seal is set, and it has not let the line's
     // lock go.

@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index f4eed30..d064a71 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -450,7 +450,8 @@ impl Reserves {
+         return Pass::nothing();
+       }
+     }
+-    self.pass(grants, received)
++    let _ = received;
++    Pass::nothing()
+   }
+ 
+   /// A receive's half, once it has taken items: their room is back already, at the pop or at the

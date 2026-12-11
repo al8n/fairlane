@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index ff980b0..220807c 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -562,6 +562,9 @@ impl<'a, 'g, T, L: Lane, Y: Policy<L>> Passes<'a, 'g, T, L, Y> {
+ 
+ impl<T, L: Lane, Y: Policy<L>> Drop for Passes<'_, '_, T, L, Y> {
+   fn drop(&mut self) {
++    if std::thread::panicking() {
++      return;
++    }
+     for (index, &owed) in self.owed.as_slice().iter().enumerate() {
+       if owed {
+         self

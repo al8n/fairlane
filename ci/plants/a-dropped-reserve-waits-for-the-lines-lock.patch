@@ -1,15 +1,15 @@
 diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
-index 033706d..c0b38f7 100644
+index 1bb2e51..9a68c14 100644
 --- a/fairlane/src/reserves/mod.rs
 +++ b/fairlane/src/reserves/mod.rs
-@@ -258,10 +258,6 @@ impl Reserves {
+@@ -366,10 +366,6 @@ impl Reserves {
      if !matches!(wait, Wait::Waiting(_)) {
        return Left::nothing();
      }
 -    // The seal first: where it reads set, the close has settled what this place held.
--    if self.sealed_in_line(remaining, wait).is_some() {
+-    if self.sealed_in_line(grants, wait).is_some() {
 -      return Left::nothing();
 -    }
      let (stored, granted) = {
+       counters::hit(Event::ReserveLineLock);
        let mut line = lock(&self.line);
-       let Wait::Waiting(key) = mem::replace(wait, Wait::Done) else {

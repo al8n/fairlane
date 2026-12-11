@@ -82,28 +82,37 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The store-buffering pair of a wait, and nothing else.
+/// The store-buffering pairs of a wait, and nothing else. There are three such pairs.
 ///
-/// A receiver going to sleep counts itself on a lane (a read-modify-write of the lane's count) and
-/// then reads the lane's tail. A commit moves the tail (a read-modify-write) and then reads the
-/// count. No wakeup is lost if one side's read observes the other side's write. A chain (a receive
-/// that took items and left some) reads the count at the same point as a commit, after it took an
-/// item that a commit published, so it observes every receiver that the commit observed.
+/// - **A receive that waits.** A receiver going to sleep counts itself on a lane (a
+///   read-modify-write of the lane's count) and then reads the lane's tail. A commit moves the tail
+///   (a read-modify-write) and then reads the count. A chain (a receive that took items and left
+///   some) reads the count at the same point as a commit, after it took an item that a commit
+///   published, so it observes every receiver that the commit observed.
+/// - **A reserve that waits,** in two pairs. A reserve joining its lane's line counts its place (a
+///   read-modify-write of `in_line`) and then reads the lane's grant word and its `received`. A
+///   receive moves `received` (a read-modify-write of the head, or a store of `taken`) and then
+///   reads `in_line`. A unit given back with no item moves the grant word (a read-modify-write)
+///   and then, where that step read neither `WAITING` nor `SEALED`, reads `in_line`.
+///
+/// In each pair no wakeup is lost if one side's read observes the other side's write; and in a
+/// reserve's two, no reserve begins to wait beside a unit that no call in progress still owes it.
 ///
 /// - **In production** this rests on `SeqCst` accesses on both sides: every modification of a
-///   count and of a tail is a `SeqCst` read-modify-write, and both reads are `SeqCst` loads.
-///   Rust's atomics follow C++20's model, whose [atomics.order] puts every `SeqCst` operation in
-///   one total order `S` consistent with each thread's program order, and lets a `SeqCst` load of
-///   an object whose modifications are all `SeqCst` read only the last of them before it in `S`.
-///   Of the two reads, the later in `S` follows the other side's write in `S`, and so reads it.
-/// - **Under loom** this function is `fence(SeqCst)` at exactly the pair's two points: after the
-///   receiver counts itself, and before a commit or a chain reads the count. loom 0.7 models
-///   `SeqCst` accesses as `AcqRel` (its README, "Unsupported features"), under which both reads
-///   may miss, a false alarm; it does model `SeqCst` fences. C++20 [atomics.fences] gives the same
-///   guarantee from the fences: for a write A sequenced before a `SeqCst` fence X, and a `SeqCst`
-///   fence Y sequenced before a read B of the same object, where X precedes Y in `S`, B observes A
-///   or a later write. Whichever of the two fences comes first in `S`, the other side's read
-///   observes this side's write.
+///   count, of a tail, of a head, of `taken` and of a grant word is `SeqCst`, and both reads are
+///   `SeqCst` loads. Rust's atomics follow C++20's model, whose [atomics.order] puts every
+///   `SeqCst` operation in one total order `S` consistent with each thread's program order, and
+///   lets a `SeqCst` load of an object whose modifications are all `SeqCst` read only the last of
+///   them before it in `S`. Of the two reads, the later in `S` follows the other side's write in
+///   `S`, and so reads it.
+/// - **Under loom** this function is `fence(SeqCst)` at exactly each pair's two points: on each
+///   side, after that side's write and before its read. loom 0.7 models `SeqCst` accesses as
+///   `AcqRel` (its README, "Unsupported features"), under which both reads may miss, a false
+///   alarm; it does model `SeqCst` fences. C++20 [atomics.fences] gives the same guarantee
+///   from the fences: for a write A sequenced before a `SeqCst` fence X, and a `SeqCst` fence Y
+///   sequenced before a read B of the same object, where X precedes Y in `S`, B observes A or a
+///   later write. Whichever of the two fences comes first in `S`, the other side's read observes
+///   this side's write.
 ///
 /// Outside loom it compiles to nothing. No other ordering argument in the crate rests on it.
 #[inline(always)]

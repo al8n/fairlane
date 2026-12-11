@@ -20,7 +20,7 @@ fairlane-derive = { version = "0.1", path = "fairlane-derive" }
 [workspace.lints.rust]
 rust_2018_idioms = "warn"
 single_use_lifetimes = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)', 'cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)', 'cfg(loom)', 'cfg(fairlane_counters)'] }
 
 [profile.bench]
 opt-level = 3

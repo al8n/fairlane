@@ -1,0 +1,25 @@
+diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
+index 01b5ddb..4abd89f 100644
+--- a/fairlane/src/channel/mod.rs
++++ b/fairlane/src/channel/mod.rs
+@@ -923,7 +923,10 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+             // Notified by a close, which left its wake owed in the place: the place stays, with
+             // that wake, for the closing call's dispatch, and the future lets go of its key.
+             State::Notified | State::Closed => {
+-              *key = None;
++              let place = key.take().expect("the future is in line");
++              let (_, stored) = closers.remove(place);
++              drop(closers);
++              wakes.discard(stored);
+               break Poll::Ready(());
+             }
+           },
+@@ -948,7 +951,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+         match closers.state(&place) {
+           State::Queued => closers.remove(place).1,
+           // Notified by a close: the key goes, and the place, with its wake, stays.
+-          State::Notified | State::Closed => None,
++          State::Notified | State::Closed => closers.remove(place).1,
+         }
+       };
+       let mut wakes = Wakes::new();

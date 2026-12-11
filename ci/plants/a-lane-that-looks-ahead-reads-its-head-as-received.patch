@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
+index 13b5aa1..121e1dd 100644
+--- a/fairlane/src/channel/mod.rs
++++ b/fairlane/src/channel/mod.rs
+@@ -209,11 +209,7 @@ impl<T, S: Copy> LaneState<T, S> {
+   /// the head and nothing else: the item keeps its room until it is taken.
+   #[inline]
+   pub(crate) fn received(&self) -> u64 {
+-    if self.lookahead {
+-      self.taken.load(Ordering::SeqCst)
+-    } else {
+-      self.ring.received()
+-    }
++    self.ring.received()
+   }
+ 
+   /// The take, with its three refusals: sealed, a reserve in line, full. A refusal by `WAITING`

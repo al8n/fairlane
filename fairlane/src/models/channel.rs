@@ -25,6 +25,11 @@ fn channel(capacity: usize) -> (Sender<u8>, Receiver<u8>) {
   bounded(NonZeroUsize::new(capacity).unwrap()).unwrap()
 }
 
+/// A channel whose one lane has spent its positions, from the start.
+fn spent(capacity: usize) -> (Sender<u8>, Receiver<u8>) {
+  crate::channel::bounded_from(NonZeroUsize::new(capacity).unwrap(), crate::ring::LAST + 1).unwrap()
+}
+
 /// Polls `future` once, with a waker that does nothing: it joins its line, and a later
 /// `block_on` polls it again.
 fn poll_once<F: core::future::Future + Unpin>(future: &mut F) -> Poll<F::Output> {
@@ -633,8 +638,7 @@ fn mc11_a_channel_read_ended_reads_closed() {
 #[test]
 fn mc12_a_spent_lane_read_ended_grants_no_reserve() {
   model(|| {
-    let (tx, rx) = channel(2);
-    tx.shared().lane_at(0).ring.skip_to(crate::ring::LAST + 1);
+    let (tx, rx) = spent(2);
     let sender = {
       let tx = tx.clone();
       thread::spawn(move || {
@@ -674,8 +678,7 @@ fn mc12_a_spent_lane_read_ended_grants_no_reserve() {
 #[test]
 fn mc13_a_spent_lane_wakes_the_reserve_in_its_line() {
   model_with_branches(20_000, || {
-    let (tx, rx) = channel(2);
-    tx.shared().lane_at(0).ring.skip_to(crate::ring::LAST + 1);
+    let (tx, rx) = spent(2);
     let first = block_on(tx.reserve_owned(Single)).unwrap();
     let second = block_on(tx.reserve_owned(Single)).unwrap();
     let flag = std::sync::Arc::new(Flag(AtomicBool::new(false)));
@@ -924,5 +927,749 @@ fn md3_a_receive_that_gave_up_gives_its_notice_to_the_other() {
       "the item was not received exactly once"
     );
     drop((tx, rx));
+  });
+}
+
+/// A fresh flag, and a waker that sets it.
+fn flagged() -> (std::sync::Arc<Flag>, Waker) {
+  let flag = std::sync::Arc::new(Flag(AtomicBool::new(false)));
+  let waker = Waker::from(flag.clone());
+  (flag, waker)
+}
+
+/// Polls `future` once, with `waker`.
+fn poll_with<F: core::future::Future + Unpin>(future: &mut F, waker: &Waker) -> Poll<F::Output> {
+  Pin::new(future).poll(&mut Context::from_waker(waker))
+}
+
+// The room's models: the grant word, the reserve line, and the receives that give room back. Each
+// keeps a receiver on the main thread, or has its receiving actor hand its receiver back, until
+// the main thread has judged: the last receiver's drop closes the channel, and takes back every
+// grant not taken up.
+
+/// A pop and a reserve about to wait. Capacity 1, one item queued. W, an owned reserve, is polled
+/// once under a flag; R receives. W's join counts its place before it looks, and the pop loads
+/// that count after it moves the head: where W's look missed the pop, the pop reads W's place, and
+/// its pass grants W and wakes it.
+#[test]
+fn mr1_a_pop_and_a_reserve_about_to_wait() {
+  model(|| {
+    let (tx, rx) = channel(1);
+    tx.try_send(Single, 0).unwrap();
+    let (flag, waker) = flagged();
+    let waiter = {
+      let waker = waker.clone();
+      let mut reserve = tx.reserve_owned(Single);
+      thread::spawn(move || {
+        let polled = poll_with(&mut reserve, &waker).map_ok(drop);
+        (polled, reserve)
+      })
+    };
+    let receiver = thread::spawn(move || {
+      let took = matches!(rx.try_recv(), Ok(Some(_)));
+      (took, rx)
+    });
+    let (took, rx) = receiver.join().unwrap();
+    let (polled, mut reserve) = waiter.join().unwrap();
+    assert!(took, "the receive took the item");
+    if polled.is_pending() {
+      assert!(
+        flag.0.load(SeqCst),
+        "a reserve sleeps beside a free unit, and nobody woke it"
+      );
+      assert!(
+        matches!(poll_with(&mut reserve, &waker), Poll::Ready(Ok(_))),
+        "a reserve woken for its unit did not hold it"
+      );
+    }
+    drop((reserve, rx, tx));
+  });
+}
+
+/// A dropped permit and a reserve about to wait. Capacity 1, the lane's one unit held by an owned
+/// permit. W is polled once under a flag; D drops the permit. A unit given back before W's look is
+/// in the word it loads; one given back between that load and the step that sets `WAITING` fails
+/// that step, and the look runs again; one given back after it reads `WAITING`, and its pass grants
+/// W and wakes it.
+#[test]
+fn mr6_a_dropped_permit_and_a_reserve_about_to_wait() {
+  model(|| {
+    let (tx, rx) = channel(1);
+    let permit = block_on(tx.reserve_owned(Single)).unwrap();
+    let (flag, waker) = flagged();
+    let waiter = {
+      let waker = waker.clone();
+      let mut reserve = tx.reserve_owned(Single);
+      thread::spawn(move || {
+        let polled = poll_with(&mut reserve, &waker).map_ok(drop);
+        (polled, reserve)
+      })
+    };
+    let dropper = thread::spawn(move || drop(permit));
+    dropper.join().unwrap();
+    let (polled, mut reserve) = waiter.join().unwrap();
+    if polled.is_pending() {
+      assert!(
+        flag.0.load(SeqCst),
+        "a reserve sleeps beside a free unit, and nobody woke it"
+      );
+      assert!(
+        matches!(poll_with(&mut reserve, &waker), Poll::Ready(Ok(_))),
+        "a reserve woken for its unit did not hold it"
+      );
+    }
+    drop((reserve, rx, tx));
+  });
+}
+
+/// A take and its give-back beside a reserve about to wait. Capacity 2, two items queued. J, an
+/// owned reserve, is polled once; R takes a batch of two; S calls `try_reserve`, and drops the
+/// permit unsent where it took one. S's take spends room that R's batch made, and its give-back
+/// leaves the word as J's look may have read it, so J's step that sets `WAITING` can succeed after
+/// both: two units free, and one place queued. The give-back reads the flag clear, then loads the
+/// count of places queued; where J's look missed it, that load reads J's place, and its pass
+/// grants J before S returns. So where S held a permit and J's poll answered `Pending`, a
+/// `try_reserve` made once J and S have returned takes a unit, whether or not R has run its own
+/// pass. It is made before R is joined, and judged after the joins.
+#[test]
+fn mr8_a_take_and_its_give_back_beside_a_reserve_about_to_wait() {
+  model(|| {
+    let (tx, rx) = channel(2);
+    tx.try_send(Single, 0).unwrap();
+    tx.try_send(Single, 1).unwrap();
+    let mut reserve = tx.reserve_owned(Single);
+    let joiner = thread::spawn(move || {
+      let polled = poll_once(&mut reserve);
+      (polled, reserve)
+    });
+    let receiver = thread::spawn(move || {
+      let mut batch = Vec::new();
+      let took = rx.try_recv_many(&mut batch, 2);
+      (took, rx)
+    });
+    let sender = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        let held = tx.try_reserve(Single).map(drop).is_ok();
+        (held, tx)
+      })
+    };
+    let (polled, reserve) = joiner.join().unwrap();
+    let (held, s_tx) = sender.join().unwrap();
+    // Before R is joined, while its own pass may be owed still.
+    let after = (held && polled.is_pending()).then(|| tx.try_reserve(Single).map(drop));
+    let (took, rx) = receiver.join().unwrap();
+    assert_eq!(took, Ok(2), "the batch took both items");
+    if let Some(after) = after {
+      assert_eq!(
+        after,
+        Ok(()),
+        "a try_reserve answered `Full` beside a unit that no reserve in line was owed"
+      );
+    }
+    drop((polled, reserve, rx, s_tx, tx));
+  });
+}
+
+/// A `try_reserve` after two receives. Capacity 2, two items queued. A receives twice, then calls
+/// `try_reserve` and drops the permit at once; B, an owned reserve, is polled once by hand. Each of
+/// A's receives runs its pass before it returns, so where B counted its place before a receive's
+/// load, that pass grants B and clears `WAITING`; and where B counted it after both, B's look comes
+/// after both pops, sees the room, and sets no flag. So no flag stands when A calls `try_reserve`,
+/// and three units out are fewer than four. Nothing of B is judged: the models of a pop and of a
+/// dropped permit judge a reserve that sleeps.
+#[test]
+fn mr5_a_try_reserve_after_two_receives() {
+  model(|| {
+    let (tx, rx) = channel(2);
+    tx.try_send(Single, 0).unwrap();
+    tx.try_send(Single, 1).unwrap();
+    let mut reserve = tx.reserve_owned(Single);
+    let a = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        let first = matches!(rx.try_recv(), Ok(Some(_)));
+        let second = matches!(rx.try_recv(), Ok(Some(_)));
+        let reserved = tx.try_reserve(Single).map(drop);
+        (first && second, reserved, rx, tx)
+      })
+    };
+    let b = thread::spawn(move || {
+      let polled = poll_once(&mut reserve).map_ok(drop);
+      (polled, reserve)
+    });
+    let (took, reserved, rx, a_tx) = a.join().unwrap();
+    let (_, reserve) = b.join().unwrap();
+    assert!(took, "both receives took an item");
+    assert_eq!(
+      reserved,
+      Ok(()),
+      "a try_reserve after two receives answered `Full`"
+    );
+    drop((reserve, rx, a_tx, tx));
+  });
+}
+
+/// A batch of two grants two reserves in line. Capacity 2, two items queued; A and then B are
+/// polled once, each under a flag of its own, and both wait. R takes a batch of two; T calls
+/// `try_reserve`, and drops the permit at once. Before R's pass `WAITING` refuses T, and after it
+/// four units are out of a lane whose `received + capacity` is four. One pass grants A and B: A's
+/// waker is taken out, B's wake is left owed, and R delivers both.
+#[test]
+fn mr2_a_run_grants_two_reserves_in_line() {
+  model(|| {
+    let (tx, rx) = channel(2);
+    tx.try_send(Single, 0).unwrap();
+    tx.try_send(Single, 1).unwrap();
+    let (a_flag, a_waker) = flagged();
+    let (b_flag, b_waker) = flagged();
+    let mut a = tx.reserve_owned(Single);
+    let mut b = tx.reserve_owned(Single);
+    assert!(poll_with(&mut a, &a_waker).is_pending());
+    assert!(poll_with(&mut b, &b_waker).is_pending());
+    let receiver = thread::spawn(move || {
+      let mut batch = Vec::new();
+      let took = rx.try_recv_many(&mut batch, 2);
+      (took, rx)
+    });
+    let taker = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        let taken = tx.try_reserve(Single).map(drop);
+        (taken, tx)
+      })
+    };
+    let (took, rx) = receiver.join().unwrap();
+    let (taken, t_tx) = taker.join().unwrap();
+    assert_eq!(took, Ok(2), "the batch took both items");
+    assert_eq!(
+      taken,
+      Err(TryReserveError::Full),
+      "a reserve that never waited passed a reserve in line"
+    );
+    assert!(
+      a_flag.0.load(SeqCst) && b_flag.0.load(SeqCst),
+      "a reserve was granted, and nobody woke it"
+    );
+    assert!(
+      matches!(poll_with(&mut a, &a_waker), Poll::Ready(Ok(_))),
+      "the older reserve did not hold its unit"
+    );
+    assert!(
+      matches!(poll_with(&mut b, &b_waker), Poll::Ready(Ok(_))),
+      "the newer reserve did not hold its unit"
+    );
+    drop((a, b, rx, t_tx, tx));
+  });
+}
+
+/// A join behind a line grants nobody. The setup and R are those of the batch that grants two
+/// reserves; J is an owned reserve polled once under a flag. J finds `WAITING` set, or no room once
+/// A and B are granted: it waits in every schedule, and grants nobody. R's pass grants A and B, in
+/// line order. With A's permit dropped, the unit goes to J.
+#[test]
+fn mr7_a_join_behind_a_line_grants_nobody() {
+  model(|| {
+    let (tx, rx) = channel(2);
+    tx.try_send(Single, 0).unwrap();
+    tx.try_send(Single, 1).unwrap();
+    let (a_flag, a_waker) = flagged();
+    let (b_flag, b_waker) = flagged();
+    let mut a = tx.reserve_owned(Single);
+    let mut b = tx.reserve_owned(Single);
+    assert!(poll_with(&mut a, &a_waker).is_pending());
+    assert!(poll_with(&mut b, &b_waker).is_pending());
+    let (j_flag, j_waker) = flagged();
+    let receiver = thread::spawn(move || {
+      let mut batch = Vec::new();
+      let took = rx.try_recv_many(&mut batch, 2);
+      (took, rx)
+    });
+    let joiner = {
+      let waker = j_waker.clone();
+      let mut reserve = tx.reserve_owned(Single);
+      thread::spawn(move || {
+        let polled = poll_with(&mut reserve, &waker).map_ok(drop);
+        (polled, reserve)
+      })
+    };
+    let (took, rx) = receiver.join().unwrap();
+    let (polled, mut j) = joiner.join().unwrap();
+    assert_eq!(took, Ok(2), "the batch took both items");
+    assert!(
+      a_flag.0.load(SeqCst) && b_flag.0.load(SeqCst),
+      "a reserve in line was granted, and nobody woke it"
+    );
+    let Poll::Ready(Ok(a_permit)) = poll_with(&mut a, &a_waker) else {
+      panic!("the older reserve did not hold its unit");
+    };
+    let Poll::Ready(Ok(b_permit)) = poll_with(&mut b, &b_waker) else {
+      panic!("the newer reserve did not hold its unit");
+    };
+    assert!(
+      polled.is_pending(),
+      "a reserve that joined behind others was granted before them"
+    );
+    assert!(
+      poll_with(&mut j, &j_waker).is_pending(),
+      "a reserve behind a full lane was granted"
+    );
+    drop(a_permit);
+    assert!(
+      j_flag.0.load(SeqCst),
+      "a unit given back went to nobody, with a reserve in line"
+    );
+    assert!(
+      matches!(poll_with(&mut j, &j_waker), Poll::Ready(Ok(_))),
+      "a reserve woken for its unit did not hold it"
+    );
+    drop((b_permit, j, a, b, rx, tx));
+  });
+}
+
+/// Two takers and a popper, through a stale limit. Capacity 1, one item queued, and a flag
+/// `popped` that P sets once it has received. T1 and T2 each read the flag, then take a unit,
+/// which they keep. A taker that read the flag set has seen the pop, so its load of `received`
+/// reads 1, and its limit is 2: it takes where the word still reads one unit out, and is refused
+/// only where the other taker's unit is in the word.
+#[test]
+fn mr3_two_takers_and_a_popper_through_a_stale_limit() {
+  use crate::permit::Unit;
+
+  model(|| {
+    let (tx, rx) = channel(1);
+    tx.try_send(Single, 0).unwrap();
+    let popped = Arc::new(AtomicBool::new(false));
+    let popper = {
+      let popped = popped.clone();
+      thread::spawn(move || {
+        let _ = rx.try_recv();
+        // Stored after the pop: a taker that reads it set has seen the pop.
+        popped.store(true, SeqCst);
+        rx
+      })
+    };
+    let taker = |tx: Sender<u8>, popped: Arc<AtomicBool>| {
+      thread::spawn(move || {
+        let saw = popped.load(SeqCst);
+        let unit = Unit::try_take(&tx, 0, Single).ok();
+        (saw, unit, tx)
+      })
+    };
+    let first = taker(tx.clone(), popped.clone());
+    let second = taker(tx.clone(), popped);
+    let rx = popper.join().unwrap();
+    let (first_saw, first_unit, first_tx) = first.join().unwrap();
+    let (second_saw, second_unit, second_tx) = second.join().unwrap();
+    assert!(
+      first_unit.is_none() || second_unit.is_none(),
+      "a lane of capacity 1 held two units"
+    );
+    if first_saw || second_saw {
+      assert!(
+        first_unit.is_some() || second_unit.is_some(),
+        "`Full` was answered of a lane that had room throughout the call"
+      );
+    }
+    drop((first_unit, second_unit, first_tx, second_tx, rx, tx));
+  });
+}
+
+/// A granted reserve leaves beside a pass. Capacity 1, one item queued; A and then B wait, each
+/// under a flag of its own. R receives; D drops A's future. D leaves A queued, and R's pass grants
+/// B; or R's pass grants A, and D's leave passes A's unit on to B and clears `WAITING`, B being the
+/// last in line. B is woken by the pass, or by the waker the leave answered.
+#[test]
+fn mr4_a_granted_reserve_leaves_beside_a_pass() {
+  model(|| {
+    let (tx, rx) = channel(1);
+    tx.try_send(Single, 0).unwrap();
+    let (_, a_waker) = flagged();
+    let (b_flag, b_waker) = flagged();
+    let mut a = tx.reserve_owned(Single);
+    let mut b = tx.reserve_owned(Single);
+    assert!(poll_with(&mut a, &a_waker).is_pending());
+    assert!(poll_with(&mut b, &b_waker).is_pending());
+    let receiver = thread::spawn(move || {
+      let _ = rx.try_recv();
+      rx
+    });
+    let dropper = thread::spawn(move || drop(a));
+    let rx = receiver.join().unwrap();
+    dropper.join().unwrap();
+    assert!(
+      b_flag.0.load(SeqCst),
+      "the unit of a reserve that left went to nobody"
+    );
+    let Poll::Ready(Ok(permit)) = poll_with(&mut b, &b_waker) else {
+      panic!("a reserve woken for its unit did not hold it");
+    };
+    assert_eq!(
+      tx.try_reserve(Single).map(drop),
+      Err(TryReserveError::Full),
+      "a unit was passed on, and freed as well"
+    );
+    drop(permit);
+    assert_eq!(
+      tx.try_reserve(Single).map(drop),
+      Ok(()),
+      "the lane lost its unit"
+    );
+    drop((b, rx, tx));
+  });
+}
+
+/// A close and a pass settle each grant once. Capacity 1, one item queued; A waits, under a flag.
+/// R receives; C closes. The pass and the seal each hold the line's lock. The pass first: A is
+/// granted, and the seal closes its place and takes its unit back. The seal first: A's place is
+/// closed, and the pass finds nobody queued.
+#[test]
+fn mc14_a_close_and_a_pass_settle_each_grant_once() {
+  model(|| {
+    let (tx, rx) = channel(1);
+    tx.try_send(Single, 0).unwrap();
+    let (flag, waker) = flagged();
+    let mut a = tx.reserve_owned(Single);
+    assert!(poll_with(&mut a, &waker).is_pending());
+    let receiver = thread::spawn(move || {
+      let _ = rx.try_recv();
+      rx
+    });
+    let closer = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        tx.close();
+        tx
+      })
+    };
+    let rx = receiver.join().unwrap();
+    let c_tx = closer.join().unwrap();
+    assert!(
+      flag.0.load(SeqCst),
+      "a reserve waits in a closed lane, and nobody woke it"
+    );
+    assert!(
+      matches!(poll_with(&mut a, &waker), Poll::Ready(Err(Closed(_)))),
+      "a reserve of a closed lane was granted"
+    );
+    let snapshot = tx.snapshot();
+    assert_eq!(
+      (
+        snapshot.remaining(Single),
+        snapshot.reserved(Single),
+        snapshot.senders_waiting(Single)
+      ),
+      (1, 0, 0),
+      "a grant not taken up was settled twice, or not at all"
+    );
+    drop((a, rx, c_tx, tx));
+  });
+}
+
+/// A reserve about to join beside a close. Capacity 1, one item queued; W, an owned reserve, is
+/// polled once under a flag; C closes. A close before W's hold of the line's lock is read there,
+/// under the lock, and W joins nothing; one after it closes W's place and wakes it.
+#[test]
+fn mc15_a_reserve_about_to_join_beside_a_close() {
+  model(|| {
+    let (tx, rx) = channel(1);
+    tx.try_send(Single, 0).unwrap();
+    let (flag, waker) = flagged();
+    let waiter = {
+      let waker = waker.clone();
+      let mut reserve = tx.reserve_owned(Single);
+      thread::spawn(move || {
+        let polled = poll_with(&mut reserve, &waker).map_ok(drop);
+        (polled, reserve)
+      })
+    };
+    let closer = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        tx.close();
+        tx
+      })
+    };
+    let (polled, mut reserve) = waiter.join().unwrap();
+    let c_tx = closer.join().unwrap();
+    match polled {
+      Poll::Ready(Err(Closed(_))) => {}
+      Poll::Pending => {
+        assert!(
+          flag.0.load(SeqCst),
+          "a reserve waits in a closed lane, and nobody woke it"
+        );
+        assert!(
+          matches!(poll_with(&mut reserve, &waker), Poll::Ready(Err(Closed(_)))),
+          "a reserve woken by its lane's close did not read `Closed`"
+        );
+      }
+      Poll::Ready(Ok(())) => panic!("a reserve of a full lane was granted"),
+    }
+    drop((reserve, c_tx, rx, tx));
+  });
+}
+
+/// A `closed()` future polled again, and one dropped, between the close's notice and its
+/// delivery. Capacity 2: two items queued, whose destructors record, one each, whether A's flag
+/// and B's are set; and W, an owned reserve, waiting behind them under a flag of its own. P makes
+/// A and B of a sender of its own, and polls each once under its flag; then waits for W's flag;
+/// then polls A again and drops B. R drops the last receiver. Its close notifies every future in
+/// line and leaves each wake owed in its place; it wakes W before it delivers those wakes, and
+/// drops the items last. So P's poll and P's drop come after the notice, as those of a task that a
+/// reserve of the same close woke, and race the delivery: each leaves the place, and the wake owed
+/// in it, to R. Where A or B joined the line, its flag is set when its item is dropped.
+///
+/// P's wait yields, a switch that counts no preemption. Its bound on branches is `md1`'s: two
+/// futures in the closers' line and a reserve in its own, and one close that delivers to all
+/// three.
+#[test]
+fn mc16_a_closed_future_leaves_the_wake_its_close_owes_it() {
+  model_with_branches(20_000, || {
+    let (tx, rx) = bounded::<Witness>(NonZeroUsize::new(2).unwrap()).unwrap();
+    let (a_flag, a_waker) = flagged();
+    let (b_flag, b_waker) = flagged();
+    let saw_a = Arc::new(AtomicBool::new(false));
+    let saw_b = Arc::new(AtomicBool::new(false));
+    let a_item = Witness {
+      flag: a_flag,
+      saw: saw_a.clone(),
+    };
+    let b_item = Witness {
+      flag: b_flag,
+      saw: saw_b.clone(),
+    };
+    tx.try_send(Single, a_item).unwrap();
+    tx.try_send(Single, b_item).unwrap();
+    let (w_flag, w_waker) = flagged();
+    let mut reserve = tx.reserve_owned(Single);
+    assert!(poll_with(&mut reserve, &w_waker).is_pending());
+    let poller = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        let (a_joined, b_joined, answered) = {
+          let mut a = tx.closed();
+          let mut b = tx.closed();
+          let a_joined = poll_with(&mut a, &a_waker).is_pending();
+          let b_joined = poll_with(&mut b, &b_waker).is_pending();
+          while !w_flag.0.load(SeqCst) {
+            thread::yield_now();
+          }
+          let answered = poll_with(&mut a, &a_waker).is_ready();
+          drop(b);
+          (a_joined, b_joined, answered)
+        };
+        (a_joined, b_joined, answered, tx)
+      })
+    };
+    let receiver = thread::spawn(move || drop(rx));
+    let (a_joined, b_joined, answered, p_tx) = poller.join().unwrap();
+    receiver.join().unwrap();
+    assert!(
+      answered,
+      "a `closed()` future of a closed channel did not answer"
+    );
+    assert!(
+      !a_joined || saw_a.load(SeqCst),
+      "a close's wake was dropped by the future it was owed to"
+    );
+    assert!(
+      !b_joined || saw_b.load(SeqCst),
+      "a close's wake was dropped by the future it was owed to"
+    );
+    drop((reserve, p_tx, tx));
+  });
+}
+
+/// A receive polled again, and one dropped, between a close's notice and its delivery. Capacity
+/// 1, its one unit held in an owned permit: the lane is empty, and has no room. W, an owned
+/// reserve, waits in the reserve line under a flag of its own. P takes the receiver, and polls A
+/// and B, two receives, once each under a flag of its own: both join the arrivals line. Then it
+/// waits for W's flag, and polls A again and drops B. C waits for P's two polls, and closes. Its
+/// close notifies every receive in line and leaves each wake owed in its place, and it wakes W
+/// before it delivers those wakes. So P's poll and P's drop come after the notice, as those of a
+/// task that a reserve of the same close woke, and race the delivery: each leaves the line, and
+/// leaves its place, with the wake owed in it, to C. Both flags are set by the time C's close
+/// returns.
+///
+/// P's wait and C's each yield, a switch that counts no preemption. Its bound on branches is
+/// `md1`'s, as `mc16`'s is: two receives in the arrivals line and a reserve in its own, and one
+/// close that delivers to all three.
+#[test]
+fn mc17_a_receive_leaves_the_wake_its_close_owes_it() {
+  model_with_branches(20_000, || {
+    let (tx, rx) = channel(1);
+    let permit = block_on(tx.reserve_owned(Single)).unwrap();
+    let (a_flag, a_waker) = flagged();
+    let (b_flag, b_waker) = flagged();
+    let (w_flag, w_waker) = flagged();
+    let mut reserve = tx.reserve_owned(Single);
+    assert!(poll_with(&mut reserve, &w_waker).is_pending());
+    let polled = Arc::new(AtomicBool::new(false));
+    let poller = {
+      let polled = polled.clone();
+      thread::spawn(move || {
+        let (a_joined, b_joined, ended) = {
+          let mut a = rx.recv();
+          let mut b = rx.recv();
+          let a_joined = poll_with(&mut a, &a_waker).is_pending();
+          let b_joined = poll_with(&mut b, &b_waker).is_pending();
+          polled.store(true, SeqCst);
+          while !w_flag.0.load(SeqCst) {
+            thread::yield_now();
+          }
+          let ended = matches!(poll_with(&mut a, &a_waker), Poll::Ready(Err(Ended(_))));
+          drop(b);
+          (a_joined, b_joined, ended)
+        };
+        (a_joined, b_joined, ended, rx)
+      })
+    };
+    let closer = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        while !polled.load(SeqCst) {
+          thread::yield_now();
+        }
+        tx.close();
+        (a_flag.0.load(SeqCst), b_flag.0.load(SeqCst), tx)
+      })
+    };
+    let (a_joined, b_joined, ended, rx) = poller.join().unwrap();
+    let (saw_a, saw_b, c_tx) = closer.join().unwrap();
+    assert!(
+      a_joined && b_joined,
+      "a receive of an open, empty lane did not wait"
+    );
+    assert!(
+      ended,
+      "a receive of a closed, empty lane did not read `Ended`"
+    );
+    assert!(
+      saw_a,
+      "a close's wake was dropped by the receive it was owed to"
+    );
+    assert!(
+      saw_b,
+      "a close's wake was dropped by the receive it was owed to"
+    );
+    drop((reserve, permit, rx, c_tx, tx));
+  });
+}
+
+/// An item whose destructor records whether a flag was set when it ran.
+struct Witness {
+  flag: std::sync::Arc<Flag>,
+  saw: Arc<AtomicBool>,
+}
+
+impl Drop for Witness {
+  fn drop(&mut self) {
+    self.saw.store(self.flag.0.load(SeqCst), SeqCst);
+  }
+}
+
+/// A waker that yields the thread it runs on when it is woken: under loom, a switch to another
+/// thread that counts no preemption.
+struct Yields;
+
+impl std::task::Wake for Yields {
+  fn wake(self: std::sync::Arc<Self>) {
+    thread::yield_now();
+  }
+}
+
+/// A give-back beside the last receiver's close. Capacity 3: one item queued, whose destructor
+/// records whether C's flag is set, and two units held in owned permits; reserves A, B and C, each
+/// polled once, wait in that order, C under a flag. P drops one permit; R drops the other, then the
+/// last receiver, which the room's other models keep: its close is what this one judges.
+///
+/// Where both units are back before P's pass, that pass grants A and B: it takes A's waker out, and
+/// leaves B's wake owed. R's drop then seals the lane, which closes C's place and leaves its wake
+/// owed in the same line. From the seal on, every wake owed there is R's to deliver: P's dispatch
+/// reads the seal under the line's lock before it takes a chunk, and stops. So R wakes C before it
+/// drops the item. The units go back on two threads because a give-back runs its own pass before it
+/// returns: on one thread, no pass would find two units back.
+///
+/// A's and B's wakers yield the thread they run on, as a waker may. Under loom a yield is a switch
+/// that counts no preemption, so P's two pauses, after A's wake before its dispatch and after B's
+/// wake before C's, cost none, and the history fits the bound.
+#[test]
+fn mr9_a_give_back_beside_the_last_receivers_close() {
+  model(|| {
+    let (tx, rx) = bounded::<Witness>(NonZeroUsize::new(3).unwrap()).unwrap();
+    let (c_flag, c_waker) = flagged();
+    let saw = Arc::new(AtomicBool::new(false));
+    let item = Witness {
+      flag: c_flag,
+      saw: saw.clone(),
+    };
+    tx.try_send(Single, item).unwrap();
+    let first = block_on(tx.reserve_owned(Single)).unwrap();
+    let second = block_on(tx.reserve_owned(Single)).unwrap();
+    let yields = Waker::from(std::sync::Arc::new(Yields));
+    let mut a = tx.reserve_owned(Single);
+    let mut b = tx.reserve_owned(Single);
+    let mut c = tx.reserve_owned(Single);
+    assert!(poll_with(&mut a, &yields).is_pending());
+    assert!(poll_with(&mut b, &yields).is_pending());
+    assert!(poll_with(&mut c, &c_waker).is_pending());
+    let dropper = thread::spawn(move || drop(first));
+    let receiver = thread::spawn(move || {
+      drop(second);
+      drop(rx);
+    });
+    dropper.join().unwrap();
+    receiver.join().unwrap();
+    assert!(
+      saw.load(SeqCst),
+      "a close's wake ran after the destructor of an item it dropped"
+    );
+    drop((a, b, c, tx));
+  });
+}
+
+/// A reserve polled again beside the last receiver's close. Capacity 1: one item queued, whose
+/// destructor records whether W's flag is set; W, an owned reserve, waits behind it under that
+/// flag. P polls W again, with the same waker; R drops the last receiver, which seals the lane,
+/// closes W's place and leaves its wake owed there. Where P reads the seal clear and takes the
+/// line's lock after the seal, it finds W's place closed, and leaves the place, and the wake owed
+/// in it, to R. So in every schedule R wakes W before it drops the item, and W is counted as
+/// waiting until P's poll ends its wait, and once.
+///
+/// A reserve dropped in P's place is no law here: one dropped before the seal leaves with its
+/// place and its waker, and nobody owes it a wake, so no reading after the fact tells it from a
+/// drop that read the seal clear and found its place closed. The reserves' unit laws stand that
+/// drop beside a close by hand.
+#[test]
+fn mr10_a_reserve_polled_again_beside_the_last_receivers_close() {
+  model(|| {
+    let (tx, rx) = bounded::<Witness>(NonZeroUsize::MIN).unwrap();
+    let (flag, waker) = flagged();
+    let saw = Arc::new(AtomicBool::new(false));
+    let item = Witness {
+      flag,
+      saw: saw.clone(),
+    };
+    tx.try_send(Single, item).unwrap();
+    let mut reserve = tx.reserve_owned(Single);
+    assert!(poll_with(&mut reserve, &waker).is_pending());
+    let poller = thread::spawn(move || {
+      let polled = poll_with(&mut reserve, &waker).map_ok(drop);
+      (polled, reserve)
+    });
+    let receiver = thread::spawn(move || drop(rx));
+    let (polled, reserve) = poller.join().unwrap();
+    receiver.join().unwrap();
+    assert!(
+      saw.load(SeqCst),
+      "a close's wake was dropped by the reserve it was owed to"
+    );
+    assert_eq!(
+      tx.snapshot().senders_waiting(Single),
+      usize::from(polled.is_pending()),
+      "a reserve whose place was closed is counted as waiting, or counted out twice"
+    );
+    drop((reserve, tx));
   });
 }

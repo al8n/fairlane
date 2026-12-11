@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/grants/mod.rs b/fairlane/src/grants/mod.rs
+index 455c1af..2833dc6 100644
+--- a/fairlane/src/grants/mod.rs
++++ b/fairlane/src/grants/mod.rs
+@@ -103,7 +103,7 @@ pub(crate) const fn take(word: u64, limit: u64) -> Result<u64, Refusal> {
+ #[inline]
+ pub(crate) const fn grant(word: u64, last: bool) -> u64 {
+   let next = word + UNIT;
+-  if last { emptied(next) } else { next }
++  next
+ }
+ 
+ /// The word with `WAITING` set.

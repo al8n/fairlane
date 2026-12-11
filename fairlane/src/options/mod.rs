@@ -139,8 +139,18 @@ impl<L: Lane> Options<L> {
   }
 }
 
-/// The largest capacity a lane can have: its remaining capacity shares one word with two flags.
-pub(crate) const MAX_CAPACITY: usize = usize::MAX >> 2;
+/// The largest capacity a lane can have: the smaller of 2^61 − 1 and `usize::MAX`.
+///
+/// The units out of a lane are counted in one word beside two flags, in 62 bits, and that count is
+/// at most the lane's positions plus its capacity. A lane's positions stay below 2^61, so its
+/// capacity does too, and the two together fit. It is computed in `u64`, so that it compiles where
+/// `usize` is 32 bits: there it is `usize::MAX`, and the ring's layout refuses what cannot be
+/// allocated.
+pub(crate) const MAX_CAPACITY: usize = if usize::BITS < 64 {
+  usize::MAX
+} else {
+  ((1_u64 << 61) - 1) as usize
+};
 
 /// Options no channel can be made from, refused by name. Each payload is the index of the first
 /// lane at fault.

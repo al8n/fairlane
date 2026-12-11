@@ -451,9 +451,10 @@ fn ms1_received_never_goes_backward() {
 }
 
 /// A chain for lane B against a take that moves B's only item into the lookahead and leaves it
-/// there, taking lane A's instead; the take runs no chain of its own, as a take that unwinds out
-/// of its policy does not. The chain reads B where no item is in transit, so it never finds B
-/// empty while the item is between the ring and the lookahead, and it wakes B's waiting receiver.
+/// there, taking lane A's instead. The take is called alone, and runs no chain of its own, as a
+/// `try_` door whose policy panics before its first item runs none. The chain reads B where no
+/// item is in transit, so it never finds B empty while the item is between the ring and the
+/// lookahead, and it wakes B's waiting receiver.
 #[test]
 fn ma8_a_chain_sees_an_item_moving_into_the_lookahead() {
   use std::sync::atomic::{AtomicBool as Flag, Ordering};
@@ -479,8 +480,12 @@ fn ma8_a_chain_sees_an_item_moving_into_the_lookahead() {
       let tx = tx.clone();
       thread::spawn(move || {
         let mut slot = None;
-        tx.shared()
-          .take(&Quota::up_to(1), &mut slot, &mut crate::wake::Staged::new());
+        tx.shared().take(
+          &Quota::up_to(1),
+          &mut slot,
+          &mut crate::receiver::Granted::new(tx.shared()),
+          &mut false,
+        );
         assert_eq!(slot.map(|received| received.lane()), Some(Three::A));
         tx
       })

@@ -42,6 +42,7 @@ mod std_driver {
   use std::{sync::Arc, task::Wake, thread};
 
   use super::Deadline;
+  use crate::counters::{self, Event};
 
   /// The blocking calls' waker. On some targets (Windows 7's keyed events, the pthread parker) an
   /// unpark waits for the parked thread to reach its wait. That thread holds no channel lock on
@@ -51,10 +52,12 @@ mod std_driver {
 
   impl Wake for Unparker {
     fn wake(self: Arc<Self>) {
+      counters::hit(Event::UnparkerWake);
       self.0.unpark();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
+      counters::hit(Event::UnparkerWake);
       self.0.unpark();
     }
   }
@@ -68,6 +71,7 @@ mod std_driver {
       if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
         return output;
       }
+      counters::hit(Event::ThreadPark);
       thread::park();
     }
   }
@@ -88,7 +92,9 @@ mod std_driver {
       if let Poll::Ready(output) = Pin::new(&mut *future).poll(&mut cx) {
         return Some(output);
       }
-      thread::park_timeout(deadline.left()?);
+      let left = deadline.left()?;
+      counters::hit(Event::ThreadPark);
+      thread::park_timeout(left);
     }
   }
 }

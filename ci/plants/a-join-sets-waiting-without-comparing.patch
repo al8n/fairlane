@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/grants/mod.rs b/fairlane/src/grants/mod.rs
+index e21e728..ef80704 100644
+--- a/fairlane/src/grants/mod.rs
++++ b/fairlane/src/grants/mod.rs
+@@ -286,10 +286,8 @@ impl Grants {
+   pub(crate) fn wait(&self, read: u64) -> bool {
+     // `SeqCst` on success: `WAITING` is set in the step that reads the word unchanged. On failure
+     // the word is not used: the look loads it again, so the failure ordering could be weaker.
+-    self
+-      .word
+-      .compare_exchange(read, waiting(read), Ordering::SeqCst, Ordering::SeqCst)
+-      .is_ok()
++    self.word.fetch_or(WAITING, Ordering::SeqCst);
++    true
+   }
+ 
+   /// Clears `WAITING`: the step of a leave, or of a grant passed on, that empties the line. The

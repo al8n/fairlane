@@ -1,15 +1,20 @@
-//! Several lanes, batches, and the wait of an urgent item behind a saturated lane.
+//! Several lanes, what the default policy costs by part, an express lane beside a plain one,
+//! batches (also drained from a deep lane), and the wait of an urgent item behind a saturated lane.
 //! No law asserts a time: these inform a release and gate nothing.
 
 use std::{
+  hint::black_box,
   num::NonZeroUsize,
   sync::mpsc,
   thread,
   time::{Duration, Instant},
 };
 
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use fairlane::{Lane, LaneOptions, Options, Quota, Receiver, Sender, Single, Strict};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use fairlane::{
+  Clock, DEFAULT_MAX_WAIT, Elapsed, FirstOf, Lane, LaneOptions, Moment, Options, PassLimit, Quota,
+  Receiver, Sender, Single, Strict,
+};
 
 const ITEMS: u64 = 100_000;
 const CAPACITY: usize = 1024;
@@ -25,6 +30,16 @@ enum Three {
   High,
   Mid,
   Low,
+}
+
+/// A clock that always reads zero: the default policy's two rules without a clock to read.
+#[derive(Debug, Clone, Copy)]
+struct ConstClock;
+
+impl Clock for ConstClock {
+  fn now(&self) -> Moment {
+    Moment::from_nanos(0)
+  }
 }
 
 fn capacity() -> NonZeroUsize {
@@ -108,6 +123,86 @@ fn s5(c: &mut Criterion) {
   group.finish();
 }
 
+/// Three lanes, every lane saturated, at 4:1 and 1:1, under four policies: `Strict`, `PassLimit`,
+/// the default's two rules over a clock that reads zero, and the default itself. It splits the
+/// default policy's cost into its parts.
+fn s9(c: &mut Criterion) {
+  let mut group = c.benchmark_group("s9_policy_split");
+  group.throughput(Throughput::Elements(ITEMS));
+  let lanes = [Three::High, Three::Mid, Three::Low];
+  for (senders, receivers) in [(4, 1), (1, 1)] {
+    let shape = format!("{senders}:{receivers}");
+    group.bench_with_input(BenchmarkId::new("strict", &shape), &(), |b, ()| {
+      b.iter(|| {
+        let halves = fairlane::channel_with::<u64, Three, _>(options(), Strict).unwrap();
+        saturate(halves, senders, receivers, &lanes);
+      })
+    });
+    group.bench_with_input(BenchmarkId::new("passlimit", &shape), &(), |b, ()| {
+      b.iter(|| {
+        let policy = PassLimit::<Three>::default();
+        let halves = fairlane::channel_with::<u64, Three, _>(options(), policy).unwrap();
+        saturate(halves, senders, receivers, &lanes);
+      })
+    });
+    group.bench_with_input(
+      BenchmarkId::new("default-constclock", &shape),
+      &(),
+      |b, ()| {
+        b.iter(|| {
+          let policy = FirstOf::new(
+            PassLimit::<Three>::default(),
+            Elapsed::<Three, ConstClock>::with_clock(DEFAULT_MAX_WAIT, ConstClock),
+          );
+          let halves = fairlane::channel_with::<u64, Three, _>(options(), policy).unwrap();
+          saturate(halves, senders, receivers, &lanes);
+        })
+      },
+    );
+    group.bench_with_input(BenchmarkId::new("default", &shape), &(), |b, ()| {
+      b.iter(|| {
+        let halves = fairlane::channel::<u64, Three>(options()).unwrap();
+        saturate(halves, senders, receivers, &lanes);
+      })
+    });
+  }
+  group.finish();
+}
+
+/// Two lanes, the first express and the second plain, with the senders sending to the plain lane
+/// alone, at 1:1 and 4:1, under the default policy and `Strict`. It shows what a lone plain lane
+/// pays under the default policy.
+fn s10(c: &mut Criterion) {
+  let mut group = c.benchmark_group("s10_express_and_one");
+  group.throughput(Throughput::Elements(ITEMS));
+  let two_lanes = || {
+    Options::from_fn(|lane| {
+      let options = LaneOptions::new(capacity());
+      if lane == Two::High {
+        options.with_express(true)
+      } else {
+        options
+      }
+    })
+  };
+  for (senders, receivers) in [(1, 1), (4, 1)] {
+    let shape = format!("{senders}:{receivers}");
+    group.bench_with_input(BenchmarkId::new("default", &shape), &(), |b, ()| {
+      b.iter(|| {
+        let halves = fairlane::channel::<u64, Two>(two_lanes()).unwrap();
+        saturate(halves, senders, receivers, &[Two::Low]);
+      })
+    });
+    group.bench_with_input(BenchmarkId::new("strict", &shape), &(), |b, ()| {
+      b.iter(|| {
+        let halves = fairlane::channel_with::<u64, Two, _>(two_lanes(), Strict).unwrap();
+        saturate(halves, senders, receivers, &[Two::Low]);
+      })
+    });
+  }
+  group.finish();
+}
+
 /// One sender thread sends `ITEMS`; this thread takes them in batches of up to `batch`, or one at
 /// a time where `batch` is 1.
 fn batches(batch: usize) {
@@ -137,6 +232,48 @@ fn s6(c: &mut Criterion) {
   group.throughput(Throughput::Elements(ITEMS));
   group.bench_function("recv_many_32", |b| b.iter(|| batches(32)));
   group.bench_function("recv", |b| b.iter(|| batches(1)));
+  group.finish();
+}
+
+/// One thread, one lane of `CAPACITY` filled with `try_send`, then drained: with `try_recv_many`
+/// at a quota of 32, clearing its `Vec` between calls, and with `try_recv`. Only the drain is
+/// timed, and its halves are returned so that their drop is not. It shows a batch's own cost where
+/// its lane is deep.
+fn s11(c: &mut Criterion) {
+  let mut group = c.benchmark_group("s11_fill_then_drain");
+  group.throughput(Throughput::Elements(CAPACITY as u64));
+  let filled = || {
+    let (tx, rx) = fairlane::bounded::<u64>(capacity()).unwrap();
+    for item in 0..CAPACITY as u64 {
+      tx.try_send(Single, item).unwrap();
+    }
+    (tx, rx)
+  };
+  group.bench_function("recv_many_32", |b| {
+    b.iter_batched(
+      filled,
+      |(tx, rx)| {
+        let mut into = Vec::with_capacity(32);
+        while matches!(rx.try_recv_many(&mut into, Quota::up_to(32)), Ok(taken) if taken > 0) {
+          into.clear();
+        }
+        (tx, rx)
+      },
+      BatchSize::SmallInput,
+    )
+  });
+  group.bench_function("recv", |b| {
+    b.iter_batched(
+      filled,
+      |(tx, rx)| {
+        while let Ok(Some(received)) = rx.try_recv() {
+          black_box(received.into_item());
+        }
+        (tx, rx)
+      },
+      BatchSize::SmallInput,
+    )
+  });
   group.finish();
 }
 
@@ -272,5 +409,5 @@ fn s8(c: &mut Criterion) {
   group.finish();
 }
 
-criterion_group!(benches, s5, s6, s8);
+criterion_group!(benches, s5, s6, s8, s9, s10, s11);
 criterion_main!(benches);

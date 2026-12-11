@@ -1,17 +1,17 @@
 diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
-index 9f32fd2..a8a2e90 100644
+index 8e6463e..86403c9 100644
 --- a/fairlane/src/channel/mod.rs
 +++ b/fairlane/src/channel/mod.rs
-@@ -428,11 +428,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+@@ -429,10 +429,9 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
    /// push, with the item still its own.
    #[inline]
    pub(crate) fn stamp(&self, index: usize) -> Option<Y::Stamp> {
--    self
--      .lane_at(index)
--      .ring
--      .takes_stamp()
--      .then(|| self.policy.stamp())
+-    self.lane_at(index).ring.takes_stamp().then(|| {
+-      counters::hit(Event::StampSome);
+-      self.policy.stamp()
+-    })
 +    let _ = index;
++    counters::hit(Event::StampSome);
 +    Some(self.policy.stamp())
    }
  

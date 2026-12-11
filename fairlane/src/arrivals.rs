@@ -21,10 +21,20 @@
 //! - **A notified receive that is dropped** gives its notice again in its lane, by the same rule.
 //!   One that woke and goes on to take spends it: the receive that takes the items wakes the next
 //!   receive where items are left (the chain), by the same rule.
+//! - **A wake that a close leaves owed is the closing call's to deliver.** A close notifies every
+//!   receive in line, and leaves each wake owed in its place, for its delivery once every state
+//!   change of the close is done. A receive polled or dropped before that delivery reaches it
+//!   leaves the line, and is counted out, but leaves its place, with the wake owed in it, where it
+//!   is: freed, the place would take the wake with it, and the receive would drop it unwoken. The
+//!   delivery takes the wake out, runs it, and frees the place. Every call that delivers here
+//!   closed this line, a close or a send that found its lane's positions spent, so only a closing
+//!   call takes a wake a close owes out of its place: it runs before that close returns, or on the
+//!   thread of a concurrent close whose delivery took it out first.
 
 use core::task::Waker;
 
 use crate::{
+  counters::{self, Event},
   sync::{Arc, AtomicUsize, Mutex, Ordering, lock, pair_fence},
   waiters::{self, Key, State, Waiters},
   wake::Wakes,
@@ -79,6 +89,7 @@ impl Arrivals {
 
   /// Takes the line's lock once, at the channel's construction: no later call is its first use.
   pub(crate) fn warm(&self) {
+    counters::hit(Event::ArrivalsLineLock);
     drop(lock(&self.line));
   }
 
@@ -86,6 +97,7 @@ impl Arrivals {
   /// receive, and counts itself. The receive looks again after this.
   pub(crate) fn listen(&self, waker: Waker, receive: Arc<Receive>) -> Key {
     let key = {
+      counters::hit(Event::ArrivalsLineLock);
       let mut line = lock(&self.line);
       line.make_room();
       let key = line.insert(waker, receive);
@@ -102,6 +114,7 @@ impl Arrivals {
     let mut fresh: Option<Waker> = None;
     loop {
       {
+        counters::hit(Event::ArrivalsLineLock);
         let mut line = lock(&self.line);
         match line.state(key) {
           State::Queued => {
@@ -133,10 +146,15 @@ impl Arrivals {
   /// Leaves the line, and answers the waker its place held, to be dropped by the caller once the
   /// receive has left every line. A notice the receive held is its identity's, given again by its
   /// leave ([`Receive::leave`]), not by this line.
+  ///
+  /// A place whose wake a close left owed is not freed here, and answers no waker: the place
+  /// stays, with that wake, for the closing call's [`dispatch`](Self::dispatch), which frees it
+  /// once the wake is out ([`Waiters::leave`]). The receive is counted out all the same, once.
   #[must_use = "the stored waker is to be dropped after the lock"]
   pub(crate) fn leave(&self, key: Key) -> Option<Waker> {
+    counters::hit(Event::ArrivalsLineLock);
     let mut line = lock(&self.line);
-    let (_, stored) = line.remove(key);
+    let stored = line.leave(key);
     self.count.fetch_sub(1, Ordering::SeqCst);
     stored
   }
@@ -150,6 +168,8 @@ impl Arrivals {
     if self.count.load(Ordering::SeqCst) == 0 {
       return None;
     }
+    counters::hit(Event::ArrivalsLineLock);
+    counters::hit(Event::ArrivalsNotifyLocked);
     let mut line = lock(&self.line);
     let mut at = line.first_queued();
     while let Some(index) = at {
@@ -169,12 +189,15 @@ impl Arrivals {
   /// Notifies every waiting receiver, at a close, each wake owed, for
   /// [`dispatch`](Self::dispatch) once every state change of the close is done.
   pub(crate) fn close(&self) {
+    counters::hit(Event::ArrivalsLineLock);
     lock(&self.line).notify_all();
   }
 
-  /// Wakes the receivers a close left owed, a chunk at a time, each chunk after the lock.
+  /// Wakes the receivers a close left owed, a chunk at a time, each chunk after the lock, and
+  /// frees the place of each that left before its wake was taken out. Only a call that closed this
+  /// line delivers here: a close, or a send that found the lane's positions spent.
   pub(crate) fn dispatch(&self, wakes: &mut Wakes) {
-    waiters::dispatch(&self.line, wakes);
+    waiters::dispatch(&self.line, Some(Event::ArrivalsLineLock), wakes);
   }
 
   /// Receivers counted as waiting.

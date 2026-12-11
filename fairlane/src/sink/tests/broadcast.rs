@@ -590,6 +590,8 @@ fn a_sink_names_no_raw_door_of_the_channel() {
     "poll_reserve",
     "leave_reserve",
     ".release(",
+    ".release_and_wake(",
+    ".release_into(",
     ".commit(",
     "land(",
     "dispatch_lane(",

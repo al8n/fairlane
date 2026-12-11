@@ -1,0 +1,19 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index 1bb2e51..0ac31af 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -216,14 +216,6 @@ impl Reserves {
+     }
+     counters::hit(Event::ReserveLineLock);
+     let mut line = lock(&self.line);
+-    // The seal again, under the lock. A seal takes this lock, so none can come later in this hold.
+-    // A place that went into a line already sealed would be closed by nobody, and woken by nobody.
+-    if let Some(sealed) = grants.sealed() {
+-      self.check(&line);
+-      drop(line);
+-      spare.keep(Some(fresh));
+-      return done(wait, Err(sealed));
+-    }
+     // The place goes in, room first, and its key into the future at once, before anything that
+     // follows.
+     line.make_room();

@@ -1,13 +1,14 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..d5a4605 100644
+index e6ac80c..3325fb2 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1165,13 +1165,7 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Record<T, L, Y> {
+@@ -1199,14 +1199,7 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Record<T, L, Y> {
        staged.keep(gone.granted);
        left = gone.stored;
      }
 -    let stored = match self.listed.take() {
 -      Some(key) => {
+-        counters::hit(Event::BroadcastLock);
 -        let (_, stored) = lock(&self.shared.subscribers).waiting.remove(key);
 -        stored
 -      }
