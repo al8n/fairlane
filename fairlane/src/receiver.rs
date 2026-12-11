@@ -464,10 +464,12 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   ///   granted waker that blocks for a while delays only the wakes staged after it in that take,
   ///   and leaves no receiver asleep.
   /// - **On an unwind out of a take** that had taken an item, or of a receive that had spent its
-  ///   notifications, the receive's guard runs it, still before the granted wakers. The choice
-  ///   lock may be poisoned then, by a policy that panicked under it, and is read through, as
-  ///   every lock of the crate is ([`lock`]). A waker's panic there is disposed of, never raised
-  ///   over the unwind.
+  ///   notifications, the receive's guard runs it, still before the granted wakers. A receive in
+  ///   its lines whose take had taken an item leaves them first as a return does, the notification
+  ///   it held spent: one passed on beside the chain would wake a second receiver for an item the
+  ///   chain wakes one for. The choice lock may be poisoned then, by a policy that panicked under
+  ///   it, and is read through, as every lock of the crate is ([`lock`]). A waker's panic there is
+  ///   disposed of, never raised over the unwind.
   pub(crate) fn chain(&self, quota: &Quota<L>) {
     let count = lane_count::<L>();
     let waited =
@@ -530,9 +532,13 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
 /// reserves the take's passes granted: so an unwind keeps a return's order, the leave, then the
 /// chain, then those wakers.
 ///
-/// - **The places the receive holds** are left as a dropped receive leaves them, each notification
-///   passed on to the next receiver in its line. A notification held across the unwind would hold
-///   its lane's line for as long as the future is kept, and wake nobody.
+/// - **Where its take had taken no item,** the places the receive holds are left as a dropped
+///   receive leaves them, the notification it holds passed on to the next receiver in its lane's
+///   line. A notification held across the unwind would hold that line for as long as the future is
+///   kept, and wake nobody.
+/// - **Where its take had taken an item,** they are left as a return leaves them, the notification
+///   spent. The chain then wakes a receiver of each lane where items are left, as on a return; a
+///   notification passed on as well would wake a second receiver for one item.
 /// - **Where the receive spent its notifications,** or its take had taken an item, and the take
 ///   then unwound, the chain runs, once: the receivers it would have woken by taking, or that its
 ///   return would have woken for the items it left, are woken still.
@@ -556,7 +562,10 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Unwind<'_, T, L, Y> {
       return;
     }
     let mut wakes = Wakes::new();
-    self.arrival.leave(self.shared, false, &mut wakes);
+    // The notification is spent where the take had taken an item, as a return spends it: the
+    // chain below wakes a receiver of each lane where items are left, and the notification passed
+    // on as well would wake a second receiver for one item.
+    self.arrival.leave(self.shared, self.taken, &mut wakes);
     wakes.finish();
     if self.spent || self.taken {
       self.shared.chain(self.quota);
@@ -1379,10 +1388,12 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Receiver<T, L, Y> {
 ///   future the moment it exists, so that a panic on a later lane, a waker clone's or a line's that
 ///   cannot grow, leaves the earlier places to the poll's [`Unwind`].
 /// - **On waking** it leaves every line, spending its notifications, and takes.
-/// - **Wherever its poll unwinds,** the [`Unwind`] leaves every line the receive is in, passing its
-///   notifications on, and runs the chain where the receive had spent them, or its take had taken
-///   an item, and the take unwound; then the reserves the take granted are woken. A future polled
-///   again after joins every line afresh, before it can wait.
+/// - **Wherever its poll unwinds,** the [`Unwind`] leaves every line the receive is in: as a return
+///   leaves them where its take had taken an item, its notification spent, and else as a dropped
+///   receive does, its notification passed on. It runs the chain where the receive had spent its
+///   notifications, or its take had taken an item, and the take unwound; then the reserves the
+///   take granted are woken. A future polled again after joins every line afresh, before it can
+///   wait.
 /// - **Dropped while it waits,** it leaves every line and gives again the notice it held. Every
 ///   line is left first, each under its own lock; then the wakers it let go run, each under its
 ///   own catch. So a waker that panics leaves no place behind, and the notice of a place left
