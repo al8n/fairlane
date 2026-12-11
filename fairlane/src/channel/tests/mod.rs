@@ -744,3 +744,59 @@ fn the_lanes_groups_share_no_line() {
     }
   }
 }
+
+/// Runs `commit` on another thread while the arrivals line of `tx`'s lane is held, and answers
+/// whether it returned while the lock was still held, within a watchdog of 5 seconds. The lock is
+/// let go before the answer, so that a commit that did wait for it ends, and the law that asks
+/// fails by its own assertion.
+fn commits_beside_the_held_line(tx: &Sender<u32>, commit: impl FnOnce() + Send + 'static) -> bool {
+  use std::time::{Duration, Instant};
+
+  let held = tx.shared().lane_at(0).arrivals.hold();
+  let committing = std::thread::spawn(commit);
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while !committing.is_finished() && Instant::now() < deadline {
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  let returned = committing.is_finished();
+  drop(held);
+  committing.join().unwrap();
+  returned
+}
+
+/// A commit beside a receive that holds its notice takes no lock: the notice took the receive's
+/// place out of the count of places queued. Capacity 2: a receive joins its line, and a first
+/// commit notifies it. A second commit, made while the line's lock is held, returns at once.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_commit_beside_a_receive_that_holds_its_notice_takes_no_lock() {
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut recv = rx.recv();
+  assert!(poll_with(&mut recv, &waker).is_pending());
+  tx.try_send(Single, 1).unwrap();
+  assert!(probe.take(), "the first commit notified the receive");
+  let other = tx.clone();
+  assert!(
+    commits_beside_the_held_line(&tx, move || other.try_send(Single, 2).unwrap()),
+    "a commit beside a receive that holds its notice waited for the line's lock"
+  );
+}
+
+/// A commit after a waiting receive left its line takes no lock: the leave stored the count of
+/// places queued again. A receive joins its line and is dropped; then a commit, made while the
+/// line's lock is held, returns at once.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_commit_after_a_waiting_receive_left_takes_no_lock() {
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let (_, waker) = Probe::new();
+  let mut recv = rx.recv();
+  assert!(poll_with(&mut recv, &waker).is_pending());
+  drop(recv);
+  let other = tx.clone();
+  assert!(
+    commits_beside_the_held_line(&tx, move || other.try_send(Single, 1).unwrap()),
+    "a commit after a waiting receive left waited for the line's lock"
+  );
+}

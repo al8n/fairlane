@@ -455,7 +455,11 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   ///   together show every item it holds: one moving from the ring into the lookahead cannot look
   ///   like neither. The lock is let go before any waker runs. A channel of one lane has no
   ///   lookahead, and its ring alone shows what it holds.
-  /// - **The lock is taken only where a receiver waits** on a lane the quota admits.
+  /// - **The lock is taken only where a place is queued** on a lane the quota admits: the line's
+  ///   count of the receives in it with no notice of that lane, read by the same read as a commit's
+  ///   ([`queued`](crate::arrivals::Arrivals::queued)). A receive that holds a lane's notice is
+  ///   awake, and chains after its own take. So a chain beside receives that all hold a notice
+  ///   takes no choice lock.
   /// - **Every lane's notification is made before any waker runs,** each then under its own
   ///   catch. A waker that panics leaves no other lane's receiver asleep. One that blocks for a
   ///   while, as an unpark may, delays the wakes after it without losing them: their notifications
@@ -472,8 +476,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   ///   disposed of, never raised over the unwind.
   pub(crate) fn chain(&self, quota: &Quota<L>) {
     let count = lane_count::<L>();
-    let waited =
-      |index: usize| quota.admits_at(index) && self.lane_at(index).arrivals.waiting() != 0;
+    let waited = |index: usize| quota.admits_at(index) && self.lane_at(index).arrivals.queued();
     if !(0..count).any(waited) {
       return;
     }
