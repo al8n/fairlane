@@ -1652,6 +1652,8 @@ impl<L: Lane> Arrival<L> {
   /// just found nothing: it joins its lines first, and then looks again, in them. Entered in its
   /// lines, it looks first. Where it finds itself notified and nothing to take, it leaves its lines
   /// with its notices spent, takes once in no line, and joins again where that take finds nothing.
+  /// A poll that joined, and whose look again found nothing, answers `Pending` with no read of its
+  /// places: the wake of any notice given since is on its way to the waker it stored.
   fn wait<T, Y: Policy<L>>(
     &mut self,
     shared: &Shared<T, L, Y>,
@@ -1674,14 +1676,27 @@ impl<L: Lane> Arrival<L> {
       taken: false,
       armed: true,
     };
+    // Whether this poll joined the lines.
+    let mut joined = false;
     let polled = loop {
       if !unwind.arrival.asleep {
         unwind.arrival.sleep(shared, quota, cx.waker());
+        joined = true;
       }
       // The look again, in its lines.
       if let Some(answer) = unwind.look(collector, &mut granted, &mut wakes) {
         break answer;
       }
+      // The poll that joined answers `Pending` here, with no read of its places, and takes no
+      // lock for it. The join stored a clone of this poll's own waker in each place. A notice given
+      // since took that waker out of its place, and wakes it once the notifier has let its lock go,
+      // as a close's delivery does: so this task is polled again, and that poll finds its place
+      // notified. Reading the places here would learn only what that wake already carries.
+      if joined {
+        break Poll::Pending;
+      }
+      // A later poll reads its places under their locks: to learn of a notice, and to put a new
+      // waker in where the task's waker has changed.
       if !unwind.arrival.woken(shared, cx.waker(), &mut wakes) {
         break Poll::Pending;
       }

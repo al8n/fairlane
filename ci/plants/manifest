@@ -206,3 +206,5 @@ a-spare-makes-its-wakes-where-it-keeps-nothing.patch channel::tests::contracts::
 a-notice-leaves-the-count-as-it-was.patch channel::tests::a_commit_beside_a_receive_that_holds_its_notice_takes_no_lock
 a-leave-leaves-the-count-as-it-was.patch channel::tests::a_commit_after_a_waiting_receive_left_takes_no_lock
 the-chain-reads-no-receive-in-line.patch channel::tests::lanes::a_granted_waker_that_blocks_holds_back_no_chain
+a-receive-in-line-answers-pending-without-reading-its-place.patch channel::tests::a_notified_receive_that_finds_nothing_waits_in_line_again
+a-receive-in-line-answers-pending-without-reading-its-place.patch channel::tests::a_receive_polled_again_under_another_waker_is_woken_by_it

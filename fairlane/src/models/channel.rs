@@ -396,6 +396,60 @@ fn ma11_a_commit_and_a_receive_about_to_sleep() {
   });
 }
 
+/// A notified receive whose item another receiver takes. Capacity 1. R and S as `ma11`'s; T tries
+/// to receive once. The main thread joins S and T before R polls again. Where T takes the item
+/// after S notified R, R's second poll finds its place notified and nothing to take: it leaves,
+/// takes once in no line, joins again, looks, and is `Pending`. Where T's try came before the
+/// commit, the case is `ma11`'s. So a poll that joins and answers with no lock is safe beside a
+/// second receiver: the item is received exactly once, and where T did not take it and R's first
+/// poll waited, R was woken for it.
+///
+/// Its bound on branches is `ma11`'s, with a third actor.
+#[test]
+fn ma12_a_notified_receive_whose_item_another_takes() {
+  model_with_branches(20_000, || {
+    let (tx, rx) = channel(1);
+    let settled = Arc::new(AtomicBool::new(false));
+    let receiver = {
+      let (rx, settled) = (rx.clone(), settled.clone());
+      thread::spawn(move || {
+        let (flag, waker) = flagged();
+        let mut recv = rx.recv();
+        if let Poll::Ready(received) = poll_with(&mut recv, &waker) {
+          return (received.is_ok(), false, false);
+        }
+        while !settled.load(SeqCst) {
+          thread::yield_now();
+        }
+        let woken = flag.0.load(SeqCst);
+        let took = matches!(poll_with(&mut recv, &waker), Poll::Ready(Ok(_)));
+        (false, woken, took)
+      })
+    };
+    let sender = {
+      let tx = tx.clone();
+      thread::spawn(move || tx.try_send(Single, 7).unwrap())
+    };
+    let taker = {
+      let rx = rx.clone();
+      thread::spawn(move || matches!(rx.try_recv(), Ok(Some(_))))
+    };
+    sender.join().unwrap();
+    let t_took = taker.join().unwrap();
+    settled.store(true, SeqCst);
+    let (first, woken, second) = receiver.join().unwrap();
+    assert_eq!(
+      usize::from(first) + usize::from(second) + usize::from(t_took),
+      1,
+      "the item was not received exactly once"
+    );
+    if !t_took && !first {
+      assert!(woken, "a receive sleeps beside an item, and nobody woke it");
+    }
+    drop((tx, rx));
+  });
+}
+
 /// `close()` against a parked receiver: it resolves `Ended`.
 #[test]
 fn mc1_a_close_ends_a_parked_receiver() {
