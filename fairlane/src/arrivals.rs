@@ -182,7 +182,7 @@ impl Arrivals {
 
   /// Wakes the receivers a close left owed, a chunk at a time, each chunk after the lock.
   pub(crate) fn dispatch(&self, wakes: &mut Wakes) {
-    waiters::dispatch(&self.line, wakes);
+    waiters::dispatch(&self.line, Some(Event::ArrivalsLineLock), wakes);
   }
 
   /// Receivers counted as waiting.

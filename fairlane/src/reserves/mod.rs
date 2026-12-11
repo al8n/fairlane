@@ -589,13 +589,13 @@ impl Reserves {
   /// call that left it owed delivers it, and delivers whatever else it finds owed there. A wake
   /// is delivered by the thread that took it from its waiter's place.
   pub(crate) fn dispatch(&self, wakes: &mut Wakes) {
-    waiters::dispatch(&self.line, wakes);
+    waiters::dispatch(&self.line, Some(Event::ReserveLineLock), wakes);
   }
 
   /// Takes out every wake owed in the line, a chunk at a time under the lock, and hands each waker
   /// to `each` after the lock: [`dispatch`](Self::dispatch), for a caller that wakes them later.
   pub(crate) fn take_owed(&self, each: impl FnMut(Waker)) {
-    waiters::drain_owed(&self.line, each);
+    waiters::drain_owed(&self.line, Some(Event::ReserveLineLock), each);
   }
 
   /// The check of the count, at each exit from the line's lock, in debug builds: `in_line` is the

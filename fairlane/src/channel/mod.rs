@@ -750,7 +750,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     }
     state.arrivals.dispatch(wakes);
     if shut.last {
-      waiters::dispatch(&self.closers, wakes);
+      waiters::dispatch(&self.closers, None, wakes);
     }
   }
 
@@ -833,7 +833,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       }
       state.arrivals.dispatch(wakes);
     }
-    waiters::dispatch(&self.closers, wakes);
+    waiters::dispatch(&self.closers, None, wakes);
   }
 
   /// Whether the channel is closed: every lane's ring is marked, by a close or by each lane

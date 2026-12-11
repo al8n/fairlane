@@ -220,7 +220,7 @@ fn a_notice_to_all_needs_no_memory_and_dispatch_wakes_every_chunk() {
     "a close allocates nothing"
   );
   let mut wakes = Wakes::new();
-  dispatch(&line, &mut wakes);
+  dispatch(&line, None, &mut wakes);
   wakes.finish();
   for (task, woken) in tasks.0.iter().enumerate() {
     assert_eq!(woken.0.load(SeqCst), 1, "task {task} is woken once");
