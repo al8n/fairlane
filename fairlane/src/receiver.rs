@@ -525,9 +525,10 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
 
 /// What a receive's poll owes the other receivers, should it unwind, wherever and whatever the
 /// panic: a destination or a waiter line that cannot grow, a `Lane` or policy method, a waker's
-/// clone. Dropped while armed, after the poll's own locks are let go, and before the poll's
-/// [`Granted`], which then wakes the reserves the take's passes granted: so an unwind keeps a
-/// return's order, the leave, then the chain, then those wakers.
+/// clone, or a waker's drop, raised once the poll has chosen to wait. Dropped while armed, after
+/// the poll's own locks are let go, and before the poll's [`Granted`], which then wakes the
+/// reserves the take's passes granted: so an unwind keeps a return's order, the leave, then the
+/// chain, then those wakers.
 ///
 /// - **The places the receive holds** are left as a dropped receive leaves them, each notification
 ///   passed on to the next receiver in its line. A notification held across the unwind would hold
@@ -1526,11 +1527,20 @@ impl<L: Lane> Arrival<L> {
       arrival.leave(shared, true, &mut wakes);
       unwind.spent = true;
     };
-    unwind.armed = false;
-    drop(unwind);
-    // After the receive has left its lines and chained.
-    granted.run();
-    wakes.finish();
+    if polled.is_ready() {
+      unwind.armed = false;
+      drop(unwind);
+      // After the receive has left its lines and chained.
+      granted.run();
+      wakes.finish();
+    } else {
+      // The receive waits in its lines: its guard stays armed until `wakes` has run. A waker the
+      // poll let go, as the one a new waker replaced, may have panicked in its drop, and that
+      // panic, raised here, leaves the lines as every unwind of a receive does. A take that found
+      // nothing granted nobody: `granted` holds nothing.
+      wakes.finish();
+      unwind.armed = false;
+    }
     polled
   }
 

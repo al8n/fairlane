@@ -474,6 +474,63 @@ fn a_receive_whose_take_unwinds_passes_its_notifications_on() {
   );
 }
 
+/// A waker whose drop panics while its switch is on, and never while its thread unwinds, where a
+/// second panic would abort the process. It is a `std::task::Wake`, so the drop that panics is its
+/// last clone's.
+struct DropPanics(StdArc<AtomicBool>);
+
+impl std::task::Wake for DropPanics {
+  fn wake(self: StdArc<Self>) {}
+}
+
+impl Drop for DropPanics {
+  fn drop(&mut self) {
+    if self.0.load(Ordering::SeqCst) && !std::thread::panicking() {
+      panic!("a waker's drop panics");
+    }
+  }
+}
+
+/// A receive polled again with a new waker, where the drop of the waker it replaced panics,
+/// leaves its line as that panic unwinds out of the poll, as every unwind of a receive does. Two
+/// receives wait on one lane, the first with a waker whose drop panics, which only its place
+/// holds. The first is polled again with another waker, and the caller catches the panic and
+/// keeps the future. A commit then wakes the second: the first holds no place to take the notice.
+#[test]
+fn a_receive_whose_replaced_waker_panics_leaves_its_line() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  let switch = StdArc::new(AtomicBool::new(false));
+  let mut first = rx.recv();
+  let panicky = std::task::Waker::from(StdArc::new(DropPanics(switch.clone())));
+  assert!(poll_with(&mut first, &panicky).is_pending());
+  drop(panicky);
+  let (second_probe, second_waker) = Probe::new();
+  let mut second = rx.recv();
+  assert!(poll_with(&mut second, &second_waker).is_pending());
+
+  let (_, other) = Probe::new();
+  switch.store(true, Ordering::SeqCst);
+  let unwound = catch_unwind(AssertUnwindSafe(|| poll_with(&mut first, &other)));
+  switch.store(false, Ordering::SeqCst);
+  assert!(
+    unwound.is_err(),
+    "the replaced waker's drop unwound out of the poll"
+  );
+  tx.try_send(Single, 1).unwrap();
+  assert!(
+    second_probe.take(),
+    "the receive that unwound kept its place, and took the notice that the second was owed"
+  );
+  assert!(matches!(
+    poll_with(&mut second, &second_waker),
+    Poll::Ready(Ok(_))
+  ));
+  assert!(
+    poll_with(&mut first, &other).is_pending(),
+    "the receive that unwound joins the line again"
+  );
+}
+
 /// A lane's raw room: its capacity less the units out, `granted − received`, read from the grant
 /// word and the lane's `received`, with no other reading beside them. A count driven below zero
 /// reads as no room.
