@@ -58,9 +58,9 @@
 //!   some takes out what it finds owed. From the seal on, every wake owed in the line is the
 //!   sealing call's. No pass grants after the seal and no join puts a place in, so nothing more is
 //!   left owed; and a call that did not seal reads the seal under the lock before each chunk it
-//!   takes, and stops there. So every wake owed at the seal reaches the sealing call, which
-//!   delivers it before it returns, and a chunk that another call took out before the seal holds
-//!   none of the close's: the seal leaves those owed in its own hold of the lock.
+//!   takes, and stops there. So no call but the sealing one delivers a wake owed at the seal, and
+//!   it delivers each before it returns; a chunk that another call took out before the seal holds
+//!   none of the close's, which the seal leaves owed in its own hold of the lock.
 //! - **No user code runs while a place or a grant has no owner.** A reserve's [`Key`] stays in its
 //!   future across every waker clone. It leaves it under the lock, in the step that frees its
 //!   place; or with no lock where the room reads sealed, and the place is then the closer's.
