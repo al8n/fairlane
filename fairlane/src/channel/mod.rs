@@ -864,6 +864,18 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
 
   /// Polls a `closed()` future, whose place in the closers' line is `key`: ready once the channel
   /// is closed, else in line with `waker`.
+  ///
+  /// **A place that a close has notified is not freed here.** The close left the place's wake
+  /// owed in it, and that wake is the closing call's to deliver: every call that runs `finish`
+  /// dispatches this line before it returns. The future lets go of its key and answers, and the
+  /// place stays, with the wake, until that dispatch takes the wake out and runs it. Freed here,
+  /// the place would take the wake with it, and the future would drop it unwoken. A place still in
+  /// line where every lane reads marked owes no wake yet, since no `finish` has notified it: it is
+  /// freed, and `finish` finds it gone.
+  ///
+  /// A place left so stays until the line goes. No future joins the line once the channel reads
+  /// closed, and each future holds one place at most, so the places left are those that the
+  /// close notified.
   pub(crate) fn poll_closed(&self, key: &mut Option<Key>, waker: &Waker) -> Poll<()> {
     if key.is_none() && self.is_closed() {
       return Poll::Ready(());
@@ -899,13 +911,19 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
                 break Poll::Pending;
               }
             }
-            // Notified by the close, or still in line where every lane is marked already and the
-            // close has not come to notify it: closed either way.
-            State::Queued | State::Notified | State::Closed => {
+            // Still in line where every lane is marked already, and no `finish` has come to
+            // notify it: closed, and owed no wake. The place goes, with the waker it held.
+            State::Queued => {
               let place = key.take().expect("the future is in line");
               let (_, stored) = closers.remove(place);
               drop(closers);
               wakes.discard(stored);
+              break Poll::Ready(());
+            }
+            // Notified by a close, which left its wake owed in the place: the place stays, with
+            // that wake, for the closing call's dispatch, and the future lets go of its key.
+            State::Notified | State::Closed => {
+              *key = None;
               break Poll::Ready(());
             }
           },
@@ -920,10 +938,19 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   }
 
   /// A `closed()` future dropped: it leaves the closers' line. A close wakes every future in line,
-  /// so there is no notification to pass on.
+  /// so there is no notification to pass on. A place that a close has notified stays, with the
+  /// wake owed in it, for the closing call's dispatch, as it does where the future is polled
+  /// ([`poll_closed`](Self::poll_closed)).
   pub(crate) fn leave_closed(&self, key: &mut Option<Key>) {
     if let Some(place) = key.take() {
-      let (_, stored) = lock(&self.closers).remove(place);
+      let stored = {
+        let mut closers = lock(&self.closers);
+        match closers.state(&place) {
+          State::Queued => closers.remove(place).1,
+          // Notified by a close: the key goes, and the place, with its wake, stays.
+          State::Notified | State::Closed => None,
+        }
+      };
       let mut wakes = Wakes::new();
       wakes.discard(stored);
       wakes.finish();

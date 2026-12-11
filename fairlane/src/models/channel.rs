@@ -1410,6 +1410,77 @@ fn mc15_a_reserve_about_to_join_beside_a_close() {
   });
 }
 
+/// A `closed()` future polled again, and one dropped, between the close's notice and its
+/// delivery. Capacity 2: two items queued, whose destructors record, one each, whether A's flag
+/// and B's are set; and W, an owned reserve, waiting behind them under a flag of its own. P makes
+/// A and B of a sender of its own, and polls each once under its flag; then waits for W's flag;
+/// then polls A again and drops B. R drops the last receiver. Its close notifies every future in
+/// line and leaves each wake owed in its place; it wakes W before it delivers those wakes, and
+/// drops the items last. So P's poll and P's drop come after the notice, as those of a task that a
+/// reserve of the same close woke, and race the delivery: each leaves the place, and the wake owed
+/// in it, to R. Where A or B joined the line, its flag is set when its item is dropped.
+///
+/// P's wait yields, a switch that counts no preemption. Its bound on branches is `md1`'s: two
+/// futures in the closers' line and a reserve in its own, and one close that delivers to all
+/// three.
+#[test]
+fn mc16_a_closed_future_leaves_the_wake_its_close_owes_it() {
+  model_with_branches(20_000, || {
+    let (tx, rx) = bounded::<Witness>(NonZeroUsize::new(2).unwrap()).unwrap();
+    let (a_flag, a_waker) = flagged();
+    let (b_flag, b_waker) = flagged();
+    let saw_a = Arc::new(AtomicBool::new(false));
+    let saw_b = Arc::new(AtomicBool::new(false));
+    let a_item = Witness {
+      flag: a_flag,
+      saw: saw_a.clone(),
+    };
+    let b_item = Witness {
+      flag: b_flag,
+      saw: saw_b.clone(),
+    };
+    tx.try_send(Single, a_item).unwrap();
+    tx.try_send(Single, b_item).unwrap();
+    let (w_flag, w_waker) = flagged();
+    let mut reserve = tx.reserve_owned(Single);
+    assert!(poll_with(&mut reserve, &w_waker).is_pending());
+    let poller = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        let (a_joined, b_joined, answered) = {
+          let mut a = tx.closed();
+          let mut b = tx.closed();
+          let a_joined = poll_with(&mut a, &a_waker).is_pending();
+          let b_joined = poll_with(&mut b, &b_waker).is_pending();
+          while !w_flag.0.load(SeqCst) {
+            thread::yield_now();
+          }
+          let answered = poll_with(&mut a, &a_waker).is_ready();
+          drop(b);
+          (a_joined, b_joined, answered)
+        };
+        (a_joined, b_joined, answered, tx)
+      })
+    };
+    let receiver = thread::spawn(move || drop(rx));
+    let (a_joined, b_joined, answered, p_tx) = poller.join().unwrap();
+    receiver.join().unwrap();
+    assert!(
+      answered,
+      "a `closed()` future of a closed channel did not answer"
+    );
+    assert!(
+      !a_joined || saw_a.load(SeqCst),
+      "a close's wake was dropped by the future it was owed to"
+    );
+    assert!(
+      !b_joined || saw_b.load(SeqCst),
+      "a close's wake was dropped by the future it was owed to"
+    );
+    drop((reserve, p_tx, tx));
+  });
+}
+
 /// An item whose destructor records whether a flag was set when it ran.
 struct Witness {
   flag: std::sync::Arc<Flag>,
