@@ -800,3 +800,60 @@ fn a_commit_after_a_waiting_receive_left_takes_no_lock() {
     "a commit after a waiting receive left waited for the line's lock"
   );
 }
+
+/// A notified receive that finds nothing waits in line again: a later poll reads its place, leaves,
+/// and joins again. Capacity 2: R is polled and joins; a commit notifies R; the test's own
+/// `try_recv` takes that item. R, polled again under the same waker, is `Pending`; a second commit
+/// wakes R's waker again, and R, polled, takes its item.
+#[test]
+fn a_notified_receive_that_finds_nothing_waits_in_line_again() {
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut recv = rx.recv();
+  assert!(poll_with(&mut recv, &waker).is_pending());
+  tx.try_send(Single, 1).unwrap();
+  assert!(probe.take(), "the commit notified R");
+  assert_eq!(
+    rx.try_recv().unwrap().map(|received| received.into_item()),
+    Some(1)
+  );
+  assert!(
+    poll_with(&mut recv, &waker).is_pending(),
+    "R finds nothing, and waits"
+  );
+  tx.try_send(Single, 2).unwrap();
+  assert!(
+    probe.take(),
+    "a notified receive that found nothing is not in line again: the second commit woke nobody"
+  );
+  assert!(matches!(
+    poll_with(&mut recv, &waker),
+    Poll::Ready(Ok(received)) if *received.item() == 2
+  ));
+}
+
+/// A receive polled again under another waker is woken by it: a later poll puts the new waker in
+/// its place. R is polled under a first waker and joins; polled again under a second, it is
+/// `Pending`; a commit wakes the second, and not the first.
+#[test]
+fn a_receive_polled_again_under_another_waker_is_woken_by_it() {
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let (first_probe, first_waker) = Probe::new();
+  let (second_probe, second_waker) = Probe::new();
+  let mut recv = rx.recv();
+  assert!(poll_with(&mut recv, &first_waker).is_pending());
+  assert!(poll_with(&mut recv, &second_waker).is_pending());
+  tx.try_send(Single, 1).unwrap();
+  assert!(
+    second_probe.take(),
+    "the commit did not wake the waker of the receive's last poll"
+  );
+  assert!(
+    !first_probe.take(),
+    "the commit woke a waker that the receive's last poll replaced"
+  );
+  assert!(matches!(
+    poll_with(&mut recv, &second_waker),
+    Poll::Ready(Ok(_))
+  ));
+}
