@@ -160,9 +160,25 @@ pub(crate) fn bounded_from<T>(
 /// **A lane's room is `granted − received`,** and each half lives on the side that moves it: the
 /// grant word on the sending side, and the ring's head, or `taken`, on the receiving side
 /// ([`received`](Self::received)). A send takes a unit from the word and pushes; a receive gives
-/// its room back by taking its item, and writes nothing the sending side writes. Each group of
-/// what moves together sits on a cache line of its own: the grant word with its cache, the ring's
-/// head and its tail, `taken`, the reserve line's counts, and the reserve line itself.
+/// its room back by taking its item, and writes nothing the sending side writes.
+///
+/// **Each group of what moves together sits on cache lines of its own,** ten for a lane, so that
+/// no write of one group moves another's line:
+///
+/// - the room's: the grant word and its cache of the lane's limit, written by the senders, and by
+///   the reserve line's holder for a grant, a flag or the seal;
+/// - the ring's three: its head, written by the receivers; its tail, by the senders; and its fixed
+///   fields, by nobody;
+/// - `taken`, written on a lane that looks ahead by the choice lock's holder and by the last
+///   receiver's drain;
+/// - the reserve line's counts, written by the line's slow paths: a receive loads them at each
+///   take;
+/// - the reserve line, its lock and its waiters, written under its lock;
+/// - the arrivals line's count of the receives that wait, written by the line's slow paths: a
+///   commit loads it at each item;
+/// - the arrivals line, its lock and its waiters, written under its lock;
+/// - the fixed fields, the capacity and the lookahead flag, written by nobody once the lane is
+///   built: a take that refreshes its cache of the limit reads the flag.
 pub(crate) struct LaneState<T, S> {
   pub(crate) ring: Ring<T, S>,
   /// The grant word and its cache of the lane's limit: the senders write it, and the reserve
@@ -170,15 +186,22 @@ pub(crate) struct LaneState<T, S> {
   grants: CachePadded<Grants>,
   reserves: Reserves,
   pub(crate) arrivals: Arrivals,
+  /// On a lane with a lookahead, every item taken out: the lane's `received`, stored by the holder
+  /// of the choice lock and by the last receiver's drain, `SeqCst`. On a lane without one, that is
+  /// the ring's head.
+  pub(crate) taken: CachePadded<AtomicU64>,
+  /// What the lane's construction fixed, on a line that no door writes.
+  pub(crate) fixed: CachePadded<Fixed>,
+}
+
+/// A lane's fields that nothing writes once the lane is built.
+pub(crate) struct Fixed {
+  /// The units of room the lane holds.
   pub(crate) capacity: usize,
   /// Whether the receiving side pops this lane's oldest item ahead, to read its stamp: a lane
   /// that is not express, of a channel of two lanes or more, under a policy whose stamp is not
   /// zero-sized.
   pub(crate) lookahead: bool,
-  /// On a lane with a lookahead, every item taken out: the lane's `received`, stored by the holder
-  /// of the choice lock and by the last receiver's drain, `SeqCst`. On a lane without one, that is
-  /// the ring's head.
-  pub(crate) taken: CachePadded<AtomicU64>,
 }
 
 impl<T, S> LaneState<T, S> {
@@ -228,7 +251,7 @@ impl<T, S: Copy> LaneState<T, S> {
   /// the head and nothing else: the item keeps its room until it is taken.
   #[inline]
   pub(crate) fn received(&self) -> u64 {
-    if self.lookahead {
+    if self.fixed.lookahead {
       self.taken.load(Ordering::SeqCst)
     } else {
       self.ring.received()
@@ -505,9 +528,11 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         grants: CachePadded::new(Grants::new(capacity(index))),
         reserves: Reserves::new(),
         arrivals: Arrivals::new(),
-        capacity: capacity(index),
-        lookahead: stamped(index) && size_of::<Y::Stamp>() != 0,
         taken: CachePadded::new(AtomicU64::new(0)),
+        fixed: CachePadded::new(Fixed {
+          capacity: capacity(index),
+          lookahead: stamped(index) && size_of::<Y::Stamp>() != 0,
+        }),
       });
     }
     let names = table(count, lane_at::<L>).ok_or(Malformed::Capacity(0))?;
@@ -971,19 +996,17 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       // Each derived from two readings, `received` first, so that a difference is never below
       // what it was at the later reading; clamped to what the lane can hold, with no arithmetic
       // that can wrap or panic. A word that a defect drove below zero reads as a full lane.
+      let capacity = state.fixed.capacity;
       let queued = usize::try_from(committed.saturating_sub(received))
         .unwrap_or(usize::MAX)
-        .min(state.capacity);
+        .min(capacity);
       let held = usize::try_from(granted(word).saturating_sub(received))
         .unwrap_or(usize::MAX)
-        .min(state.capacity);
-      let remaining = state.capacity - held;
+        .min(capacity);
+      let remaining = capacity - held;
       Reading {
         queued,
-        reserved: state
-          .capacity
-          .saturating_sub(remaining)
-          .saturating_sub(queued),
+        reserved: capacity.saturating_sub(remaining).saturating_sub(queued),
         remaining,
         senders_waiting: state.reserves.parked(),
         receivers_waiting: state.arrivals.waiting(),
@@ -1119,7 +1142,7 @@ impl<T, L: Lane, Y: Policy<L>> Leftovers<'_, T, L, Y> {
     }
     while let Some(state) = shared.lanes.get(self.ring) {
       if let Some(popped) = state.ring.pop() {
-        if state.lookahead {
+        if state.fixed.lookahead {
           // `SeqCst`, as every store of `taken`.
           state.taken.store(popped.ordinal + 1, Ordering::SeqCst);
         }

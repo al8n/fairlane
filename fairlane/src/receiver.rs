@@ -336,7 +336,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
           let state = self.lane_at(index);
           let ahead = &mut choice.ahead[index];
           let mut holds = ahead.is_some() || !state.ring.is_empty();
-          if holds && ahead.is_none() && state.lookahead {
+          if holds && ahead.is_none() && state.fixed.lookahead {
             // The oldest stamp is read from the item itself: pop it ahead. Only this lock's holder
             // pops, so the ring keeps the item it showed.
             counters::hit(Event::LookaheadPop);
@@ -411,7 +411,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
           None => break,
         },
       };
-      if state.lookahead {
+      if state.fixed.lookahead {
         // Stored only by this lock's holder, in ordinal order: the lane's `received` never goes
         // backward. `SeqCst`: on a lane that looks ahead this store is how the item's room comes
         // back, and one half of the pair whose other half is a reserve's count of itself in line.

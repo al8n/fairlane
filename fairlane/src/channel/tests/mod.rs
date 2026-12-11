@@ -28,7 +28,7 @@ fn three_counts<T, L: Lane, Y: Policy<L>>(
     let received = state.received();
     let committed = state.ring.committed();
     let granted = state.granted();
-    let capacity = state.capacity as u64;
+    let capacity = state.fixed.capacity as u64;
     assert!(
       received <= committed && committed <= granted && granted <= received + capacity,
       "lane {index}: received {received}, committed {committed}, granted {granted}, capacity \
@@ -37,7 +37,7 @@ fn three_counts<T, L: Lane, Y: Policy<L>>(
     let lane = lane_at::<L>(index);
     assert_eq!(
       snapshot.queued(lane) + snapshot.reserved(lane) + snapshot.remaining(lane),
-      state.capacity,
+      state.fixed.capacity,
       "lane {index}: queued, reserved and remaining, {at}"
     );
   }
@@ -696,5 +696,51 @@ fn a_cancelled_notified_receive_passes_its_notice_on_while_another_is_outstandin
   );
   for (receive, (_, waker)) in receives.iter_mut().zip(&probes[1..]) {
     assert!(matches!(poll_with(receive, waker), Poll::Ready(Ok(_))));
+  }
+}
+
+/// The address and the length of `value`'s bytes.
+fn span_of<T>(value: &T) -> (usize, usize) {
+  (core::ptr::from_ref(value).addr(), size_of::<T>())
+}
+
+/// Each group of a lane's state that moves together sits on cache lines of its own: the room's,
+/// `taken`, the reserve line and its counts, the arrivals line and its count, and the fixed
+/// fields. Each group's bytes begin on a line and cover whole lines, and no two groups share one.
+/// The ring's own lines are the ring's, and are not read here.
+#[test]
+fn the_lanes_groups_share_no_line() {
+  let line = align_of::<CachePadded<u8>>();
+  let (tx, _rx) = bounded::<u32>(cap(4)).unwrap();
+  let state = tx.shared().lane_at(0);
+  let [reserve_line, reserve_counts] = state.reserves.spans();
+  let [arrivals_line, arrivals_count] = state.arrivals.spans();
+  let groups = [
+    ("the room", span_of(&state.grants)),
+    ("`taken`", span_of(&state.taken)),
+    ("the reserve line", reserve_line),
+    ("the reserve line's counts", reserve_counts),
+    ("the arrivals line", arrivals_line),
+    ("the arrivals line's count", arrivals_count),
+    ("the fixed fields", span_of(&state.fixed)),
+  ];
+  // The lines that a group's bytes touch, first and last.
+  let lines = |(start, len): (usize, usize)| (start / line, (start + len - 1) / line);
+  for (name, (start, len)) in groups {
+    let (first, last) = lines((start, len));
+    assert!(
+      first * line == start && (last + 1) * line == start + len,
+      "{name} does not sit on cache lines of its own: {len} bytes at {start}, lines of {line}"
+    );
+  }
+  for (index, (name, span)) in groups.iter().enumerate() {
+    let (first, last) = lines(*span);
+    for (other, other_span) in &groups[index + 1..] {
+      let (other_first, other_last) = lines(*other_span);
+      assert!(
+        last < other_first || other_last < first,
+        "{name} and {other} share a cache line"
+      );
+    }
   }
 }
