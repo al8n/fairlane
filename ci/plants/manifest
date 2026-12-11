@@ -202,3 +202,4 @@ a-receive-reads-no-seal-before-its-pass.patch reserves::tests::a_receive_on_a_se
 a-receive-disarms-its-unwind-before-finish.patch channel::tests::contracts::a_receive_whose_replaced_waker_panics_leaves_its_line
 the-arrivals-counts-share-their-locks-line.patch channel::tests::the_lanes_groups_share_no_line
 a-single-receive-of-one-lane-runs-no-pass.patch channel::tests::room::a_single_receive_of_one_lane_wakes_the_reserve_it_grants
+a-spare-makes-its-wakes-where-it-keeps-nothing.patch channel::tests::contracts::a_door_that_lets_no_waker_go_makes_no_wakes

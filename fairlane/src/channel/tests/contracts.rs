@@ -253,6 +253,58 @@ fn a_waker_that_panics_costs_a_single_receive_no_room() {
   three_counts(tx.shared(), &tx.snapshot(), "with the permit given back");
 }
 
+/// A door that lets no waker go makes no `Wakes`. On one thread, a channel of one lane with room
+/// and with items: an awaited send polled to its answer and dropped; an awaited receive polled to
+/// its answer and dropped; a reserve polled to its permit, and the permit's send; `try_send` and
+/// `try_recv`; and a stream's `poll_next`, behind its feature. None of them makes a `Wakes` on
+/// this thread.
+#[cfg(not(loom))]
+#[test]
+fn a_door_that_lets_no_waker_go_makes_no_wakes() {
+  let (tx, rx) = bounded::<u32>(cap(4)).unwrap();
+  let (_, waker) = Probe::new();
+  let made = crate::wake::made();
+  {
+    let mut sending = tx.send(Single, 1);
+    assert!(matches!(
+      poll_with(&mut sending, &waker),
+      Poll::Ready(Ok(()))
+    ));
+  }
+  {
+    let mut receiving = rx.recv();
+    assert!(matches!(
+      poll_with(&mut receiving, &waker),
+      Poll::Ready(Ok(_))
+    ));
+  }
+  {
+    let mut reserving = tx.reserve(Single);
+    let Poll::Ready(Ok(permit)) = poll_with(&mut reserving, &waker) else {
+      panic!("the lane has room");
+    };
+    permit.send(2).unwrap();
+  }
+  tx.try_send(Single, 3).unwrap();
+  assert!(rx.try_recv().unwrap().is_some());
+  #[cfg(feature = "futures-core")]
+  {
+    use futures_core::Stream;
+
+    // A clone's stream: its drop leaves the channel open, and runs no close.
+    let mut stream = rx.clone().into_stream();
+    assert!(matches!(
+      core::pin::Pin::new(&mut stream).poll_next(&mut Context::from_waker(&waker)),
+      Poll::Ready(Some(_))
+    ));
+  }
+  assert_eq!(
+    crate::wake::made(),
+    made,
+    "a door that let no waker go made a `Wakes`"
+  );
+}
+
 /// What a re-entrant policy does inside `owed`.
 #[derive(Debug, Clone, Copy)]
 enum Call {

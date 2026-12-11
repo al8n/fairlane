@@ -906,7 +906,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     if key.is_none() && self.is_closed() {
       return Poll::Ready(());
     }
-    let mut wakes = Wakes::new();
+    // The waker the place held, or the one a new waker replaced: dropped after the lock.
+    let mut spare: Option<Waker> = None;
     let mut fresh: Option<Waker> = None;
     let polled = loop {
       {
@@ -931,9 +932,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
             State::Queued if !closed && closers.will_wake(place, waker) => break Poll::Pending,
             State::Queued if !closed => {
               if let Some(new) = fresh.take() {
-                let replaced = closers.set_waker(place, new);
-                drop(closers);
-                wakes.discard(replaced);
+                spare = closers.set_waker(place, new);
                 break Poll::Pending;
               }
             }
@@ -941,9 +940,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
             // notify it: closed, and owed no wake. The place goes, with the waker it held.
             State::Queued => {
               let place = key.take().expect("the future is in line");
-              let (_, stored) = closers.remove(place);
-              drop(closers);
-              wakes.discard(stored);
+              spare = closers.remove(place).1;
               break Poll::Ready(());
             }
             // Notified by a close, which left its wake owed in the place: the place stays, with
@@ -958,8 +955,14 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       // A clone is user code: it is made with the lock let go, and the line read again after it.
       fresh = Some(waker.clone());
     };
-    wakes.discard(fresh);
-    wakes.finish();
+    // The lock is let go. A `Wakes` only where the poll lets a waker go: the one its place held,
+    // the one a new waker replaced, or a clone it made and did not store.
+    if spare.is_some() || fresh.is_some() {
+      let mut wakes = Wakes::new();
+      wakes.discard(spare);
+      wakes.discard(fresh);
+      wakes.finish();
+    }
     polled
   }
 
@@ -977,9 +980,12 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
           State::Notified | State::Closed => None,
         }
       };
-      let mut wakes = Wakes::new();
-      wakes.discard(stored);
-      wakes.finish();
+      // A `Wakes` only where the place held a waker.
+      if stored.is_some() {
+        let mut wakes = Wakes::new();
+        wakes.discard(stored);
+        wakes.finish();
+      }
     }
   }
 

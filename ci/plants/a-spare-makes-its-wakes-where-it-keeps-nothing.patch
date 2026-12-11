@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/wake/mod.rs b/fairlane/src/wake/mod.rs
+index a9c157f..b651ed5 100644
+--- a/fairlane/src/wake/mod.rs
++++ b/fairlane/src/wake/mod.rs
+@@ -254,9 +254,6 @@ impl Drop for Spare {
+   /// Where it keeps no waker, it lets none go, and returns at once with no `Wakes`.
+   #[inline]
+   fn drop(&mut self) {
+-    if self.wakers.iter().all(Option::is_none) {
+-      return;
+-    }
+     let mut wakes = Wakes::new();
+     for waker in &mut self.wakers {
+       wakes.discard(waker.take());

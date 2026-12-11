@@ -106,6 +106,9 @@ events! {
   StampSome => "stamp_some",
   /// One read of the policy's stamp as `now`, by the take of several lanes.
   RecvNowStamp => "recv_now_stamp",
+  /// One `Wakes` made: the catch under which a call runs the wakers it lets go. A poll or a drop
+  /// that lets no waker go makes none.
+  WakesMade => "wakes_made",
   /// One item popped ahead by the take of several lanes.
   LookaheadPop => "lookahead_pop",
 }

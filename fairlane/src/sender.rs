@@ -1109,10 +1109,19 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// leave answers its wakers and runs none, so they run here, after it: the waker the place held
   /// is dropped, then the reserve the grant passed to is woken.
   ///
+  /// A reserve in no line returns at once, and a leave that answered no waker makes no `Wakes`:
+  /// a drop that lets no waker go runs nothing.
+  ///
   /// It is this module's alone, for its three drops, which have no other state to change first.
   #[inline]
   fn leave_reserve(&self, index: usize, wait: &mut Wait) {
+    if !matches!(wait, Wait::Waiting(_)) {
+      return;
+    }
     let left = self.lane_at(index).leave_reserve(wait);
+    if left.stored.is_none() && left.granted.is_none() {
+      return;
+    }
     let mut wakes = Wakes::new();
     left.run(&mut wakes);
     wakes.finish();
