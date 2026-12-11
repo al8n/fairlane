@@ -446,12 +446,12 @@ an executor of its own, so all of it runs on the thread of the call that set it 
 - **An item's `Drop` must not block on anyone who waits on the same channel.** A disconnect drops
   the items it lets go, and a refund can run beside an item's drop; a destructor that waits for a
   sender or a receiver of the channel may deadlock. A close runs the wakes it resolves before the
-  destructors of the items it drops, but a wake that a concurrent close is delivering may run
-  later, so the order is no promise a destructor can wait on. The last receiver drops the queued
-  items as a `Vec` does: if an item's destructor panics, the rest are still dropped, and their room
-  given back, while it unwinds, and a second panic aborts the process. A broadcast drops the
-  copies it did not deliver as a `Vec` drops its items too, once its send has committed everywhere
-  it could.
+  destructors of the items it drops, but a wake that a concurrent call is delivering, such as
+  another close or a permit dropped unsent, may run later, so the order is no promise a destructor
+  can wait on. The last receiver drops the queued items as a `Vec` does: if an item's destructor
+  panics, the rest are still dropped, and their room given back, while it unwinds, and a second
+  panic aborts the process. A broadcast drops the copies it did not deliver as a `Vec` drops its
+  items too, once its send has committed everywhere it could.
 - **Holding while waiting.** While a send through a broadcast waits, it holds a unit of its lane
   in the subscribers before it. So a task on which any subscriber's progress depends, directly or
   through other channels, must not wait for room in a lane that a broadcast feeds (any broadcast).
