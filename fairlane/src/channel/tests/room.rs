@@ -152,6 +152,49 @@ fn a_grant_is_a_take() {
   ));
 }
 
+/// A single receive of a channel of one lane runs the pass that its item's room owes. Capacity 1,
+/// one item queued, and a reserve in line: `try_recv` takes the item, and the reserve is woken and
+/// holds its unit. Then the same through `recv`, polled once by hand.
+#[test]
+fn a_single_receive_of_one_lane_wakes_the_reserve_it_grants() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 1).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut first = tx.reserve(Single);
+  assert!(
+    poll_with(&mut first, &waker).is_pending(),
+    "the lane is full"
+  );
+  assert!(rx.try_recv().unwrap().is_some());
+  assert!(
+    probe.take(),
+    "a single receive ran no pass: the reserve sleeps beside its item's room"
+  );
+  let Poll::Ready(Ok(permit)) = poll_with(&mut first, &waker) else {
+    panic!("the reserve holds its unit");
+  };
+  permit.send(2).unwrap();
+
+  let mut second = tx.reserve(Single);
+  assert!(
+    poll_with(&mut second, &waker).is_pending(),
+    "the lane is full"
+  );
+  let (_, receiving) = Probe::new();
+  assert!(matches!(
+    poll_with(&mut rx.recv(), &receiving),
+    Poll::Ready(Ok(_))
+  ));
+  assert!(
+    probe.take(),
+    "a single receive ran no pass: the reserve sleeps beside its item's room"
+  );
+  assert!(
+    matches!(poll_with(&mut second, &waker), Poll::Ready(Ok(_))),
+    "the reserve holds its unit"
+  );
+}
+
 /// The default policy, three lanes of capacity 1, an item in B and in C. A receive takes B's, and
 /// C's oldest item is popped ahead to read its stamp: it is not taken, and it keeps its room. A
 /// take of C reads `Full`, and C reads one item queued and no room.
