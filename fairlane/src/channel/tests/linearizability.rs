@@ -367,3 +367,96 @@ fn the_checker_accepts_a_give_before_a_refusal() {
     "no order of the model explains {history:#?}"
   );
 }
+
+/// Lane B, of capacity 2, holds two items, and a reserve waits. A batch of two, called at 6, takes
+/// both, and returns at `batch_returns`. On another thread a receive, from 7 to 8, takes nothing;
+/// then a `try_reserve`, from 10 to 11, answers `Full`.
+fn a_full_beside_a_batch(batch_returns: u64) -> Vec<Event<Three>> {
+  let event = |call: u64, ret: u64, op: Op<Three>, answer: Answer<Three>| Event {
+    call,
+    ret,
+    op,
+    answer,
+  };
+  vec![
+    event(
+      0,
+      1,
+      Op::Send {
+        lane: Three::B,
+        item: 1,
+      },
+      Answer::Sent,
+    ),
+    event(
+      2,
+      3,
+      Op::Send {
+        lane: Three::B,
+        item: 2,
+      },
+      Answer::Sent,
+    ),
+    event(
+      4,
+      5,
+      Op::Reserve {
+        thread: 0,
+        lane: Three::B,
+      },
+      Answer::Waiting,
+    ),
+    event(
+      6,
+      batch_returns,
+      Op::Recv {
+        quota: Quota::up_to(2),
+      },
+      Answer::Took(vec![(Three::B, 0, 1), (Three::B, 1, 2)]),
+    ),
+    event(
+      7,
+      8,
+      Op::Recv {
+        quota: Quota::up_to(1),
+      },
+      Answer::Nothing,
+    ),
+    event(
+      10,
+      11,
+      Op::TryReserve {
+        thread: 1,
+        lane: Three::B,
+      },
+      Answer::Full,
+    ),
+  ]
+}
+
+/// [`a_full_beside_a_batch`], the batch returning after the `try_reserve`: explained. The batch's
+/// two choices and the choice that closes its run; the empty receive's choice; the refusal, with
+/// the reserve in line; and only then the batch's two gives, the first to the waiting reserve and
+/// the second free.
+#[test]
+fn the_checker_accepts_a_full_while_a_batch_owes_its_room() {
+  let options = Options::from_fn(|_| LaneOptions::new(cap(2)));
+  let history = a_full_beside_a_batch(12);
+  assert!(
+    linearizable(&options, &Strict, &history),
+    "no order of the model explains {history:#?}"
+  );
+}
+
+/// [`a_full_beside_a_batch`], the batch returning before the `try_reserve` is called: no order
+/// explains it. Both of the batch's gives come before the refusal: the first grants the waiting
+/// reserve, and the second leaves a unit free beside an empty line.
+#[test]
+fn the_checker_refuses_a_full_after_the_batch_returned() {
+  let options = Options::from_fn(|_| LaneOptions::new(cap(2)));
+  let history = a_full_beside_a_batch(9);
+  assert!(
+    !linearizable(&options, &Strict, &history),
+    "the checker explained a `Full` after the batch gave its room back: {history:#?}"
+  );
+}

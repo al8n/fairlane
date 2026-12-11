@@ -98,6 +98,35 @@ fn waiting_is_cleared_where_a_pass_grants_the_last_in_line() {
   );
 }
 
+/// Capacity 2 with two items queued, and one reserve in line. A batch takes both, and returns: its
+/// pass granted the reserve one unit, and that grant, of the last place queued, cleared `WAITING`.
+/// The other unit is free: a take succeeds, and the reserve, polled, holds its unit beside the
+/// take's permit.
+#[test]
+fn a_unit_beyond_the_line_is_free_once_its_batch_returns() {
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  tx.try_send(Single, 1).unwrap();
+  tx.try_send(Single, 2).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut waiting = tx.reserve(Single);
+  assert!(
+    poll_with(&mut waiting, &waker).is_pending(),
+    "the lane is full"
+  );
+  let mut batch = Vec::new();
+  assert_eq!(rx.try_recv_many(&mut batch, 2), Ok(2));
+  assert!(probe.take(), "the batch's pass granted the reserve");
+  let free = tx.try_reserve(Single);
+  assert!(
+    free.is_ok(),
+    "`WAITING` stood after the batch returned, beside the unit its pass did not grant"
+  );
+  assert!(
+    matches!(poll_with(&mut waiting, &waker), Poll::Ready(Ok(_))),
+    "the reserve holds its unit"
+  );
+}
+
 /// Capacity 1 with one item queued, and one reserve in line. A receive takes the item, and its
 /// pass grants the reserve. Before the reserve collects, a take reads `Full`: the unit that came
 /// back is the reserve's, and the grant word says so.

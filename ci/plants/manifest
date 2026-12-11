@@ -182,6 +182,7 @@ a-grant-goes-to-the-newest-reserve.patch reserves::tests::a_release_grants_the_o
 a-pass-grants-without-room.patch reserves::tests::a_release_grants_the_oldest_waiter
 a-passed-on-grant-keeps-waiting.patch channel::tests::room::waiting_is_cleared_where_a_passed_on_grant_empties_the_line
 a-pass-keeps-waiting-at-its-last-grant.patch channel::tests::room::waiting_is_cleared_where_a_pass_grants_the_last_in_line
+a-pass-keeps-waiting-at-its-last-grant.patch channel::tests::room::a_unit_beyond_the_line_is_free_once_its_batch_returns
 a-leave-that-empties-the-line-keeps-waiting.patch reserves::tests::a_dropped_unnotified_waiter_leaves_the_line
 the-seal-keeps-the-grants-not-taken-up.patch reserves::tests::a_close_settles_grants_not_taken_up
 a-lane-that-looks-ahead-reads-its-head-as-received.patch channel::tests::room::an_item_looked_ahead_keeps_its_room
