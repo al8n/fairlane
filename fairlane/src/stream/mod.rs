@@ -94,16 +94,9 @@ impl<T, L: Lane, Y: Policy<L>> Stream for RecvStream<T, L, Y> {
     if this.ended {
       return Poll::Ready(None);
     }
-    let mut slot = None;
-    match this
-      .wait
-      .poll(this.receiver.shared(), &this.quota, cx, &mut slot)
-    {
+    match this.wait.poll_one(this.receiver.shared(), &this.quota, cx) {
       Poll::Pending => Poll::Pending,
-      Poll::Ready(Ok(_)) => match slot {
-        Some(received) => Poll::Ready(Some(received)),
-        None => Poll::Pending,
-      },
+      Poll::Ready(Ok(received)) => Poll::Ready(Some(received)),
       Poll::Ready(Err(_)) => {
         this.ended = true;
         Poll::Ready(None)
