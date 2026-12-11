@@ -141,6 +141,8 @@ impl Clock for Still {
 }
 
 type StillPolicy<L> = FirstOf<PassLimit<L>, Elapsed<L, Still>>;
+type SingleSender = Sender<u64, Single, StillPolicy<Single>>;
+type SingleReceiver = Receiver<u64, Single, StillPolicy<Single>>;
 
 fn still_policy<L: Lane>() -> StillPolicy<L> {
   FirstOf::new(
@@ -151,12 +153,7 @@ fn still_policy<L: Lane>() -> StillPolicy<L> {
 
 /// Builds a one-lane channel of `capacity` without touching `Monotonic::new()` at construction,
 /// while keeping `DefaultPolicy`'s stamp type.
-fn single_channel(
-  capacity: usize,
-) -> (
-  Sender<u64, Single, StillPolicy<Single>>,
-  Receiver<u64, Single, StillPolicy<Single>>,
-) {
+fn single_channel(capacity: usize) -> (SingleSender, SingleReceiver) {
   let capacity = NonZeroUsize::new(capacity).expect("workload capacity is non-zero");
   let options = Options::<Single>::from_fn(|Single| LaneOptions::new(capacity));
   channel_with(options, still_policy()).expect("workload capacity fits")
@@ -333,7 +330,7 @@ fn express_and_one(n: usize, region: &mut Region<'_>) {
 /// subscriber drain all `n`.
 fn broadcast_1_4(n: usize, region: &mut Region<'_>) {
   let broadcast = Broadcast::<u64, Single, StillPolicy<Single>>::new();
-  let receivers: [Receiver<u64, Single, StillPolicy<Single>>; 4] = std::array::from_fn(|_| {
+  let receivers: [SingleReceiver; 4] = std::array::from_fn(|_| {
     let (tx, rx) = single_channel(n);
     broadcast.subscribe(tx).expect("fresh channel subscribes");
     rx
