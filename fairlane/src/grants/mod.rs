@@ -34,18 +34,25 @@
 //! that step, and runs the pass where the count reads one: a reserve may be inside its join's look
 //! then, its place counted and the flag not yet set ([`reserves`](crate::reserves)).
 //!
-//! **While `WAITING` is set,** a unit that the counts show free is one that a call still in
-//! progress gave back and has not yet passed on. It is granted to the oldest reserve in line by the
-//! time that call returns: by its own pass, or by another call's pass that runs first. Where every
-//! reserve has left the line meanwhile, it is simply free, and the flag is clear.
+//! **While `WAITING` is set,** no take succeeds, whatever the counts read. A unit that the counts
+//! show free then is one that a call still in progress gave back, with its item or with none, and
+//! that no pass has reached. By the time that call returns a pass has run, its own or another
+//! call's that ran first: it grants such units to the places queued, oldest first. The grant of the
+//! last place clears the flag, as the leave of the last place does, and whatever is left is free.
+//! Until then the lane can show more free units than places queued, and still refuse.
 //!
 //! - **Who may take a unit.** While `WAITING` is set, no take succeeds: a unit that comes back is
 //!   granted by a holder of the line's lock, to the oldest place queued. Between a reserve's count
 //!   of itself in the line and its setting of the flag, its place is queued with the flag clear,
 //!   and a take may still spend a unit then: that take comes before the reserve begins to wait.
-//! - **What a refusal by the flag claims.** That some order of the overlapping calls explains it:
-//!   one in which the lane is full, with a reserve waiting, where the refusal stands. A unit given
-//!   back by a call that has returned can come before the refusal in that order.
+//! - **What a refusal by the flag claims.** That some order of the calls' steps explains it, in
+//!   which an item's room comes back by a step of its own, after the item is taken and before its
+//!   receive returns: the pop itself while `WAITING` is clear, a pass's step while it is set. Where
+//!   the refusal stands in that order a reserve waits, and every unit is in an item queued, in a
+//!   unit held, or in the room of an item taken that is not back yet. It does not claim that the
+//!   lane held its capacity in items and units then: a receive still running may have emptied it,
+//!   and another call may have seen it empty. A unit given back by a call that has returned can
+//!   come before the refusal in that order.
 //!
 //! `granted` has 62 bits. It is at most every item ever committed to the lane, plus the lane's
 //! capacity: the items committed are below 2^61, and so is the capacity, so `granted` fits its

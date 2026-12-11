@@ -16,9 +16,9 @@ use crate::lane::{Lane, PerLane};
 /// - [`queued`](Self::queued), [`reserved`](Self::reserved) and [`remaining`](Self::remaining)
 ///   are derived from several of those readings, taken one after another while the lane may move,
 ///   so each is an estimate: between 0 and the lane's capacity, and exact while the lane is still.
-/// - While a reserve waits, `remaining` can show a unit for an instant: one that a receive or a
-///   dropped permit gave back, and that goes to the oldest waiting reserve before that call
-///   returns.
+/// - While a reserve waits, `remaining` can show units for an instant: ones that a receive or a
+///   dropped permit gave back. Before that call returns they go to the waiting reserves, oldest
+///   first, and what is left once none waits is free.
 /// - The lanes are read one after another too, so a snapshot is not one instant of the channel.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Snapshot<L: Lane> {
@@ -61,8 +61,9 @@ impl<L: Lane> Snapshot<L> {
   /// `lane`'s unused capacity: what a reserve could take now, were the lane open. A closed lane
   /// keeps its count, though every reserve of it answers `Closed`. Derived from two readings: the
   /// capacity, less every unit ever taken out of the lane's room and not given back, plus every
-  /// item [`received`](Self::received). While a reserve waits it can show, for an instant, a unit
-  /// given back that goes to that reserve.
+  /// item [`received`](Self::received). While a reserve waits it can show, for an instant, units
+  /// given back: they go to the waiting reserves, oldest first, and what is left once none waits
+  /// is free.
   #[inline]
   pub fn remaining(&self, lane: L) -> usize {
     self.lanes.get(lane).remaining

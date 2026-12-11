@@ -495,7 +495,9 @@ MSRV.
 
 - Every law is checked against a sequential model of the channel: the unit laws, and random
   walks that compare the channel with the model step by step.
-- Concurrent histories on real threads are checked for linearizability against the same model.
+- Concurrent histories on real threads are checked for linearizability against the same model, by
+  an order of its steps: a send is a reserve and then a commit, and a receive gives its items' room
+  back before it returns.
 - The waits and wakes are modelled under [loom](https://crates.io/crates/loom), every actor its
   own thread.
 - The ring, the only `unsafe` code, runs under Miri with both Tree Borrows and Stacked Borrows.

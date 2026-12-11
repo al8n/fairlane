@@ -9,7 +9,8 @@
 //!   one choice that takes nothing. No other receive's choice falls inside a run. Each item's
 //!   room comes back by a step of its own, after its choice and before the receive returns: the
 //!   channel gives room back with the item's pop, and grants it to a waiting reserve before the
-//!   receive returns, so no instant of that grant is fixed at the pop;
+//!   receive returns, so no instant of that grant is fixed at the pop, and a unit beyond the
+//!   reserves that wait is free only from that grant on;
 //! - an operation on what its thread holds is one step: a `try_reserve` whose permit the thread
 //!   keeps, the send or the drop of what it holds, and a reserve that waits, polled once and polled
 //!   again. The search keeps what each thread holds in the model, beside the model;

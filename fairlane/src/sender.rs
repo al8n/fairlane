@@ -86,6 +86,11 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
 
   /// Room in `lane` now, or why not: [`Full`](TryReserveError::Full) where it has none, or where
   /// an earlier reserve waits for it.
+  ///
+  /// Room that comes back while a reserve waits goes to the waiting reserves first, oldest first,
+  /// and that is done by the time the call that gave it back returns: a receive that took items,
+  /// or a permit dropped unsent. Until then this answers `Full`, even of a lane that another call
+  /// has just found empty.
   pub fn try_reserve(&self, lane: L) -> Result<Permit<'_, T, L, Y>, TryReserveError> {
     self.try_reserve_at(self.shared.resolve(lane), lane)
   }
@@ -326,7 +331,8 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   }
 
   /// Commits `item` to `lane` now, or hands it back: `Full` where the lane has no room, or where
-  /// an earlier reserve waits for it.
+  /// an earlier reserve waits for it. Room that comes back while a reserve waits goes to the
+  /// waiting reserves first, as [`try_reserve`](Self::try_reserve) says.
   ///
   /// On a channel of routed messages, the lane given is used as it is: the message's own lane is
   /// not read.

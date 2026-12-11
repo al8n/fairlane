@@ -591,8 +591,8 @@ impl<T, L: Lane, Y: Policy<L>> Drop for TryUnwind<'_, T, L, Y> {
 /// that gave an item, is one load of the lane's count of reserves in line, and the pass where it is
 /// not zero; and it owes them on an unwind too, or a reserve would sleep beside the room of an item
 /// taken. One pass for each lane, at the take's end, grants for every unit the take gave back in
-/// that lane. The room is usable from the pop on, by any take or any call's pass, while the
-/// receive is still in its lines.
+/// that lane. The room is usable from the pop on, while the receive is still in its lines: by any
+/// call's pass, and by a take while `WAITING` is clear.
 ///
 /// What each pass leaves is kept in the caller's [`Granted`], with no lock of fairlane's held. None
 /// runs here: the caller runs them once the receive has left its lines and chained, or, on an
