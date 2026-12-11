@@ -350,6 +350,159 @@ fn ma4_a_commit_and_a_receiver_going_to_sleep() {
   });
 }
 
+/// A commit and a receive about to sleep, the receive polled by hand. Capacity 1. R polls a
+/// receive once under a flag; S sends one item. Where R's first poll did not take it, R waits until
+/// the main thread has joined S, then reads its flag and polls once more. R publishes its place in
+/// the count of places queued, then looks; S moves the tail, then reads that count. Where S's read
+/// misses R's place, R's look sees S's item. Where it reads the place, S notifies R, and the wake
+/// sets the flag. So no item rests beside a receive that sleeps and that nobody woke.
+///
+/// R polls by hand and parks no thread, so that a wake that never comes fails an assertion. Its
+/// bound on branches is `md3`'s, whose shape it has: an actor that waits in a loop that yields,
+/// and then polls again.
+#[test]
+fn ma11_a_commit_and_a_receive_about_to_sleep() {
+  model_with_branches(20_000, || {
+    let (tx, rx) = channel(1);
+    let settled = Arc::new(AtomicBool::new(false));
+    let receiver = {
+      let (rx, settled) = (rx.clone(), settled.clone());
+      thread::spawn(move || {
+        let (flag, waker) = flagged();
+        let mut recv = rx.recv();
+        if let Poll::Ready(received) = poll_with(&mut recv, &waker) {
+          return (received.is_ok(), false, false);
+        }
+        while !settled.load(SeqCst) {
+          thread::yield_now();
+        }
+        let woken = flag.0.load(SeqCst);
+        let took = matches!(poll_with(&mut recv, &waker), Poll::Ready(Ok(_)));
+        (false, woken, took)
+      })
+    };
+    let sender = {
+      let tx = tx.clone();
+      thread::spawn(move || tx.try_send(Single, 7).unwrap())
+    };
+    sender.join().unwrap();
+    settled.store(true, SeqCst);
+    let (first, woken, took) = receiver.join().unwrap();
+    if !first {
+      assert!(woken, "a receive sleeps beside an item, and nobody woke it");
+      assert!(took, "a receive woken for its item did not take it");
+    }
+    drop((tx, rx));
+  });
+}
+
+/// A notified receive whose item another receiver takes. Capacity 1. R and S as `ma11`'s; T tries
+/// to receive once. The main thread joins S and T before R polls again. Where T takes the item
+/// after S notified R, R's second poll finds its place notified and nothing to take: it leaves,
+/// takes once in no line, joins again, looks, and is `Pending`. Where T's try came before the
+/// commit, the case is `ma11`'s. So a poll that joins and answers with no lock is safe beside a
+/// second receiver: the item is received exactly once, and where T did not take it and R's first
+/// poll waited, R was woken for it.
+///
+/// Its bound on branches is `ma11`'s, with a third actor.
+#[test]
+fn ma12_a_notified_receive_whose_item_another_takes() {
+  model_with_branches(20_000, || {
+    let (tx, rx) = channel(1);
+    let settled = Arc::new(AtomicBool::new(false));
+    let receiver = {
+      let (rx, settled) = (rx.clone(), settled.clone());
+      thread::spawn(move || {
+        let (flag, waker) = flagged();
+        let mut recv = rx.recv();
+        if let Poll::Ready(received) = poll_with(&mut recv, &waker) {
+          return (received.is_ok(), false, false);
+        }
+        while !settled.load(SeqCst) {
+          thread::yield_now();
+        }
+        let woken = flag.0.load(SeqCst);
+        let took = matches!(poll_with(&mut recv, &waker), Poll::Ready(Ok(_)));
+        (false, woken, took)
+      })
+    };
+    let sender = {
+      let tx = tx.clone();
+      thread::spawn(move || tx.try_send(Single, 7).unwrap())
+    };
+    let taker = {
+      let rx = rx.clone();
+      thread::spawn(move || matches!(rx.try_recv(), Ok(Some(_))))
+    };
+    sender.join().unwrap();
+    let t_took = taker.join().unwrap();
+    settled.store(true, SeqCst);
+    let (first, woken, second) = receiver.join().unwrap();
+    assert_eq!(
+      usize::from(first) + usize::from(second) + usize::from(t_took),
+      1,
+      "the item was not received exactly once"
+    );
+    if !t_took && !first {
+      assert!(woken, "a receive sleeps beside an item, and nobody woke it");
+    }
+    drop((tx, rx));
+  });
+}
+
+/// A receive of one lane, with no identity, dropped with its notice, passes it on. Capacity 1. P
+/// makes `a` and then `b`, two receives, and polls each once under a flag of its own; then drops
+/// `a`, waits until the main thread has joined S, reads `b`'s flag, and polls `b` once more. S
+/// waits until both have joined, and sends one item. Where S commits before `a` is dropped, the
+/// notice goes to `a`, the oldest, and `a`'s leave reads its place notified, in the hold of the lock
+/// that frees it, and gives the notice again, to `b`. Where `a` is dropped first, it leaves queued,
+/// and S's notice goes to `b`. Either way `b` is woken, and takes the item.
+///
+/// Its bound on branches is `ma11`'s.
+#[test]
+fn ma13_a_receive_of_one_lane_dropped_with_its_notice_passes_it_on() {
+  model_with_branches(20_000, || {
+    let (tx, rx) = channel(1);
+    let polled = Arc::new(AtomicBool::new(false));
+    let settled = Arc::new(AtomicBool::new(false));
+    let poller = {
+      let (rx, polled, settled) = (rx.clone(), polled.clone(), settled.clone());
+      thread::spawn(move || {
+        let (_, a_waker) = flagged();
+        let (b_flag, b_waker) = flagged();
+        let mut a = rx.recv();
+        let mut b = rx.recv();
+        let a_waited = poll_with(&mut a, &a_waker).is_pending();
+        let b_waited = poll_with(&mut b, &b_waker).is_pending();
+        polled.store(true, SeqCst);
+        drop(a);
+        while !settled.load(SeqCst) {
+          thread::yield_now();
+        }
+        let woken = b_flag.0.load(SeqCst);
+        let took = matches!(poll_with(&mut b, &b_waker), Poll::Ready(Ok(_)));
+        (a_waited && b_waited, woken, took)
+      })
+    };
+    let sender = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        while !polled.load(SeqCst) {
+          thread::yield_now();
+        }
+        tx.try_send(Single, 7).unwrap();
+      })
+    };
+    sender.join().unwrap();
+    settled.store(true, SeqCst);
+    let (waited, woken, took) = poller.join().unwrap();
+    assert!(waited, "a receive of an open, empty lane did not wait");
+    assert!(woken, "a notice dropped with its receive went to nobody");
+    assert!(took, "a receive woken for its item did not take it");
+    drop((tx, rx));
+  });
+}
+
 /// `close()` against a parked receiver: it resolves `Ended`.
 #[test]
 fn mc1_a_close_ends_a_parked_receiver() {

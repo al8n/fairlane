@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index 740337c..525bb5a 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -1697,7 +1697,7 @@ impl<L: Lane> Arrival<L> {
+       }
+       // A later poll reads its places under their locks: to learn of a notice, and to put a new
+       // waker in where the task's waker has changed.
+-      if !unwind.arrival.woken(shared, cx.waker(), &mut wakes) {
++      if true {
+         break Poll::Pending;
+       }
+       unwind.arrival.leave(shared, true, &mut wakes);

@@ -38,3 +38,8 @@ a-give-back-dispatches-past-the-seal.patch models::channel::mr9_a_give_back_besi
 a-closed-place-is-removed-by-its-reserve.patch models::channel::mr10_a_reserve_polled_again_beside_the_last_receivers_close a close's wake was dropped by the reserve it was owed to
 a-notified-place-is-removed-by-its-closed-future.patch models::channel::mc16_a_closed_future_leaves_the_wake_its_close_owes_it a close's wake was dropped by the future it was owed to
 a-notified-place-is-removed-by-its-receive.patch models::channel::mc17_a_receive_leaves_the_wake_its_close_owes_it a close's wake was dropped by the receive it was owed to
+a-single-receive-of-one-lane-runs-no-pass.patch models::channel::mr1_a_pop_and_a_reserve_about_to_wait a reserve sleeps beside a free unit, and nobody woke it
+a-commit-reads-no-receive-in-line.patch models::channel::ma11_a_commit_and_a_receive_about_to_sleep a receive sleeps beside an item, and nobody woke it
+a-join-does-not-publish-its-place.patch models::channel::ma11_a_commit_and_a_receive_about_to_sleep a receive sleeps beside an item, and nobody woke it
+a-receive-waits-without-its-look-again.patch models::channel::ma11_a_commit_and_a_receive_about_to_sleep a receive sleeps beside an item, and nobody woke it
+a-receive-of-one-lane-drops-its-notice.patch models::channel::ma13_a_receive_of_one_lane_dropped_with_its_notice_passes_it_on a notice dropped with its receive went to nobody

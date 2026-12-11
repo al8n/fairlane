@@ -28,7 +28,7 @@ fn three_counts<T, L: Lane, Y: Policy<L>>(
     let received = state.received();
     let committed = state.ring.committed();
     let granted = state.granted();
-    let capacity = state.capacity as u64;
+    let capacity = state.fixed.capacity as u64;
     assert!(
       received <= committed && committed <= granted && granted <= received + capacity,
       "lane {index}: received {received}, committed {committed}, granted {granted}, capacity \
@@ -37,7 +37,7 @@ fn three_counts<T, L: Lane, Y: Policy<L>>(
     let lane = lane_at::<L>(index);
     assert_eq!(
       snapshot.queued(lane) + snapshot.reserved(lane) + snapshot.remaining(lane),
-      state.capacity,
+      state.fixed.capacity,
       "lane {index}: queued, reserved and remaining, {at}"
     );
   }
@@ -697,4 +697,191 @@ fn a_cancelled_notified_receive_passes_its_notice_on_while_another_is_outstandin
   for (receive, (_, waker)) in receives.iter_mut().zip(&probes[1..]) {
     assert!(matches!(poll_with(receive, waker), Poll::Ready(Ok(_))));
   }
+}
+
+/// The address and the length of `value`'s bytes.
+fn span_of<T>(value: &T) -> (usize, usize) {
+  (core::ptr::from_ref(value).addr(), size_of::<T>())
+}
+
+/// Each group of a lane's state that moves together sits on cache lines of its own: the room's,
+/// `taken`, the reserve line and its counts, the arrivals line and its count, and the fixed
+/// fields. Each group's bytes begin on a line and cover whole lines, and no two groups share one.
+/// The ring's own lines are the ring's, and are not read here.
+#[test]
+fn the_lanes_groups_share_no_line() {
+  let line = align_of::<CachePadded<u8>>();
+  let (tx, _rx) = bounded::<u32>(cap(4)).unwrap();
+  let state = tx.shared().lane_at(0);
+  let [reserve_line, reserve_counts] = state.reserves.spans();
+  let [arrivals_line, arrivals_count] = state.arrivals.spans();
+  let groups = [
+    ("the room", span_of(&state.grants)),
+    ("`taken`", span_of(&state.taken)),
+    ("the reserve line", reserve_line),
+    ("the reserve line's counts", reserve_counts),
+    ("the arrivals line", arrivals_line),
+    ("the arrivals line's count", arrivals_count),
+    ("the fixed fields", span_of(&state.fixed)),
+  ];
+  // The lines that a group's bytes touch, first and last.
+  let lines = |(start, len): (usize, usize)| (start / line, (start + len - 1) / line);
+  for (name, (start, len)) in groups {
+    let (first, last) = lines((start, len));
+    assert!(
+      first * line == start && (last + 1) * line == start + len,
+      "{name} does not sit on cache lines of its own: {len} bytes at {start}, lines of {line}"
+    );
+  }
+  for (index, (name, span)) in groups.iter().enumerate() {
+    let (first, last) = lines(*span);
+    for (other, other_span) in &groups[index + 1..] {
+      let (other_first, other_last) = lines(*other_span);
+      assert!(
+        last < other_first || other_last < first,
+        "{name} and {other} share a cache line"
+      );
+    }
+  }
+}
+
+/// Runs `commit` on another thread while the arrivals line of `tx`'s lane is held, and answers
+/// whether it returned while the lock was still held, within a watchdog of 5 seconds. The lock is
+/// let go before the answer, so that a commit that did wait for it ends, and the law that asks
+/// fails by its own assertion.
+fn commits_beside_the_held_line(tx: &Sender<u32>, commit: impl FnOnce() + Send + 'static) -> bool {
+  use std::time::{Duration, Instant};
+
+  let held = tx.shared().lane_at(0).arrivals.hold();
+  let committing = std::thread::spawn(commit);
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while !committing.is_finished() && Instant::now() < deadline {
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  let returned = committing.is_finished();
+  drop(held);
+  committing.join().unwrap();
+  returned
+}
+
+/// A commit beside a receive that holds its notice takes no lock: the notice took the receive's
+/// place out of the count of places queued. Capacity 2: a receive joins its line, and a first
+/// commit notifies it. A second commit, made while the line's lock is held, returns at once.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_commit_beside_a_receive_that_holds_its_notice_takes_no_lock() {
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut recv = rx.recv();
+  assert!(poll_with(&mut recv, &waker).is_pending());
+  tx.try_send(Single, 1).unwrap();
+  assert!(probe.take(), "the first commit notified the receive");
+  let other = tx.clone();
+  assert!(
+    commits_beside_the_held_line(&tx, move || other.try_send(Single, 2).unwrap()),
+    "a commit beside a receive that holds its notice waited for the line's lock"
+  );
+}
+
+/// A commit after a waiting receive left its line takes no lock: the leave stored the count of
+/// places queued again. A receive joins its line and is dropped; then a commit, made while the
+/// line's lock is held, returns at once.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_commit_after_a_waiting_receive_left_takes_no_lock() {
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let (_, waker) = Probe::new();
+  let mut recv = rx.recv();
+  assert!(poll_with(&mut recv, &waker).is_pending());
+  drop(recv);
+  let other = tx.clone();
+  assert!(
+    commits_beside_the_held_line(&tx, move || other.try_send(Single, 1).unwrap()),
+    "a commit after a waiting receive left waited for the line's lock"
+  );
+}
+
+/// A notified receive that finds nothing waits in line again: a later poll reads its place, leaves,
+/// and joins again. Capacity 2: R is polled and joins; a commit notifies R; the test's own
+/// `try_recv` takes that item. R, polled again under the same waker, is `Pending`; a second commit
+/// wakes R's waker again, and R, polled, takes its item.
+#[test]
+fn a_notified_receive_that_finds_nothing_waits_in_line_again() {
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut recv = rx.recv();
+  assert!(poll_with(&mut recv, &waker).is_pending());
+  tx.try_send(Single, 1).unwrap();
+  assert!(probe.take(), "the commit notified R");
+  assert_eq!(
+    rx.try_recv().unwrap().map(|received| received.into_item()),
+    Some(1)
+  );
+  assert!(
+    poll_with(&mut recv, &waker).is_pending(),
+    "R finds nothing, and waits"
+  );
+  tx.try_send(Single, 2).unwrap();
+  assert!(
+    probe.take(),
+    "a notified receive that found nothing is not in line again: the second commit woke nobody"
+  );
+  assert!(matches!(
+    poll_with(&mut recv, &waker),
+    Poll::Ready(Ok(received)) if *received.item() == 2
+  ));
+}
+
+/// A receive polled again under another waker is woken by it: a later poll puts the new waker in
+/// its place. R is polled under a first waker and joins; polled again under a second, it is
+/// `Pending`; a commit wakes the second, and not the first.
+#[test]
+fn a_receive_polled_again_under_another_waker_is_woken_by_it() {
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let (first_probe, first_waker) = Probe::new();
+  let (second_probe, second_waker) = Probe::new();
+  let mut recv = rx.recv();
+  assert!(poll_with(&mut recv, &first_waker).is_pending());
+  assert!(poll_with(&mut recv, &second_waker).is_pending());
+  tx.try_send(Single, 1).unwrap();
+  assert!(
+    second_probe.take(),
+    "the commit did not wake the waker of the receive's last poll"
+  );
+  assert!(
+    !first_probe.take(),
+    "the commit woke a waker that the receive's last poll replaced"
+  );
+  assert!(matches!(
+    poll_with(&mut recv, &second_waker),
+    Poll::Ready(Ok(_))
+  ));
+}
+
+/// A receive of one lane sleeps with no identity: its place's state is its notice. On a thread of
+/// its own, a receive sleeps and leaves on `bounded`, and under a quota of one lane of three: no
+/// identity is allocated on that thread.
+#[cfg(not(loom))]
+#[test]
+fn a_receive_of_one_lane_sleeps_with_no_identity() {
+  use crate::{arrivals::pool, testing::Three};
+
+  let allocated = std::thread::spawn(|| {
+    let (_one_tx, one_rx) = bounded::<u32>(cap(1)).unwrap();
+    let (_, waker) = Probe::new();
+    let mut recv = one_rx.recv();
+    assert!(poll_with(&mut recv, &waker).is_pending());
+    drop(recv);
+
+    let options = Options::from_fn(|_| LaneOptions::new(cap(1)));
+    let (_three_tx, three_rx) = channel::<u32, Three>(options).unwrap();
+    let mut batch = Vec::new();
+    let mut recv = three_rx.recv_many(&mut batch, Quota::up_to(1).lanes(Three::B..=Three::B));
+    assert!(poll_with(&mut recv, &waker).is_pending());
+    drop(recv);
+    pool::allocated()
+  })
+  .join()
+  .unwrap();
+  assert_eq!(allocated, 0, "a receive of one lane took an identity");
 }

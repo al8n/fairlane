@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/arrivals.rs b/fairlane/src/arrivals.rs
+index 64ac6da..afb4002 100644
+--- a/fairlane/src/arrivals.rs
++++ b/fairlane/src/arrivals.rs
+@@ -237,6 +237,7 @@ impl Arrivals {
+   /// then.
+   #[must_use = "the notified receive's waker is to be woken"]
+   pub(crate) fn notify(&self, lane: usize) -> Option<Waker> {
++    return None;
+     if !self.queued() {
+       return None;
+     }

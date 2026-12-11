@@ -200,3 +200,14 @@ a-give-back-answers-waiting-alone.patch grants::tests::a_give_back_answers_the_f
 a-give-back-answers-waiting-alone.patch reserves::tests::a_give_back_on_a_sealed_word_waits_for_no_closer
 a-receive-reads-no-seal-before-its-pass.patch reserves::tests::a_receive_on_a_sealed_word_waits_for_no_closer
 a-receive-disarms-its-unwind-before-finish.patch channel::tests::contracts::a_receive_whose_replaced_waker_panics_leaves_its_line
+the-arrivals-counts-share-their-locks-line.patch channel::tests::the_lanes_groups_share_no_line
+a-single-receive-of-one-lane-runs-no-pass.patch channel::tests::room::a_single_receive_of_one_lane_wakes_the_reserve_it_grants
+a-spare-makes-its-wakes-where-it-keeps-nothing.patch channel::tests::contracts::a_door_that_lets_no_waker_go_makes_no_wakes
+a-notice-leaves-the-count-as-it-was.patch channel::tests::a_commit_beside_a_receive_that_holds_its_notice_takes_no_lock
+a-leave-leaves-the-count-as-it-was.patch channel::tests::a_commit_after_a_waiting_receive_left_takes_no_lock
+the-chain-reads-no-receive-in-line.patch channel::tests::lanes::a_granted_waker_that_blocks_holds_back_no_chain
+a-receive-in-line-answers-pending-without-reading-its-place.patch channel::tests::a_notified_receive_that_finds_nothing_waits_in_line_again
+a-receive-in-line-answers-pending-without-reading-its-place.patch channel::tests::a_receive_polled_again_under_another_waker_is_woken_by_it
+a-receive-of-one-lane-drops-its-notice.patch channel::tests::a_cancelled_notified_receive_passes_its_notice_on_while_another_is_outstanding
+a-receive-of-one-lane-takes-an-identity.patch channel::tests::a_receive_of_one_lane_sleeps_with_no_identity
+an-identity-is-never-handed-back.patch channel::tests::lanes::an_identity_goes_back_to_its_threads_pool

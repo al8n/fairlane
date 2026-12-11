@@ -228,6 +228,83 @@ fn a_waker_that_panics_costs_a_batch_no_item() {
   );
 }
 
+/// A single receive of a channel of one lane, whose granted reserve's waker panics, unwinds with
+/// that panic and costs no room. Capacity 1, one item queued, and a reserve in line: `try_recv`
+/// takes the item, its pass grants the reserve, and the reserve's waker panics. Afterwards the
+/// reserve, polled, holds its unit, and the lane's three counts add up.
+#[test]
+fn a_waker_that_panics_costs_a_single_receive_no_room() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 7).unwrap();
+  let faults = StdArc::new(Faults::default());
+  let faulty = faults.waker();
+  let mut waiting = tx.reserve(Single);
+  assert!(poll_with(&mut waiting, &faulty).is_pending());
+
+  faults.wake_panics.store(true, SeqCst);
+  let unwound = catch_unwind(AssertUnwindSafe(|| rx.try_recv()));
+  faults.wake_panics.store(false, SeqCst);
+  assert!(unwound.is_err(), "the granted reserve's waker panicked");
+  let Poll::Ready(Ok(permit)) = poll_with(&mut waiting, &faulty) else {
+    panic!("the grant stands: the reserve holds its unit");
+  };
+  three_counts(tx.shared(), &tx.snapshot(), "with the reserve's permit out");
+  drop(permit);
+  three_counts(tx.shared(), &tx.snapshot(), "with the permit given back");
+}
+
+/// A door that lets no waker go makes no `Wakes`. On one thread, a channel of one lane with room
+/// and with items: an awaited send polled to its answer and dropped; an awaited receive polled to
+/// its answer and dropped; a reserve polled to its permit, and the permit's send; `try_send` and
+/// `try_recv`; and a stream's `poll_next`, behind its feature. None of them makes a `Wakes` on
+/// this thread.
+#[cfg(not(loom))]
+#[test]
+fn a_door_that_lets_no_waker_go_makes_no_wakes() {
+  let (tx, rx) = bounded::<u32>(cap(4)).unwrap();
+  let (_, waker) = Probe::new();
+  let made = crate::wake::made();
+  {
+    let mut sending = tx.send(Single, 1);
+    assert!(matches!(
+      poll_with(&mut sending, &waker),
+      Poll::Ready(Ok(()))
+    ));
+  }
+  {
+    let mut receiving = rx.recv();
+    assert!(matches!(
+      poll_with(&mut receiving, &waker),
+      Poll::Ready(Ok(_))
+    ));
+  }
+  {
+    let mut reserving = tx.reserve(Single);
+    let Poll::Ready(Ok(permit)) = poll_with(&mut reserving, &waker) else {
+      panic!("the lane has room");
+    };
+    permit.send(2).unwrap();
+  }
+  tx.try_send(Single, 3).unwrap();
+  assert!(rx.try_recv().unwrap().is_some());
+  #[cfg(feature = "futures-core")]
+  {
+    use futures_core::Stream;
+
+    // A clone's stream: its drop leaves the channel open, and runs no close.
+    let mut stream = rx.clone().into_stream();
+    assert!(matches!(
+      core::pin::Pin::new(&mut stream).poll_next(&mut Context::from_waker(&waker)),
+      Poll::Ready(Some(_))
+    ));
+  }
+  assert_eq!(
+    crate::wake::made(),
+    made,
+    "a door that let no waker go made a `Wakes`"
+  );
+}
+
 /// What a re-entrant policy does inside `owed`.
 #[derive(Debug, Clone, Copy)]
 enum Call {
@@ -542,6 +619,7 @@ fn raw<T, L: Lane, Y: Policy<L>>(shared: &Shared<T, L, Y>, index: usize) -> usiz
   let state = shared.lane_at(index);
   let held = granted(state.grants.load()).saturating_sub(state.received());
   state
+    .fixed
     .capacity
     .saturating_sub(usize::try_from(held).unwrap_or(usize::MAX))
 }

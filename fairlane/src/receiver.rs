@@ -12,7 +12,7 @@ use std::time::Instant;
 use hybrid_array::Array;
 
 use crate::{
-  arrivals::Receive,
+  arrivals::{Receive, pool},
   channel::Shared,
   choice::{Choice, Cut, choose, fits},
   counters::{self, Event},
@@ -336,7 +336,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
           let state = self.lane_at(index);
           let ahead = &mut choice.ahead[index];
           let mut holds = ahead.is_some() || !state.ring.is_empty();
-          if holds && ahead.is_none() && state.lookahead {
+          if holds && ahead.is_none() && state.fixed.lookahead {
             // The oldest stamp is read from the item itself: pop it ahead. Only this lock's holder
             // pops, so the ring keeps the item it showed.
             counters::hit(Event::LookaheadPop);
@@ -411,7 +411,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
           None => break,
         },
       };
-      if state.lookahead {
+      if state.fixed.lookahead {
         // Stored only by this lock's holder, in ordinal order: the lane's `received` never goes
         // backward. `SeqCst`: on a lane that looks ahead this store is how the item's room comes
         // back, and one half of the pair whose other half is a reserve's count of itself in line.
@@ -455,7 +455,11 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   ///   together show every item it holds: one moving from the ring into the lookahead cannot look
   ///   like neither. The lock is let go before any waker runs. A channel of one lane has no
   ///   lookahead, and its ring alone shows what it holds.
-  /// - **The lock is taken only where a receiver waits** on a lane the quota admits.
+  /// - **The lock is taken only where a place is queued** on a lane the quota admits: the line's
+  ///   count of the receives in it with no notice of that lane, read by the same read as a commit's
+  ///   ([`queued`](crate::arrivals::Arrivals::queued)). A receive that holds a lane's notice is
+  ///   awake, and chains after its own take. So a chain beside receives that all hold a notice
+  ///   takes no choice lock.
   /// - **Every lane's notification is made before any waker runs,** each then under its own
   ///   catch. A waker that panics leaves no other lane's receiver asleep. One that blocks for a
   ///   while, as an unpark may, delays the wakes after it without losing them: their notifications
@@ -472,8 +476,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   ///   disposed of, never raised over the unwind.
   pub(crate) fn chain(&self, quota: &Quota<L>) {
     let count = lane_count::<L>();
-    let waited =
-      |index: usize| quota.admits_at(index) && self.lane_at(index).arrivals.waiting() != 0;
+    let waited = |index: usize| quota.admits_at(index) && self.lane_at(index).arrivals.queued();
     if !(0..count).any(waited) {
       return;
     }
@@ -494,6 +497,10 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       if holds.as_slice()[index] {
         *waker = self.notify(index);
       }
+    }
+    // A `Wakes` only where a notice answered a waker.
+    if wakers.as_slice().iter().all(Option::is_none) {
+      return;
     }
     let mut wakes = Wakes::new();
     for waker in wakers.as_mut_slice() {
@@ -522,6 +529,83 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       granted.run();
     }
     took
+  }
+
+  /// One item of any lane, without waiting: the `try_` door of a single receive. On a channel of
+  /// one lane it is [`receive_one_lane`](Self::receive_one_lane). On two lanes or more it is the
+  /// take of a quota of one item into a slot, under its guard ([`try_receive`](Self::try_receive)):
+  /// that take asks the policy.
+  pub(crate) fn try_receive_one(&self) -> Result<Option<Received<T, L>>, Ended> {
+    let quota = Quota::up_to(1);
+    if self.choice().is_none() {
+      return self.receive_one_lane(&quota);
+    }
+    let mut slot = None;
+    match self.try_receive(&quota, &mut slot) {
+      Took::Items(_) => Ok(slot),
+      Took::Nothing => Ok(None),
+      Took::Ended => Err(Ended::new()),
+    }
+  }
+
+  /// One item of a channel of one lane, with no guard for an unwind: the pop, the pass its room
+  /// owes, the chain under `quota`, and then the wakers of the reserves the pass granted. It is in
+  /// no line, so it has none to leave.
+  ///
+  /// **No code of the caller's runs between the pop and the chain,** so nothing there can unwind,
+  /// and no record that an item was taken has a reader. Each call between them, in a build without
+  /// debug assertions:
+  ///
+  /// - [`Ring::pop`](crate::ring::Ring::pop): loads, one compare-and-swap, a move of the item's
+  ///   bytes out of its cell, and one store, beside the bounds-checked index of the cell. Its wait
+  ///   for a push that has claimed the position is a spin hint, or a yield. No code of the item's
+  ///   type runs: an item is moved, never cloned or dropped;
+  /// - the lane's name: a bounds-checked read of a table that holds one name for each lane, and a
+  ///   copy of it;
+  /// - `Granted::new`: two tables on the stack;
+  /// - [`after_receive`](crate::channel::LaneState::after_receive): one load; where it reads a
+  ///   place, one load of the grant word, and the pass. The pass takes the reserve line's lock,
+  ///   read through a poison, which never unwinds; then loads, a compare-and-swap, and the
+  ///   waiters' own list; then the guard's drop lets the lock go. A waker is taken out of its
+  ///   place, and none is woken, cloned or dropped;
+  /// - `Granted::keep`: the waker stored over a `None`, and a flag;
+  /// - the counters' `hit`, in the pop and in the pass: nothing without their switch, and with it
+  ///   an add to a count reached through a `const` `Cell` with no destructor, whose `with` cannot
+  ///   fail.
+  ///
+  /// From the chain on, wakers run, and they are the caller's code. Each runs under a catch, and
+  /// the first panic is raised again by the chain's last step, or by the last step of the grants'
+  /// run. It unwinds through `granted`, whose drop wakes the grants, and after it through the item:
+  /// the wakers before the item's own drop, as on a guarded path.
+  ///
+  /// In a build with debug assertions, an assertion of the crate's own can fire in the list above,
+  /// and so can an overflow check where a profile turns them on: either is a defect of the crate's,
+  /// whose law fails, and nothing waits on that build's chain. A call added between the pop and
+  /// the chain is read against this list. Code that can run the caller's, as a collector that makes
+  /// room or a policy that chooses, needs the guard that every other take keeps.
+  fn receive_one_lane(&self, quota: &Quota<L>) -> Result<Option<Received<T, L>>, Ended> {
+    let state = self.lane_at(0);
+    let Some(popped) = state.ring.pop() else {
+      return if state.ring.is_ended() {
+        Err(Ended::new())
+      } else {
+        Ok(None)
+      };
+    };
+    // Declared before `granted`, so that an unwind out of the chain or out of the grants' run drops
+    // `granted` first: the grants are woken before the item is dropped.
+    let received = Received {
+      item: popped.item,
+      lane: self.name(0),
+      ordinal: popped.ordinal,
+    };
+    let mut granted = Granted::new(self);
+    // The pop moved the head: the item's room is back, and the pass it owes runs here, at the
+    // take's end.
+    granted.keep(0, state.after_receive());
+    self.chain(quota);
+    granted.run();
+    Ok(Some(received))
   }
 }
 
@@ -569,6 +653,38 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Unwind<'_, T, L, Y> {
     wakes.finish();
     if self.spent || self.taken {
       self.shared.chain(self.quota);
+    }
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>> Unwind<'_, T, L, Y> {
+  /// One look of a receive's wait: the take, under this guard. Where it took items, the receive
+  /// leaves its lines with its notice spent and runs the chain the take owes, and the poll answers
+  /// with them; where every lane it admits is closed and empty, it leaves, and the poll answers
+  /// that. A take that found nothing answers nothing.
+  fn look(
+    &mut self,
+    collector: &mut impl Collector<T, L>,
+    granted: &mut Granted<'_, T, L, Y>,
+    wakes: &mut Wakes,
+  ) -> Option<Poll<Result<NonZeroUsize, RecvManyError>>> {
+    let took = self
+      .shared
+      .take(self.quota, collector, granted, &mut self.taken);
+    self.spent = false;
+    match took {
+      Took::Items(held) => {
+        self.arrival.leave(self.shared, true, wakes);
+        // The chain the take owes runs here, once: the guard runs it no more.
+        self.taken = false;
+        self.shared.chain(self.quota);
+        Some(Poll::Ready(Ok(held)))
+      }
+      Took::Ended => {
+        self.arrival.leave(self.shared, true, wakes);
+        Some(Poll::Ready(Err(RecvManyError::Ended)))
+      }
+      Took::Nothing => None,
     }
   }
 }
@@ -1067,13 +1183,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   ///
   /// As [`recv`](Self::recv).
   pub fn try_recv(&self) -> Result<Option<Received<T, L>>, Ended> {
-    let quota = Quota::up_to(1);
-    let mut slot = None;
-    match self.shared.try_receive(&quota, &mut slot) {
-      Took::Items(_) => Ok(slot),
-      Took::Nothing => Ok(None),
-      Took::Ended => Err(Ended::new()),
-    }
+    self.shared.try_receive_one()
   }
 
   /// [`recv`](Self::recv), parking this thread while it waits. It polls as soon as it is woken, so
@@ -1401,7 +1511,8 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Receiver<T, L, Y> {
 pub(crate) struct Arrival<L: Lane> {
   /// Its place in each lane it sleeps on.
   keys: PerLane<Option<Key>, L>,
-  /// Its notification identity while it is in the lines, shared by its places.
+  /// Its notification identity while it is in the lines, shared by its places: on several lanes
+  /// alone. A receive of one lane has none, and its one place's state is its notice.
   receive: Option<Arc<Receive>>,
   /// Whether it is in the lines: from the start of [`sleep`](Self::sleep) to its
   /// [`leave`](Self::leave). Every unwind leaves every line, so it is in the line of every lane
@@ -1418,18 +1529,24 @@ impl<L: Lane> Arrival<L> {
     }
   }
 
-  /// Joins the line of every lane `quota` admits, with a fresh identity. It is called only from
-  /// outside the lines: a panic on a later lane leaves the earlier places to the poll's
-  /// [`Unwind`], which leaves every line.
+  /// Joins the line of every lane `quota` admits. It is called only from outside the lines: a
+  /// panic on a later lane leaves the earlier places to the poll's [`Unwind`], which leaves every
+  /// line.
+  ///
+  /// A receive whose quota admits one lane joins with no identity: its place's state is its
+  /// notice. One whose quota admits several takes an identity from its thread's pool, before its
+  /// first place, each time it joins the lines.
   fn sleep<T, Y: Policy<L>>(&mut self, shared: &Shared<T, L, Y>, quota: &Quota<L>, waker: &Waker) {
     debug_assert!(
       !self.asleep,
       "a receive joins the lines only from outside them"
     );
-    // A fresh identity each time it joins the lines, made before its first place.
-    counters::hit(Event::ReceiveArcAlloc);
-    let receive = Arc::new(Receive::new());
-    self.receive = Some(receive.clone());
+    let several = (0..lane_count::<L>())
+      .filter(|&index| quota.admits_at(index))
+      .nth(1)
+      .is_some();
+    let receive = several.then(pool::take);
+    self.receive = receive.clone();
     self.asleep = true;
     for (index, key) in self.keys.as_mut_slice().iter_mut().enumerate() {
       if quota.admits_at(index) {
@@ -1463,18 +1580,35 @@ impl<L: Lane> Arrival<L> {
   ///
   /// Every line is left before any waker it lets go runs: a waker that blocks then holds up no
   /// lane of this receive's, and a notification can no longer come to a place it is leaving.
+  ///
+  /// - **With an identity,** the identity's swap answers the lane whose notice it held, before any
+  ///   lock, and no line gives it a notice after it. Once every line is left, with no lock held,
+  ///   the identity goes back to its thread's pool, unless a place still holds it.
+  /// - **With none,** a receive of one lane, its one place's leave answers the notice it held: its
+  ///   state, read in the hold of the lock that frees the place. A close's notice reads as held
+  ///   too. Passed on, it finds nobody queued, since the close stored the count at zero; or it
+  ///   wakes one receive that joined after the close, which then reads the lane ended.
   fn leave<T, Y: Policy<L>>(&mut self, shared: &Shared<T, L, Y>, spend: bool, wakes: &mut Wakes) {
     if !self.asleep {
       return;
     }
     self.asleep = false;
     // First the identity, so that no line gives the receive a notice while it leaves.
-    let held = self.receive.take().and_then(|receive| receive.leave());
+    let receive = self.receive.take();
+    let mut held = receive.as_ref().and_then(|receive| receive.leave());
     let mut stored: PerLane<Option<Waker>, L> = PerLane::from_array(Array::from_fn(|_| None));
     for (index, key) in self.keys.as_mut_slice().iter_mut().enumerate() {
       if let Some(key) = key.take() {
-        stored.as_mut_slice()[index] = shared.lane_at(index).arrivals.leave(key);
+        let (waker, notified) = shared.lane_at(index).arrivals.leave(key);
+        stored.as_mut_slice()[index] = waker;
+        if receive.is_none() && notified {
+          held = Some(index);
+        }
       }
+    }
+    // Every line is left, and no lock is held.
+    if let Some(receive) = receive {
+      pool::put(receive);
     }
     // A notice not spent is given again in its lane, once every line is left.
     let passed = held.filter(|_| !spend).and_then(|lane| shared.notify(lane));
@@ -1484,7 +1618,40 @@ impl<L: Lane> Arrival<L> {
     wakes.wake(passed);
   }
 
-  /// Polls one receive to its end.
+  /// Polls a single receive to its end: `recv`'s, and a stream's.
+  ///
+  /// A receive in no line looks first through the door that never waits; only where that finds
+  /// nothing does the poll make its guards and wait ([`wait`](Self::wait)). So a poll that finds
+  /// an item, or the lane ended, at once makes no guard and no `Wakes`. That door's own guard
+  /// serves here: a receive in no line has no line to leave, and where the door's take unwinds
+  /// after its item, the guard chains, and the grants are woken after it.
+  pub(crate) fn poll_one<T, Y: Policy<L>>(
+    &mut self,
+    shared: &Shared<T, L, Y>,
+    quota: &Quota<L>,
+    cx: &mut Context<'_>,
+  ) -> Poll<Result<Received<T, L>, Ended>> {
+    if !self.asleep {
+      match shared.try_receive_one() {
+        Ok(Some(received)) => return Poll::Ready(Ok(received)),
+        Err(ended) => return Poll::Ready(Err(ended)),
+        Ok(None) => {}
+      }
+    }
+    let mut slot = None;
+    match self.wait(shared, quota, cx, &mut slot) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(Ok(_)) => match slot {
+        Some(received) => Poll::Ready(Ok(received)),
+        None => Poll::Pending,
+      },
+      Poll::Ready(Err(_)) => Poll::Ready(Err(Ended::new())),
+    }
+  }
+
+  /// Polls a batch to its end, as [`poll_one`](Self::poll_one) polls a single receive: a receive
+  /// in no line looks first through the door that never waits, under that door's own guard, and
+  /// waits only where that finds nothing.
   pub(crate) fn poll<T, Y: Policy<L>>(
     &mut self,
     shared: &Shared<T, L, Y>,
@@ -1495,6 +1662,29 @@ impl<L: Lane> Arrival<L> {
     if !quota.admits_any() {
       return Poll::Ready(Err(RecvManyError::EmptyQuota));
     }
+    if !self.asleep {
+      match shared.try_receive(quota, collector) {
+        Took::Items(held) => return Poll::Ready(Ok(held)),
+        Took::Ended => return Poll::Ready(Err(RecvManyError::Ended)),
+        Took::Nothing => {}
+      }
+    }
+    self.wait(shared, quota, cx, collector)
+  }
+
+  /// The receive's wait, under its three guards. Entered in no line, it comes from a look that has
+  /// just found nothing: it joins its lines first, and then looks again, in them. Entered in its
+  /// lines, it looks first. Where it finds itself notified and nothing to take, it leaves its lines
+  /// with its notices spent, takes once in no line, and joins again where that take finds nothing.
+  /// A poll that joined, and whose look again found nothing, answers `Pending` with no read of its
+  /// places: the wake of any notice given since is on its way to the waker it stored.
+  fn wait<T, Y: Policy<L>>(
+    &mut self,
+    shared: &Shared<T, L, Y>,
+    quota: &Quota<L>,
+    cx: &mut Context<'_>,
+    collector: &mut impl Collector<T, L>,
+  ) -> Poll<Result<NonZeroUsize, RecvManyError>> {
     // Declared first, so that on an unwind it is dropped last: the granted reserves are woken once
     // the guard below has left the lines and chained.
     let mut granted = Granted::new(shared);
@@ -1510,33 +1700,37 @@ impl<L: Lane> Arrival<L> {
       taken: false,
       armed: true,
     };
+    // Whether this poll joined the lines.
+    let mut joined = false;
     let polled = loop {
-      let took = shared.take(quota, collector, &mut granted, &mut unwind.taken);
-      unwind.spent = false;
-      let arrival = &mut *unwind.arrival;
-      match took {
-        Took::Items(held) => {
-          arrival.leave(shared, true, &mut wakes);
-          // The chain the take owes runs here, once: the guard runs it no more.
-          unwind.taken = false;
-          shared.chain(quota);
-          break Poll::Ready(Ok(held));
-        }
-        Took::Ended => {
-          arrival.leave(shared, true, &mut wakes);
-          break Poll::Ready(Err(RecvManyError::Ended));
-        }
-        Took::Nothing => {}
+      if !unwind.arrival.asleep {
+        unwind.arrival.sleep(shared, quota, cx.waker());
+        joined = true;
       }
-      if !arrival.asleep {
-        arrival.sleep(shared, quota, cx.waker());
-        continue;
+      // The look again, in its lines.
+      if let Some(answer) = unwind.look(collector, &mut granted, &mut wakes) {
+        break answer;
       }
-      if !arrival.woken(shared, cx.waker(), &mut wakes) {
+      // The poll that joined answers `Pending` here, with no read of its places, and takes no
+      // lock for it. The join stored a clone of this poll's own waker in each place. A notice given
+      // since took that waker out of its place, and wakes it once the notifier has let its lock go,
+      // as a close's delivery does: so this task is polled again, and that poll finds its place
+      // notified. Reading the places here would learn only what that wake already carries.
+      if joined {
         break Poll::Pending;
       }
-      arrival.leave(shared, true, &mut wakes);
+      // A later poll reads its places under their locks: to learn of a notice, and to put a new
+      // waker in where the task's waker has changed.
+      if !unwind.arrival.woken(shared, cx.waker(), &mut wakes) {
+        break Poll::Pending;
+      }
+      unwind.arrival.leave(shared, true, &mut wakes);
       unwind.spent = true;
+      // One take in no line, as a receive that has just left its lines: it answers what that take
+      // finds, and where it finds nothing, the receive joins its lines again.
+      if let Some(answer) = unwind.look(collector, &mut granted, &mut wakes) {
+        break answer;
+      }
     };
     if polled.is_ready() {
       unwind.armed = false;
@@ -1555,8 +1749,12 @@ impl<L: Lane> Arrival<L> {
     polled
   }
 
-  /// The receive is dropped: it leaves every line, passing on what it was notified of.
+  /// The receive is dropped: it leaves every line, passing on what it was notified of. A receive in
+  /// no line returns at once, and makes no `Wakes`.
   pub(crate) fn drop_wait<T, Y: Policy<L>>(&mut self, shared: &Shared<T, L, Y>) {
+    if !self.asleep {
+      return;
+    }
     let mut wakes = Wakes::new();
     self.leave(shared, false, &mut wakes);
     wakes.finish();
@@ -1617,15 +1815,7 @@ impl<T, L: Lane, Y: Policy<L>> Future for Recv<'_, T, L, Y> {
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    let mut slot = None;
-    match this.wait.poll(this.shared, &this.quota, cx, &mut slot) {
-      Poll::Pending => Poll::Pending,
-      Poll::Ready(Ok(_)) => match slot {
-        Some(received) => Poll::Ready(Ok(received)),
-        None => Poll::Pending,
-      },
-      Poll::Ready(Err(_)) => Poll::Ready(Err(Ended::new())),
-    }
+    this.wait.poll_one(this.shared, &this.quota, cx)
   }
 }
 

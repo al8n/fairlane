@@ -94,7 +94,8 @@ events! {
   ThreadPark => "thread_park",
   /// One wake of the blocking driver's waker.
   UnparkerWake => "unparker_wake",
-  /// One `Arc` allocated for the identity of a receive.
+  /// One identity allocated for a receive that sleeps on several lanes: its thread's pool held
+  /// none, or its thread's storage was gone. A receive of one lane takes none.
   ReceiveArcAlloc => "receive_arc_alloc",
   /// One acquisition of the choice lock by the take of several lanes.
   ChoiceLock => "choice_lock",
@@ -106,6 +107,9 @@ events! {
   StampSome => "stamp_some",
   /// One read of the policy's stamp as `now`, by the take of several lanes.
   RecvNowStamp => "recv_now_stamp",
+  /// One `Wakes` made: the catch under which a call runs the wakers it lets go. A poll or a drop
+  /// that lets no waker go makes none.
+  WakesMade => "wakes_made",
   /// One item popped ahead by the take of several lanes.
   LookaheadPop => "lookahead_pop",
 }

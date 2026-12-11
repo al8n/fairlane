@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index 542877c..41c22cc 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -595,7 +595,6 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+     let mut granted = Granted::new(self);
+     // The pop moved the head: the item's room is back, and the pass it owes runs here, at the
+     // take's end.
+-    granted.keep(0, state.after_receive());
+     self.chain(quota);
+     granted.run();
+     Ok(Some(received))

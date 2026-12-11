@@ -474,7 +474,7 @@ fn ma8_a_chain_sees_an_item_moving_into_the_lookahead() {
     let woken = std::sync::Arc::new(Woken(Flag::new(false)));
     let key = tx.shared().lane_at(1).arrivals.listen(
       std::task::Waker::from(woken.clone()),
-      loom::sync::Arc::new(crate::arrivals::Receive::new()),
+      Some(loom::sync::Arc::new(crate::arrivals::Receive::new())),
     );
     let taker = {
       let tx = tx.clone();

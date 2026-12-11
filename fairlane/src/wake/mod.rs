@@ -13,11 +13,16 @@ use std::{
   thread,
 };
 
+use crate::counters::{self, Event};
+
 /// Wakers being run: woken or dropped, each under its own catch. It keeps the first panic, to be
 /// raised by [`finish`](Self::finish), and drops every later one at once.
 ///
 /// Dropped without [`finish`](Self::finish), on an unwind for instance, it disposes of the panic
 /// it holds.
+///
+/// A call that lets no waker go makes none. One is made only where a waker is held for certain,
+/// where a close runs, or once a test has found a waker held.
 #[must_use = "`finish` raises a waker's panic again"]
 pub(crate) struct Wakes {
   /// The first panic held.
@@ -25,8 +30,13 @@ pub(crate) struct Wakes {
 }
 
 impl Wakes {
+  /// A holder of no panic yet. It counts itself under the counters' switch, and in the unit laws
+  /// on the thread that makes it ([`made`]).
   #[inline]
-  pub(crate) const fn new() -> Self {
+  pub(crate) fn new() -> Self {
+    counters::hit(Event::WakesMade);
+    #[cfg(all(test, not(loom)))]
+    let _ = MADE.try_with(|made| made.set(made.get() + 1));
     Self { panic: None }
   }
 
@@ -61,24 +71,49 @@ impl Wakes {
     }
   }
 
-  /// Raises the first panic again, unless the thread is already unwinding.
+  /// Raises the first panic again, unless the thread is already unwinding: one test of the panic
+  /// held, and the rest out of line.
+  #[inline]
   pub(crate) fn finish(mut self) {
     if let Some(panic) = self.panic.take() {
-      if thread::panicking() {
-        dispose(panic);
-      } else {
-        resume_unwind(panic);
-      }
+      raise(panic);
     }
   }
 }
 
 impl Drop for Wakes {
+  /// One test of the panic held, and its disposal out of line.
+  #[inline]
   fn drop(&mut self) {
     if let Some(panic) = self.panic.take() {
       dispose(panic);
     }
   }
+}
+
+/// What [`Wakes::finish`] does with the first panic it held: raises it again, or disposes of it
+/// where the thread is already unwinding, since a second panic there would abort the process.
+#[cold]
+fn raise(panic: Box<dyn Any + Send>) {
+  if thread::panicking() {
+    dispose(panic);
+  } else {
+    resume_unwind(panic);
+  }
+}
+
+#[cfg(all(test, not(loom)))]
+std::thread_local! {
+  /// The `Wakes` made on this thread. A `const` count with no destructor, so it is reached for the
+  /// thread's whole life, inside a thread-local's destructor too.
+  static MADE: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// The `Wakes` made on this thread so far: how a law tells that a door which let no waker go made
+/// none.
+#[cfg(all(test, not(loom)))]
+pub(crate) fn made() -> usize {
+  MADE.try_with(core::cell::Cell::get).unwrap_or(0)
 }
 
 /// Drops a caught panic's payload, and each payload its drop panics with in turn, each under a
@@ -88,6 +123,7 @@ impl Drop for Wakes {
 /// drop gives back: another channel's permit, for instance. So none is forgotten, however long
 /// the chain. A chain that never ends is a destructor that never returns, like a loop in a `Drop`:
 /// the user's code, and its to end.
+#[cold]
 pub(crate) fn dispose(payload: Box<dyn Any + Send>) {
   let mut payload = payload;
   while let Err(again) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
@@ -215,7 +251,12 @@ impl Spare {
 }
 
 impl Drop for Spare {
+  /// Where it keeps no waker, it lets none go, and returns at once with no `Wakes`.
+  #[inline]
   fn drop(&mut self) {
+    if self.wakers.iter().all(Option::is_none) {
+      return;
+    }
     let mut wakes = Wakes::new();
     for waker in &mut self.wakers {
       wakes.discard(waker.take());

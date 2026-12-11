@@ -1,13 +1,13 @@
 diff --git a/fairlane/src/arrivals.rs b/fairlane/src/arrivals.rs
-index aa737d4..a090f22 100644
+index d8364e0..e6ad67d 100644
 --- a/fairlane/src/arrivals.rs
 +++ b/fairlane/src/arrivals.rs
-@@ -154,7 +154,7 @@ impl Arrivals {
-   pub(crate) fn leave(&self, key: Key) -> Option<Waker> {
-     counters::hit(Event::ArrivalsLineLock);
-     let mut line = lock(&self.line);
+@@ -241,7 +241,7 @@ impl Arrivals {
+     // Read in the hold that frees the place: a notice given to it is in its state by now, and
+     // none can come after.
+     let notified = line.state(&key) != State::Queued;
 -    let stored = line.leave(key);
 +    let (_, stored) = line.remove(key);
-     self.count.fetch_sub(1, Ordering::SeqCst);
-     stored
-   }
+     self.quiet.waiting.fetch_sub(1, Ordering::SeqCst);
+     self.publish(&line);
+     (stored, notified)
