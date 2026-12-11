@@ -198,3 +198,103 @@ fn a_receive_that_unwinds_runs_its_passes() {
     "the reserve holds its unit"
   );
 }
+
+/// A reserve's waker that reads, at its first wake, whether a receive's waker has run before it.
+/// The read is made inside the wake, where the chain must have run already. A panic there would be
+/// caught, and disposed of on the receive's unwind, so the waker keeps what it read, for the law to
+/// assert.
+struct ChainedFirst {
+  /// The probe of the receive that the chain wakes.
+  receive: StdArc<Probe>,
+  /// Set at the first wake.
+  woken: AtomicBool,
+  /// What the first wake read: whether the receive's waker had run.
+  chained: AtomicBool,
+}
+
+impl std::task::Wake for ChainedFirst {
+  fn wake(self: StdArc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &StdArc<Self>) {
+    if !self.woken.swap(true, Ordering::SeqCst) {
+      self.chained.store(self.receive.take(), Ordering::SeqCst);
+    }
+  }
+}
+
+/// Lane A express and full, with a reserve in its line; two receives of lane B alone, the older
+/// notified by B's commit and the younger asleep; an item in C; a policy that panics when it is
+/// asked. `batch` takes A's item, by express, and the policy panics at its second choice, between
+/// B and C. From its first item the batch owes the chain, and its guard runs it on the unwind: the
+/// chain wakes the younger receive of B, for B's item, before the reserve that A's pass granted is
+/// woken. So the reserve's waker reads that receive woken, and the reserve holds its unit.
+fn unwind_a_partial_batch<R>(batch: impl FnOnce(&Receiver<u32, Three, Panicky>) -> R) {
+  let options = Options::from_fn(|lane| match lane {
+    Three::A => LaneOptions::new(cap(1)).with_express(true),
+    Three::B | Three::C => LaneOptions::new(cap(1)),
+  });
+  let (tx, rx) = channel_with::<u32, Three, Panicky>(options, Panicky::default()).unwrap();
+  let only_b = || Quota::up_to(1).lanes(Three::B..=Three::B);
+  let (older_probe, older_waker) = Probe::new();
+  let (younger_probe, younger_waker) = Probe::new();
+  let (mut older_batch, mut younger_batch) = (Vec::new(), Vec::new());
+  let mut older = rx.recv_many(&mut older_batch, only_b());
+  let mut younger = rx.recv_many(&mut younger_batch, only_b());
+  assert!(poll_with(&mut older, &older_waker).is_pending());
+  assert!(poll_with(&mut younger, &younger_waker).is_pending());
+  tx.try_send(Three::B, 1).unwrap();
+  assert!(
+    older_probe.take(),
+    "B's commit notified the older receive of B"
+  );
+  tx.try_send(Three::A, 0).unwrap();
+  tx.try_send(Three::C, 2).unwrap();
+  assert!(!younger_probe.take(), "the younger receive of B sleeps");
+  let watch = StdArc::new(ChainedFirst {
+    receive: younger_probe,
+    woken: AtomicBool::new(false),
+    chained: AtomicBool::new(false),
+  });
+  let watching = std::task::Waker::from(watch.clone());
+  let mut reserve = tx.reserve(Three::A);
+  assert!(poll_with(&mut reserve, &watching).is_pending(), "A is full");
+
+  rx.policy().armed.store(true, Ordering::SeqCst);
+  let unwound = catch_unwind(AssertUnwindSafe(|| batch(&rx)));
+  rx.policy().armed.store(false, Ordering::SeqCst);
+  assert!(unwound.is_err(), "the policy panicked at the second choice");
+  assert!(
+    watch.woken.load(Ordering::SeqCst),
+    "A's pass granted the reserve, and woke it"
+  );
+  assert!(
+    watch.chained.load(Ordering::SeqCst),
+    "the reserve's waker ran before the chain woke the younger receive of B"
+  );
+  assert!(
+    matches!(poll_with(&mut reserve, &watching), Poll::Ready(Ok(_))),
+    "the reserve holds its unit"
+  );
+}
+
+/// [`unwind_a_partial_batch`], by `try_recv_many`: its guard chains before the `Granted` wakes.
+#[test]
+fn a_partial_batch_that_unwinds_chains_before_its_grants_wake() {
+  let mut batch = Vec::new();
+  unwind_a_partial_batch(|rx| rx.try_recv_many(&mut batch, 3));
+  let lanes: Vec<Three> = batch.iter().map(Received::lane).collect();
+  assert_eq!(lanes, [Three::A], "the batch holds A's item");
+}
+
+/// [`unwind_a_partial_batch`], by an awaited batch at its first poll, which unwinds where it has
+/// spent no notification: its guard chains, for the item its take took, before the `Granted` wakes.
+#[test]
+fn an_awaited_partial_batch_that_unwinds_chains_before_its_grants_wake() {
+  let (_, waker) = Probe::new();
+  let mut batch = Vec::new();
+  unwind_a_partial_batch(|rx| poll_with(&mut rx.recv_many(&mut batch, 3), &waker));
+  let lanes: Vec<Three> = batch.iter().map(Received::lane).collect();
+  assert_eq!(lanes, [Three::A], "the batch holds A's item");
+}

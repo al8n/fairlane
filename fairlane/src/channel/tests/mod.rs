@@ -325,7 +325,12 @@ fn a_batch_stops_where_its_collector_has_no_room() {
     room: 1,
   };
   assert!(matches!(
-    tx.shared().take(&Quota::up_to(8), &mut collector, &mut Granted::new(tx.shared())),
+    tx.shared().take(
+      &Quota::up_to(8),
+      &mut collector,
+      &mut Granted::new(tx.shared()),
+      &mut false
+    ),
     Took::Items(held) if held.get() == 1
   ));
   assert_eq!(collector.items.len(), 1);
@@ -349,7 +354,12 @@ fn a_batch_stops_where_its_collector_has_no_room() {
     room: 2,
   };
   assert!(matches!(
-    tx.shared().take(&Quota::up_to(8), &mut collector, &mut Granted::new(tx.shared())),
+    tx.shared().take(
+      &Quota::up_to(8),
+      &mut collector,
+      &mut Granted::new(tx.shared()),
+      &mut false
+    ),
     Took::Items(held) if held.get() == 2
   ));
   let snapshot = tx.snapshot();
@@ -520,7 +530,8 @@ fn an_empty_lane_asks_its_collector_for_no_room() {
     tx.shared().take(
       &Quota::up_to(4),
       &mut NoRoom,
-      &mut Granted::new(tx.shared())
+      &mut Granted::new(tx.shared()),
+      &mut false
     ),
     Took::Nothing
   ));
@@ -529,7 +540,8 @@ fn an_empty_lane_asks_its_collector_for_no_room() {
     tx.shared().take(
       &Quota::up_to(4),
       &mut NoRoom,
-      &mut Granted::new(tx.shared())
+      &mut Granted::new(tx.shared()),
+      &mut false
     ),
     Took::Ended
   ));
@@ -539,7 +551,8 @@ fn an_empty_lane_asks_its_collector_for_no_room() {
     tx.shared().take(
       &Quota::up_to(4),
       &mut NoRoom,
-      &mut Granted::new(tx.shared())
+      &mut Granted::new(tx.shared()),
+      &mut false
     ),
     Took::Nothing
   ));

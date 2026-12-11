@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index f57ee53..40a2326 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -631,7 +631,6 @@ impl<'a, 'g, T, L: Lane, Y: Policy<L>> Passes<'a, 'g, T, L, Y> {
+   #[inline]
+   fn owe(&mut self, index: usize) {
+     self.owed.as_mut_slice()[index] = true;
+-    *self.taken = true;
+   }
+ }
+ 
