@@ -26,6 +26,13 @@
 //! and compares again, with the truth: a refusal by the count is made only on a limit loaded after
 //! the word it compares.
 //!
+//! **A unit back with no item,** a permit dropped unsent, a guard's unwind or a fan-out's
+//! give-back, is one `fetch_sub`, which reads the flags in the same step. Where it reads
+//! `WAITING`, its caller runs a pass before it returns. Where it reads the flag clear, its caller
+//! loads the count of places queued after that step, and runs the pass where the count reads one:
+//! a reserve may be inside its join's look then, its place counted and the flag not yet set
+//! ([`reserves`](crate::reserves)).
+//!
 //! **While `WAITING` is set,** a unit that the counts show free is one that a call still in
 //! progress gave back and has not yet passed on. It is granted to the oldest reserve in line by the
 //! time that call returns: by its own pass, or by another call's pass that runs first. Where every
@@ -276,9 +283,17 @@ impl Grants {
   /// `fetch_sub`, `SeqCst`, which reads the flag in the same step. True where the word had
   /// `WAITING`: a reserve waits in line, and the caller runs a pass before it returns.
   ///
+  /// False where the flag was clear. The caller then owes one `SeqCst` load of the line's count of
+  /// places queued, after this step, and the pass where it reads a place: a join may be inside its
+  /// look, its place counted and the flag not yet set, and a take and this give-back can leave the
+  /// word as that look read it. This step and that load are one side of a pair; the join's count
+  /// of its place and its load of the word are the other. A give-back that no join can be looking
+  /// beside owes no load: one under the line's lock, which every look holds, and one that reads
+  /// `SEALED`, after which no join counts a place.
+  ///
   /// It asserts nothing. It runs in drops, where a panic during an unwind would abort the process:
   /// a unit given back twice shows in the counts, as a lane that reads full.
-  #[must_use = "a give-back that read `WAITING` owes a pass"]
+  #[must_use = "a give-back owes a pass where it read `WAITING`, and a load of the count where not"]
   #[inline]
   pub(crate) fn give_back(&self) -> bool {
     counters::hit(Event::GiveCalls);
@@ -309,14 +324,14 @@ impl Grants {
   ///
   /// It is the only place that sets the flag: never by `fetch_or`, and never by a retry that
   /// carries one look's verdict into a second attempt. Where the word has moved since the look,
-  /// the step fails and the look runs again, which sees a unit given back meanwhile. The step can
-  /// succeed on a word that moved and moved back, a unit given back and taken again in between:
-  /// the word holds the count and both flags, and while the caller holds the line's lock only a
-  /// take raises the count, so every unit given back that this step cannot see was taken again. A
-  /// unit then free beside the flag came back through a receive after the look; that receive
-  /// loads the count of places queued once it has moved `received`, finds the caller's place
-  /// there, and so owes a pass. Set any other way, the flag could stand beside a free unit that no
-  /// call still owes a pass.
+  /// the step fails, and the look runs again: it sees a unit given back meanwhile, and where that
+  /// unit is still free, grants it to the caller's own place in the same hold, which nobody need
+  /// wake. The step can succeed on a word that moved and moved back: while the caller holds the
+  /// line's lock only takes and give-backs move the count, and those in between balance: a unit
+  /// taken and given back, or given back and taken again. A unit then free beside the flag came
+  /// back after the look: through a receive, which loads the count of places queued once it has
+  /// moved `received`, or through a give-back that read the flag clear, which loads that count
+  /// after its step. Either finds the caller's place there, and owes a pass.
   #[inline]
   pub(crate) fn wait(&self, read: u64) -> bool {
     // `SeqCst` on success: `WAITING` is set in the step that reads the word unchanged. On failure

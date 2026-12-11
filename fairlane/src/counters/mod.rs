@@ -56,7 +56,8 @@ events! {
   TakeLimitRead => "take_limit_read",
   /// One unit given back with no item: one call of `Grants::give_back`.
   GiveCalls => "give_calls",
-  /// One give-back that read a reserve in line, and owes a grant pass.
+  /// One give-back whose own step read `WAITING`, and owes a grant pass. A give-back that read the
+  /// flag clear, and found a place in the count after it, runs a pass too, and is not counted here.
   GiveWaiting => "give_waiting",
   /// One grant pass of a lane's reserve line, which took the line's lock.
   PassCalls => "pass_calls",

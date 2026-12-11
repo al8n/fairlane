@@ -1022,6 +1022,55 @@ fn mr6_a_dropped_permit_and_a_reserve_about_to_wait() {
   });
 }
 
+/// A take and its give-back beside a reserve about to wait. Capacity 2, two items queued. J, an
+/// owned reserve, is polled once; R takes a batch of two; S calls `try_reserve`, and drops the
+/// permit unsent where it took one. S's take spends room that R's batch made, and its give-back
+/// leaves the word as J's look may have read it, so J's step that sets `WAITING` can succeed after
+/// both: two units free, and one place queued. The give-back reads the flag clear, then loads the
+/// count of places queued; where J's look missed it, that load reads J's place, and its pass
+/// grants J before S returns. So where S held a permit and J's poll answered `Pending`, a
+/// `try_reserve` made once J and S have returned takes a unit, whether or not R has run its own
+/// pass. It is made before R is joined, and judged after the joins.
+#[test]
+fn mr8_a_take_and_its_give_back_beside_a_reserve_about_to_wait() {
+  model(|| {
+    let (tx, rx) = channel(2);
+    tx.try_send(Single, 0).unwrap();
+    tx.try_send(Single, 1).unwrap();
+    let mut reserve = tx.reserve_owned(Single);
+    let joiner = thread::spawn(move || {
+      let polled = poll_once(&mut reserve);
+      (polled, reserve)
+    });
+    let receiver = thread::spawn(move || {
+      let mut batch = Vec::new();
+      let took = rx.try_recv_many(&mut batch, 2);
+      (took, rx)
+    });
+    let sender = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        let held = tx.try_reserve(Single).map(drop).is_ok();
+        (held, tx)
+      })
+    };
+    let (polled, reserve) = joiner.join().unwrap();
+    let (held, s_tx) = sender.join().unwrap();
+    // Before R is joined, while its own pass may be owed still.
+    let after = (held && polled.is_pending()).then(|| tx.try_reserve(Single).map(drop));
+    let (took, rx) = receiver.join().unwrap();
+    assert_eq!(took, Ok(2), "the batch took both items");
+    if let Some(after) = after {
+      assert_eq!(
+        after,
+        Ok(()),
+        "a try_reserve answered `Full` beside a unit that no reserve in line was owed"
+      );
+    }
+    drop((polled, reserve, rx, s_tx, tx));
+  });
+}
+
 /// A `try_reserve` after two receives. Capacity 2, two items queued. A receives twice, then calls
 /// `try_reserve` and drops the permit at once; B, an owned reserve, is polled once by hand. Each of
 /// A's receives runs its pass before it returns, so where B counted its place before a receive's

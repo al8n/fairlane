@@ -238,8 +238,9 @@ impl<T, S: Copy> LaneState<T, S> {
   }
 
   /// One unit back to the lane with no item: one read-modify-write of the grant word, which reads
-  /// `WAITING` in the same step. Where it does, the pass runs before this returns. Answers what the
-  /// pass left, for the caller to run once its own state changes are done.
+  /// `WAITING` in the same step. Where it does, the pass runs before this returns; where it does
+  /// not, one load of the count of reserves in line follows, and the pass runs where it reads one.
+  /// Answers what the pass left, for the caller to run once its own state changes are done.
   #[inline]
   pub(crate) fn release(&self) -> Pass {
     self.reserves.release(&self.grants, || self.received())
@@ -382,11 +383,14 @@ impl<T, S: Copy> Refund<'_, T, S> {
   /// The push was refused: the one give-back. The guard is disarmed first, and the unit given back
   /// only then, so that not even an unwind out of the give-back finds the guard armed.
   ///
-  /// It runs no pass. A push is refused by a closed lane, whose room was sealed before its ring was
-  /// marked, or by a spent lane, which the settle shuts first. Either way the word reads `SEALED`,
-  /// and the seal cleared `WAITING`, which never stands beside it: the give-back reads no reserve
-  /// in line, and owes no pass. A settle is no drop, so the check below never runs during an
-  /// unwind.
+  /// It runs no pass, and loads no count of reserves in line. A push is refused by a closed lane,
+  /// whose room was sealed before its ring was marked, or by a spent lane, which the settle shuts
+  /// first. Either way the word reads `SEALED`, and the seal cleared `WAITING`, which never stands
+  /// beside it: the give-back reads no reserve in line. Nor is a join inside its look: a join reads
+  /// the seal under the line's lock before it counts a place, and a look that came before the seal
+  /// ended before the seal took that lock. So nobody is owed a pass. A settle is no drop, so the
+  /// check below never runs during an unwind. It checks the flag alone: the seal stores the
+  /// count's zero after its step on the word, and a push can be refused between the two.
   #[inline]
   fn give_back(self) {
     let state = self.0;

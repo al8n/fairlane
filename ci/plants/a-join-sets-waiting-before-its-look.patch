@@ -1,12 +1,12 @@
 diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
-index 1bb2e51..71926c0 100644
+index f4eed30..ce92460 100644
 --- a/fairlane/src/reserves/mod.rs
 +++ b/fairlane/src/reserves/mod.rs
-@@ -236,6 +236,7 @@ impl Reserves {
+@@ -243,6 +243,7 @@ impl Reserves {
      self.quiet.parked.fetch_add(1, Ordering::SeqCst);
-     // The pair's point on this side, under loom: after the count, before the look.
+     // The point of both pairs on this side, under loom: after the count, before the look.
      pair_fence();
 +    let _ = grants.wait(grants.load());
      let polled = loop {
-       // `SeqCst`, though it could be weaker: every decision on its count is checked by a
-       // compare-and-swap below, and its flags change only under the lock this holder holds.
+       // `SeqCst`: the look's half of the give-backs' pair, as the load of `received` below is of
+       // the receives'. The compare-and-swaps below check that the word has not moved since this

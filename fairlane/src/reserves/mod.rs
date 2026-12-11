@@ -19,17 +19,21 @@
 //! - **A call that gives a unit back and learns of a reserve in line runs a pass before it
 //!   returns:** under the lock, while a place is queued and the lane has room, the oldest is
 //!   granted. A unit given back with no item learns of it from its own read-modify-write of the
-//!   word, which reads `WAITING`; a receive, from its load of `in_line` once it has moved
-//!   `received`. The pass's first waker is taken out for the caller; each further one is left owed
-//!   in its place, for the caller to dispatch. No waker runs in the pass, and none under the lock.
+//!   word, where that step reads `WAITING`, and otherwise from one load of `in_line` after it; a
+//!   receive, from its load of `in_line` once it has moved `received`. The pass's first waker is
+//!   taken out for the caller; each further one is left owed in its place, for the caller to
+//!   dispatch. No waker runs in the pass, and none under the lock.
 //! - **No instant of a grant is fixed at the pop.** A unit that comes back is granted within the
 //!   call that gave it, by its return, where its pass runs. With two gives and one reserve in
 //!   line, the pass that runs first grants it, whichever pop came first.
-//! - **A join** counts its place, then looks at the word and at `received`: a receive moves
-//!   `received`, then loads the count. In the one total order of the `SeqCst` operations, the
-//!   later of the two loads follows the other side's write, and reads it. So a join that ends with
-//!   its place queued is seen by every receive from then on, and each of them runs a pass before it
-//!   returns.
+//! - **A join** counts its place, then looks at the word and at `received`. A receive moves
+//!   `received`, then loads the count; a unit given back with no item moves the word, then, where
+//!   its step read no `WAITING`, loads the count. Each is a pair with the join: in the one total
+//!   order of the `SeqCst` operations, the later of the two loads, the look's and the count's,
+//!   follows the other side's write, and reads it. So a unit that comes back unseen by a join's
+//!   look is owed a pass by the call that gave it, which finds the place in the count; and once a
+//!   join ends with its place queued, every call that gives a unit back finds it, in the count or
+//!   in the flag, and runs a pass before it returns.
 //! - **When a reserve begins to wait:** at some instant between its join's look that found no room
 //!   and the compare-and-swap that set `WAITING`; or behind others, within the hold of the lock in
 //!   which it read the flag set.
@@ -132,7 +136,8 @@ pub(crate) struct Reserves {
   /// The line, under its lock, on a cache line of its own.
   line: CachePadded<Mutex<Waiters>>,
   /// The counts that the slow paths alone write, on a cache line of their own: a receive loads
-  /// `in_line` at each take, and a reserve's join, grant or leave writes it.
+  /// `in_line` at each take, and a give-back whose step read no `WAITING` at each unit; a
+  /// reserve's join, grant or leave writes it.
   quiet: CachePadded<Quiet>,
 }
 
@@ -228,17 +233,21 @@ impl Reserves {
     // follows.
     line.make_room();
     *wait = Wait::Waiting(line.insert(fresh, ()));
-    // `SeqCst`: one half of the pair. This join counts its place, then looks; a receive moves
-    // `received`, then loads this count. The later of the two loads in the one total order reads
-    // the other side's write: a pop that the look misses finds this place in the count, and runs a
-    // pass. The order of the line: the count rises before `WAITING` is set.
+    // `SeqCst`: this side of two pairs. This join counts its place, then looks; a receive moves
+    // `received`, then loads this count; a unit given back with no item moves the word, then loads
+    // this count where its step read no `WAITING`. The later of the two loads in the one total
+    // order reads the other side's write: a pop or a give-back that the look misses finds this
+    // place in the count, and runs a pass. The order of the line: the count rises before `WAITING`
+    // is set.
     self.quiet.in_line.fetch_add(1, Ordering::SeqCst);
     self.quiet.parked.fetch_add(1, Ordering::SeqCst);
-    // The pair's point on this side, under loom: after the count, before the look.
+    // The point of both pairs on this side, under loom: after the count, before the look.
     pair_fence();
     let polled = loop {
-      // `SeqCst`, though it could be weaker: every decision on its count is checked by a
-      // compare-and-swap below, and its flags change only under the lock this holder holds.
+      // `SeqCst`: the look's half of the give-backs' pair, as the load of `received` below is of
+      // the receives'. The compare-and-swaps below check that the word has not moved since this
+      // load, but a take and a give-back can move it and move it back: such a give-back, which
+      // this load misses, finds this place in its load of the count, and runs a pass.
       let word = grants.load();
       // Older places are queued, and every unit the counts show free is owed a pass by a call
       // that has not returned, which grants them in line order. A join that granted them would
@@ -416,12 +425,30 @@ impl Reserves {
     Some(sealed)
   }
 
-  /// One unit back with no item: [`Grants::give_back`], and the pass where it read a reserve in
-  /// line. Answers what the pass left, for the caller to run once its own state changes are done.
+  /// One unit back with no item: [`Grants::give_back`], and the pass where a reserve is in line.
+  /// Where the give-back's step reads `WAITING`, the pass runs; where it reads the flag clear, one
+  /// load of `in_line` follows, and the pass runs where that load reads a place. Answers what the
+  /// pass left, for the caller to run once its own state changes are done.
+  ///
+  /// The load is for a join inside its look, its place counted and the flag not yet set. A take
+  /// and this give-back can leave the word as that look read it, and the step that sets the flag
+  /// then succeeds beside this unit: had this call returned with no pass, the flag would stand
+  /// beside a unit that no call still owes a pass. Its cost is that one load, on no hot path: a
+  /// permit dropped unsent, a guard's unwind and a fan-out's give-back call this, and a send that
+  /// commits or a receive does not.
   pub(crate) fn release(&self, grants: &Grants, received: impl Fn() -> u64) -> Pass {
     let waiting = grants.give_back();
     if !waiting {
-      return Pass::nothing();
+      // The pair's point on this side, under loom: after the give-back, before the load.
+      pair_fence();
+      // `SeqCst`: the pair's other half. A join counts its place, then loads the word; this
+      // give-back moved the word before this load. Of the two loads, the later in the one total
+      // order reads the other side's write: where the join's look missed this unit, this load
+      // reads its place. The pass then takes the lock after that look, and grants the place where
+      // the lane has room.
+      if self.quiet.in_line.load(Ordering::SeqCst) == 0 {
+        return Pass::nothing();
+      }
     }
     self.pass(grants, received)
   }
@@ -527,6 +554,9 @@ impl Reserves {
       0 => {
         // No place is queued, and the room is not sealed: a seal takes this lock, and would have
         // closed the leaving place. So the word reads no `WAITING`, and nobody is owed a pass.
+        // Nor the load of `in_line` that a give-back owes where it reads the flag clear: a join
+        // counts its place and looks in one hold of this lock, which this call holds, so no join
+        // is inside its look, and the count reads no place.
         let _ = grants.give_back();
         None
       }
