@@ -189,3 +189,4 @@ a-receive-that-unwinds-runs-no-pass.patch channel::tests::room::a_receive_that_u
 a-pass-leaves-its-owed-wakes.patch channel::tests::a_batch_wakes_every_reserve_it_grants
 the-take-of-one-lane-makes-room-before-it-looks.patch channel::tests::an_empty_lane_asks_its_collector_for_no_room
 a-run-yields-its-items-last-first.patch channel::tests::differential::x5_a_batch_of_one_lane_equals_single_receives
+a-closed-place-is-removed-by-its-reserve.patch reserves::tests::a_dropped_reserve_that_finds_its_place_closed_leaves_its_wake_owed

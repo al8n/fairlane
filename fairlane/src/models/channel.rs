@@ -1481,3 +1481,48 @@ fn mr9_a_give_back_beside_the_last_receivers_close() {
     drop((a, b, c, tx));
   });
 }
+
+/// A reserve polled again beside the last receiver's close. Capacity 1: one item queued, whose
+/// destructor records whether W's flag is set; W, an owned reserve, waits behind it under that
+/// flag. P polls W again, with the same waker; R drops the last receiver, which seals the lane,
+/// closes W's place and leaves its wake owed there. Where P reads the seal clear and takes the
+/// line's lock after the seal, it finds W's place closed, and leaves the place, and the wake owed
+/// in it, to R. So in every schedule R wakes W before it drops the item, and W is counted as
+/// waiting until P's poll ends its wait, and once.
+///
+/// A reserve dropped in P's place is no law here: one dropped before the seal leaves with its
+/// place and its waker, and nobody owes it a wake, so no reading after the fact tells it from a
+/// drop that read the seal clear and found its place closed. The reserves' unit laws stand that
+/// drop beside a close by hand.
+#[test]
+fn mr10_a_reserve_polled_again_beside_the_last_receivers_close() {
+  model(|| {
+    let (tx, rx) = bounded::<Witness>(NonZeroUsize::MIN).unwrap();
+    let (flag, waker) = flagged();
+    let saw = Arc::new(AtomicBool::new(false));
+    let item = Witness {
+      flag,
+      saw: saw.clone(),
+    };
+    tx.try_send(Single, item).unwrap();
+    let mut reserve = tx.reserve_owned(Single);
+    assert!(poll_with(&mut reserve, &waker).is_pending());
+    let poller = thread::spawn(move || {
+      let polled = poll_with(&mut reserve, &waker).map_ok(drop);
+      (polled, reserve)
+    });
+    let receiver = thread::spawn(move || drop(rx));
+    let (polled, reserve) = poller.join().unwrap();
+    receiver.join().unwrap();
+    assert!(
+      saw.load(SeqCst),
+      "a close's wake was dropped by the reserve it was owed to"
+    );
+    assert_eq!(
+      tx.snapshot().senders_waiting(Single),
+      usize::from(polled.is_pending()),
+      "a reserve whose place was closed is counted as waiting, or counted out twice"
+    );
+    drop((reserve, tx));
+  });
+}

@@ -11,7 +11,7 @@ use crate::{
   reserves::{Reserves, Wait},
   sync::lock,
   testing::{Faults, Probe, poll_with},
-  wake::Spare,
+  wake::{Spare, Wakes},
 };
 
 fn channel_of_one() -> (Sender<u32>, Receiver<u32>) {
@@ -321,4 +321,41 @@ fn a_reserve_about_to_join_reads_the_seal_before_the_lock() {
     "a reserve about to join waited for the line's lock"
   );
   assert!(told, "it answered the seal's proof, and its wait is over");
+}
+
+/// A reserve dropped beside a close, which read the seal before the seal and takes the line's lock
+/// after it. It finds its place closed, and leaves the place, with the wake that the close left
+/// owed in it, to the call that sealed: that call's dispatch runs the wake. The read before the
+/// seal is stood for by a room that no close has sealed: the word as that read found it. A loom
+/// model cannot judge this drop by what it leaves: one made before the seal leaves with its place
+/// and its waker, and is owed no wake.
+#[test]
+fn a_dropped_reserve_that_finds_its_place_closed_leaves_its_wake_owed() {
+  let reserves = Reserves::new();
+  let room = Grants::new(0);
+  let (probe, waker) = Probe::new();
+  let mut wait = Wait::Start;
+  let mut spare = Spare::new();
+  assert!(
+    reserves
+      .begin(&room, || 0, &mut wait, waker.clone(), &mut spare)
+      .is_pending(),
+    "a lane with no room puts the reserve in line"
+  );
+  let (_, mine) = reserves.close(&room);
+  assert!(mine, "this close sealed the room");
+
+  let read_before_the_seal = Grants::new(0);
+  let left = reserves.leave(&read_before_the_seal, &mut wait);
+  assert!(matches!(wait, Wait::Done), "the reserve's wait is over");
+  assert_eq!(reserves.parked(), 0, "the reserve is counted out once");
+  assert!(left.granted.is_none(), "a closed place passes on no grant");
+  let mut wakes = Wakes::new();
+  left.run(&mut wakes);
+  reserves.dispatch(&mut wakes);
+  wakes.finish();
+  assert!(
+    probe.take(),
+    "a close's wake was dropped by the reserve it was owed to"
+  );
 }

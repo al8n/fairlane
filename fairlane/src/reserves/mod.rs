@@ -46,6 +46,11 @@
 //!   lets the lock go. A reserve in line then leaves its place where it is. The close closed that
 //!   place and settled a grant it held, so nothing of the lane's rests on it; the place, and the
 //!   wake owed in it, are the closer's, in a line that takes no waiter again.
+//! - **A reserve never frees a place that a close has closed.** Its read of the seal can come
+//!   before the seal, and its lock after it: a later poll or its drop then finds its place closed
+//!   under the lock, and leaves it where it is, as a reserve that read the seal does. Freed, the
+//!   place would take out the wake that the close left owed in it, and the reserve would drop that
+//!   wake unwoken: the sealing call would never run a wake it owes.
 //! - **No user code runs under the lock.** A waker is cloned before the lock is taken; one taken
 //!   out under it is woken or dropped after it is let go. So even a waker that breaks its contract
 //!   by taking this lock again, through a fairlane call, finds it free.
@@ -58,14 +63,16 @@
 //!   some takes out what it finds owed. From the seal on, every wake owed in the line is the
 //!   sealing call's. No pass grants after the seal and no join puts a place in, so nothing more is
 //!   left owed; and a call that did not seal reads the seal under the lock before each chunk it
-//!   takes, and stops there. So no call but the sealing one delivers a wake owed at the seal, and
-//!   it delivers each before it returns; a chunk that another call took out before the seal holds
+//!   takes, and stops there; nor does a reserve take one out, since it leaves its place once the
+//!   place is closed. So no call but the sealing one delivers a wake owed at the seal, and it
+//!   delivers each before it returns; a chunk that another call took out before the seal holds
 //!   none of the close's, which the seal leaves owed in its own hold of the lock.
 //! - **No user code runs while a place or a grant has no owner.** A reserve's [`Key`] stays in its
 //!   future across every waker clone. It leaves it under the lock, in the step that frees its
-//!   place; or with no lock where the room reads sealed, and the place is then the closer's.
-//!   Wakers a poll no longer needs go back to the caller in a [`Spare`], to be dropped once the
-//!   caller holds its permit.
+//!   place; or, where its place is closed, in the step that ends its wait and leaves the place,
+//!   under the lock or with no lock where the room reads sealed, and the place is then the
+//!   closer's. Wakers a poll no longer needs go back to the caller in a [`Spare`], to be dropped
+//!   once the caller holds its permit.
 
 use core::{
   mem,
@@ -303,8 +310,9 @@ impl Reserves {
   /// A reserve in the line, polled again: its verdict, read from its own state, or its waker kept
   /// up to date. The collect.
   ///
-  /// A verdict is collected at once. A reserve still in line, polled inside its own channel's
-  /// choice, is refused by name before it waits again, as one that joins the line is.
+  /// A verdict is collected at once: a grant's frees its place, and a close's leaves the place,
+  /// with the wake owed in it, to the sealing call. A reserve still in line, polled inside its own
+  /// channel's choice, is refused by name before it waits again, as one that joins the line is.
   fn again(
     &self,
     grants: &Grants,
@@ -350,21 +358,28 @@ impl Reserves {
               return Poll::Pending;
             }
           }
-          State::Notified | State::Closed => {
+          State::Notified => {
             let Wait::Waiting(key) = mem::replace(wait, Wait::Done) else {
               unreachable!("the reserve is in the line");
             };
-            let (state, stored) = line.remove(key);
+            let (_, stored) = line.remove(key);
             self.quiet.parked.fetch_sub(1, Ordering::SeqCst);
             spare.keep(stored);
             spare.keep(fresh);
-            let verdict = match state {
-              State::Notified => Ok(()),
-              // Closed by the close that sealed the room, in one hold of this lock.
-              _ => Err(self.seal(&mut line, grants).0),
-            };
             self.check(&line);
-            return Poll::Ready(verdict);
+            return Poll::Ready(Ok(()));
+          }
+          // Closed by the close that sealed the room, in one hold of this lock, after this call
+          // read the seal clear. The place stays, with the wake that close left owed in it, as it
+          // does where the seal reads set: both are the sealing call's, which runs that wake
+          // before it returns.
+          State::Closed => {
+            *wait = Wait::Done;
+            self.quiet.parked.fetch_sub(1, Ordering::SeqCst);
+            spare.keep(fresh);
+            let sealed = self.seal(&mut line, grants).0;
+            self.check(&line);
+            return Poll::Ready(Err(sealed));
           }
         }
         self.check(&line);
@@ -379,8 +394,9 @@ impl Reserves {
   /// Where its lane's room reads sealed it holds neither, and takes no lock.
   ///
   /// It runs no waker. It answers the waker its place held, to be dropped, and the waker of the
-  /// reserve its grant passed to, to be woken; and neither, where the room read sealed or the
-  /// reserve was in no line.
+  /// reserve its grant passed to, to be woken; and neither where the reserve was in no line, or
+  /// where its place is closed, whether it read the room sealed or found the place closed under
+  /// the lock. A closed place stays, with the wake owed in it, for the sealing call.
   pub(crate) fn leave(&self, grants: &Grants, wait: &mut Wait) -> Left {
     if !matches!(wait, Wait::Waiting(_)) {
       return Left::nothing();
@@ -395,20 +411,26 @@ impl Reserves {
       let Wait::Waiting(key) = mem::replace(wait, Wait::Done) else {
         unreachable!("the reserve is in the line");
       };
-      let (state, stored) = line.remove(key);
       self.quiet.parked.fetch_sub(1, Ordering::SeqCst);
-      let granted = match state {
+      let (stored, granted) = match line.state(&key) {
         State::Queued => {
+          let (_, stored) = line.remove(key);
           // The rule of the line: where this was the last place queued, `WAITING` is cleared in
           // this hold. And its order: the flag is cleared before the count falls.
           if line.queued() == 0 {
             grants.clear_waiting();
           }
           self.quiet.in_line.fetch_sub(1, Ordering::SeqCst);
-          None
+          (stored, None)
         }
-        State::Notified => self.pass_on(&mut line, grants),
-        State::Closed => None,
+        State::Notified => {
+          let (_, stored) = line.remove(key);
+          (stored, self.pass_on(&mut line, grants))
+        }
+        // Closed by the close that sealed the room, after this call read the seal clear. The
+        // place stays, with the wake that close left owed in it, as it does where the seal reads
+        // set: both are the sealing call's, which runs that wake before it returns.
+        State::Closed => (None, None),
       };
       self.check(&line);
       (stored, granted)
