@@ -93,7 +93,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 ///   read-modify-write of `in_line`) and then reads the lane's grant word and its `received`. A
 ///   receive moves `received` (a read-modify-write of the head, or a store of `taken`) and then
 ///   reads `in_line`. A unit given back with no item moves the grant word (a read-modify-write)
-///   and then, where that step read no `WAITING`, reads `in_line`.
+///   and then, where that step read neither `WAITING` nor `SEALED`, reads `in_line`.
 ///
 /// In each pair no wakeup is lost if one side's read observes the other side's write; and in a
 /// reserve's two, no reserve begins to wait beside a unit that no call in progress still owes it.

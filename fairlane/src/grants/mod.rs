@@ -27,11 +27,12 @@
 //! the word it compares.
 //!
 //! **A unit back with no item,** a permit dropped unsent, a guard's unwind or a fan-out's
-//! give-back, is one `fetch_sub`, which reads the flags in the same step. Where it reads
-//! `WAITING`, its caller runs a pass before it returns. Where it reads the flag clear, its caller
-//! loads the count of places queued after that step, and runs the pass where the count reads one:
-//! a reserve may be inside its join's look then, its place counted and the flag not yet set
-//! ([`reserves`](crate::reserves)).
+//! give-back, is one `fetch_sub`, which reads both flags in the same step, and answers them. Where
+//! it reads `SEALED`, its caller owes no pass, and returns at once: the seal closed every place in
+//! the line, and nothing is granted after it. Where it reads `WAITING`, its caller runs a pass
+//! before it returns. Where it reads neither, its caller loads the count of places queued after
+//! that step, and runs the pass where the count reads one: a reserve may be inside its join's look
+//! then, its place counted and the flag not yet set ([`reserves`](crate::reserves)).
 //!
 //! **While `WAITING` is set,** a unit that the counts show free is one that a call still in
 //! progress gave back and has not yet passed on. It is granted to the oldest reserve in line by the
@@ -280,28 +281,35 @@ impl Grants {
   }
 
   /// One unit back with no item: a permit dropped, a guard's unwind, a fan-out's give-back. One
-  /// `fetch_sub`, `SeqCst`, which reads the flag in the same step. True where the word had
-  /// `WAITING`: a reserve waits in line, and the caller runs a pass before it returns.
+  /// `fetch_sub`, `SeqCst`, which reads both flags in the same step. It answers them: the word's
+  /// `WAITING` and `SEALED` bits as that step found them. The two never stand together, since the
+  /// seal clears `WAITING` and nothing sets it after.
   ///
-  /// False where the flag was clear. The caller then owes one `SeqCst` load of the line's count of
-  /// places queued, after this step, and the pass where it reads a place: a join may be inside its
-  /// look, its place counted and the flag not yet set, and a take and this give-back can leave the
-  /// word as that look read it. This step and that load are one side of a pair; the join's count
-  /// of its place and its load of the word are the other. A give-back that no join can be looking
-  /// beside owes no load: one under the line's lock, which every look holds, and one that reads
-  /// `SEALED`, after which no join counts a place.
+  /// - **`SEALED`:** the caller owes nothing, and returns at once, with no pass, no load and no
+  ///   lock. The seal closed every place in the line and settled every grant not taken up, and no
+  ///   grant follows it, so a pass could grant nobody. The closer that set it may not have let the
+  ///   line's lock go yet, nor stored the count of places queued at zero, and the caller never
+  ///   waits for it.
+  /// - **`WAITING`:** a reserve waits in line, and the caller runs a pass before it returns.
+  /// - **Neither:** the caller owes one `SeqCst` load of the line's count of places queued, after
+  ///   this step, and the pass where it reads a place: a join may be inside its look, its place
+  ///   counted and the flag not yet set, and a take and this give-back can leave the word as that
+  ///   look read it. This step and that load are one side of a pair; the join's count of its place
+  ///   and its load of the word are the other. A give-back that no join can be looking beside owes
+  ///   no load: one under the line's lock, which every look holds, and one that reads `SEALED`,
+  ///   after which no join counts a place.
   ///
   /// It asserts nothing. It runs in drops, where a panic during an unwind would abort the process:
   /// a unit given back twice shows in the counts, as a lane that reads full.
-  #[must_use = "a give-back owes a pass where it read `WAITING`, and a load of the count where not"]
+  #[must_use = "a give-back owes a pass where it read `WAITING`, a load where it read no flag"]
   #[inline]
-  pub(crate) fn give_back(&self) -> bool {
+  pub(crate) fn give_back(&self) -> u64 {
     counters::hit(Event::GiveCalls);
-    let waiting = self.word.fetch_sub(UNIT, Ordering::SeqCst) & WAITING != 0;
-    if waiting {
+    let read = self.word.fetch_sub(UNIT, Ordering::SeqCst) & (WAITING | SEALED);
+    if read & WAITING != 0 {
       counters::hit(Event::GiveWaiting);
     }
-    waiting
+    read
   }
 
   /// A grant, which a holder of the line's lock makes for the oldest reserve in line: one strong
@@ -330,7 +338,7 @@ impl Grants {
   /// line's lock only takes and give-backs move the count, and those in between balance: a unit
   /// taken and given back, or given back and taken again. A unit then free beside the flag came
   /// back after the look: through a receive, which loads the count of places queued once it has
-  /// moved `received`, or through a give-back that read the flag clear, which loads that count
+  /// moved `received`, or through a give-back that read neither flag, which loads that count
   /// after its step. Either finds the caller's place there, and owes a pass.
   #[inline]
   pub(crate) fn wait(&self, read: u64) -> bool {

@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index 8e2d91b..e0b1744 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -482,9 +482,6 @@ impl Reserves {
+   /// commits or a receive does not.
+   pub(crate) fn release(&self, grants: &Grants, received: impl Fn() -> u64) -> Pass {
+     let read = grants.give_back();
+-    if read & SEALED != 0 {
+-      return Pass::nothing();
+-    }
+     if read & WAITING == 0 {
+       // The pair's point on this side, under loom: after the give-back, before the load.
+       pair_fence();

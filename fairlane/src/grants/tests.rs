@@ -150,11 +150,11 @@ fn the_atomic_word_takes_and_gives() {
   assert_eq!(grants.try_take(received), Ok(()));
   assert_eq!(grants.try_take(received), Ok(()));
   assert_eq!(grants.try_take(received), Err(Refusal::Full));
-  assert!(!grants.give_back(), "nobody is in line");
+  assert_eq!(grants.give_back(), 0, "nobody is in line");
   assert_eq!(granted(grants.load()), 1);
   assert!(grants.wait(grants.load()), "the word did not move");
   assert_eq!(grants.try_take(received), Err(Refusal::Waiting));
-  assert!(grants.give_back(), "the give-back read the flag");
+  assert_eq!(grants.give_back(), WAITING, "the give-back read the flag");
   assert!(
     !grants.grant(word(9, 0), false),
     "a grant from a word that moved"
@@ -164,6 +164,28 @@ fn the_atomic_word_takes_and_gives() {
   let _sealed = grants.seal(0);
   assert_eq!(grants.try_take(received), Err(Refusal::Sealed));
   assert!(grants.sealed().is_some());
+}
+
+/// A give-back answers the flags its own step read: none on an open word with nobody in line,
+/// `WAITING` beside a reserve in line, and `SEALED` once the room is sealed, which cleared
+/// `WAITING`. Each gives its unit back.
+#[test]
+fn a_give_back_answers_the_flags_its_step_read() {
+  let grants = Grants::new(3);
+  let received = || 0;
+  for _ in 0..3 {
+    assert_eq!(grants.try_take(received), Ok(()));
+  }
+  assert_eq!(grants.give_back(), 0, "an open word, nobody in line");
+  assert!(grants.wait(grants.load()), "the word did not move");
+  assert_eq!(grants.give_back(), WAITING, "a reserve in line");
+  let _sealed = grants.seal(0);
+  assert_eq!(
+    grants.give_back(),
+    SEALED,
+    "a sealed word, its `WAITING` cleared by the seal"
+  );
+  assert_eq!(grants.load(), word(0, SEALED), "each gave its unit back");
 }
 
 /// The flag is set only on the word a look read: one compare-and-swap from it. On a word that a
@@ -185,7 +207,7 @@ fn the_flag_is_set_only_on_the_word_a_look_read() {
     "a step that failed moved the word"
   );
   let read = grants.load();
-  assert!(!grants.give_back(), "nobody is in line");
+  assert_eq!(grants.give_back(), 0, "nobody is in line");
   assert!(
     !grants.wait(read),
     "the flag was set on a word that a give-back moved"
@@ -197,7 +219,7 @@ fn the_flag_is_set_only_on_the_word_a_look_read() {
   );
   let read = grants.load();
   assert_eq!(grants.try_take(received), Ok(()));
-  assert!(!grants.give_back(), "nobody is in line");
+  assert_eq!(grants.give_back(), 0, "nobody is in line");
   assert!(
     grants.wait(read),
     "a word that moved and moved back is the word the look read"

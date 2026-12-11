@@ -19,16 +19,20 @@
 //! - **A call that gives a unit back and learns of a reserve in line runs a pass before it
 //!   returns:** under the lock, while a place is queued and the lane has room, the oldest is
 //!   granted. A unit given back with no item learns of it from its own read-modify-write of the
-//!   word, where that step reads `WAITING`, and otherwise from one load of `in_line` after it; a
-//!   receive, from its load of `in_line` once it has moved `received`. The pass's first waker is
-//!   taken out for the caller; each further one is left owed in its place, for the caller to
-//!   dispatch. No waker runs in the pass, and none under the lock.
+//!   word, where that step reads `WAITING`, and, where it reads neither flag, from one load of
+//!   `in_line` after it; a receive, from its load of `in_line` once it has moved `received`. The
+//!   pass's first waker is taken out for the caller; each further one is left owed in its place,
+//!   for the caller to dispatch. No waker runs in the pass, and none under the lock.
+//! - **A unit given back on a sealed word owes nothing.** Its step reads `SEALED`, and it returns
+//!   at once, with no pass, no load of `in_line` and no lock: the seal closed every place and
+//!   settled every grant, and nothing is granted after it. So it never waits for the closer that
+//!   sealed, which may not have let the lock go yet, nor stored `in_line` at zero.
 //! - **No instant of a grant is fixed at the pop.** A unit that comes back is granted within the
 //!   call that gave it, by its return, where its pass runs. With two gives and one reserve in
 //!   line, the pass that runs first grants it, whichever pop came first.
 //! - **A join** counts its place, then looks at the word and at `received`. A receive moves
 //!   `received`, then loads the count; a unit given back with no item moves the word, then, where
-//!   its step read no `WAITING`, loads the count. Each is a pair with the join: in the one total
+//!   its step read neither flag, loads the count. Each is a pair with the join: in the one total
 //!   order of the `SeqCst` operations, the later of the two loads, the look's and the count's,
 //!   follows the other side's write, and reads it. So a unit that comes back unseen by a join's
 //!   look is owed a pass by the call that gave it, which finds the place in the count; and once a
@@ -153,7 +157,7 @@ pub(crate) struct Reserves {
   /// The line, under its lock, on a cache line of its own.
   line: CachePadded<Mutex<Waiters>>,
   /// The counts that the slow paths alone write, on a cache line of their own: a receive loads
-  /// `in_line` at each take, and a give-back whose step read no `WAITING` at each unit; a
+  /// `in_line` at each take, and a give-back whose step read neither flag at each unit; a
   /// reserve's join, grant or leave writes it.
   quiet: CachePadded<Quiet>,
 }
@@ -252,7 +256,7 @@ impl Reserves {
     *wait = Wait::Waiting(line.insert(fresh, ()));
     // `SeqCst`: this side of two pairs. This join counts its place, then looks; a receive moves
     // `received`, then loads this count; a unit given back with no item moves the word, then loads
-    // this count where its step read no `WAITING`. The later of the two loads in the one total
+    // this count where its step read neither flag. The later of the two loads in the one total
     // order reads the other side's write: a pop or a give-back that the look misses finds this
     // place in the count, and runs a pass. The order of the line: the count rises before `WAITING`
     // is set.
@@ -458,9 +462,17 @@ impl Reserves {
   }
 
   /// One unit back with no item: [`Grants::give_back`], and the pass where a reserve is in line.
-  /// Where the give-back's step reads `WAITING`, the pass runs; where it reads the flag clear, one
+  /// The give-back's step reads both flags. Where it reads `SEALED`, this returns at once, with no
+  /// pass, no load and no lock. Where it reads `WAITING`, the pass runs; where it reads neither, one
   /// load of `in_line` follows, and the pass runs where that load reads a place. Answers what the
   /// pass left, for the caller to run once its own state changes are done.
+  ///
+  /// A sealed word owes no pass: the seal closed every place in the line and settled every grant
+  /// not taken up, and nothing is granted after it, so a pass could grant nobody. And it must not
+  /// wait for one: the closer that sealed may still hold the line's lock, and `in_line` still reads
+  /// the places it closed until that closer stores its zero. So a unit given back after a close has
+  /// returned never waits for another closer that has not, as a reserve that reads the seal never
+  /// does.
   ///
   /// The load is for a join inside its look, its place counted and the flag not yet set. A take
   /// and this give-back can leave the word as that look read it, and the step that sets the flag
@@ -469,8 +481,11 @@ impl Reserves {
   /// permit dropped unsent, a guard's unwind and a fan-out's give-back call this, and a send that
   /// commits or a receive does not.
   pub(crate) fn release(&self, grants: &Grants, received: impl Fn() -> u64) -> Pass {
-    let waiting = grants.give_back();
-    if !waiting {
+    let read = grants.give_back();
+    if read & SEALED != 0 {
+      return Pass::nothing();
+    }
+    if read & WAITING == 0 {
       // The pair's point on this side, under loom: after the give-back, before the load.
       pair_fence();
       // `SeqCst`: the pair's other half. A join counts its place, then loads the word; this
@@ -587,7 +602,7 @@ impl Reserves {
       0 => {
         // No place is queued, and the room is not sealed: a seal takes this lock, and would have
         // closed the leaving place. So the word reads no `WAITING`, and nobody is owed a pass.
-        // Nor the load of `in_line` that a give-back owes where it reads the flag clear: a join
+        // Nor the load of `in_line` that a give-back owes where it reads neither flag: a join
         // counts its place and looks in one hold of this lock, which this call holds, so no join
         // is inside its look, and the count reads no place.
         let _ = grants.give_back();

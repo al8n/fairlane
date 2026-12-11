@@ -191,3 +191,6 @@ the-take-of-one-lane-makes-room-before-it-looks.patch channel::tests::an_empty_l
 a-run-yields-its-items-last-first.patch channel::tests::differential::x5_a_batch_of_one_lane_equals_single_receives
 a-closed-place-is-removed-by-its-reserve.patch reserves::tests::a_dropped_reserve_that_finds_its_place_closed_leaves_its_wake_owed
 a-place-left-owed-is-never-freed.patch waiters::tests::a_waiter_that_leaves_while_its_wake_is_owed_leaves_it_to_the_dispatch
+a-give-back-on-a-sealed-word-loads-the-count.patch reserves::tests::a_give_back_on_a_sealed_word_waits_for_no_closer
+a-give-back-answers-waiting-alone.patch grants::tests::a_give_back_answers_the_flags_its_step_read
+a-give-back-answers-waiting-alone.patch reserves::tests::a_give_back_on_a_sealed_word_waits_for_no_closer

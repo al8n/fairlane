@@ -1,11 +1,11 @@
 diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
-index f4eed30..ed74012 100644
+index 8e2d91b..bd023b7 100644
 --- a/fairlane/src/reserves/mod.rs
 +++ b/fairlane/src/reserves/mod.rs
-@@ -439,16 +439,7 @@ impl Reserves {
-   pub(crate) fn release(&self, grants: &Grants, received: impl Fn() -> u64) -> Pass {
-     let waiting = grants.give_back();
-     if !waiting {
+@@ -486,16 +486,7 @@ impl Reserves {
+       return Pass::nothing();
+     }
+     if read & WAITING == 0 {
 -      // The pair's point on this side, under loom: after the give-back, before the load.
 -      pair_fence();
 -      // `SeqCst`: the pair's other half. A join counts its place, then loads the word; this

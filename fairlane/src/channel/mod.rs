@@ -14,7 +14,7 @@ use crate::{
   choice::{Choice, table},
   counters::{self, Event},
   error::{Closed, TryReserveError},
-  grants::{Grants, Refusal, Sealed, granted},
+  grants::{Grants, Refusal, Sealed, WAITING, granted},
   lane::{Lane, PerLane, Single, index_of, lane_at, lane_count},
   options::{LaneOptions, Malformed, Options},
   policy::{DefaultPolicy, Policy},
@@ -401,9 +401,9 @@ impl<T, S: Copy> Refund<'_, T, S> {
   fn give_back(self) {
     let state = self.0;
     mem::forget(self);
-    let waiting = state.grants.give_back();
+    let read = state.grants.give_back();
     debug_assert!(
-      !waiting,
+      read & WAITING == 0,
       "a refused push's give-back read a reserve in line"
     );
   }
