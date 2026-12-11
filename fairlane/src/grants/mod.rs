@@ -19,9 +19,12 @@
 //!
 //! **A take** is one compare-and-swap that expects both flags clear and `granted` below the lane's
 //! limit, `received + capacity`, so the bound and both flags are read in the step that acts on them.
-//! The limit is read from a cache first. Where the cache reads full, the take loads `received`
-//! once and compares again, with the truth: a refusal by the count is made only on a limit loaded
-//! after the word it compares.
+//! It reads the word's flags first, and a refusal by one reads the word alone. Then it reads the
+//! limit from a cache, stored `Release` and loaded `Acquire`: the `SeqCst` load of `received` that
+//! a cached limit was made from comes before each compare-and-swap that spends it, in the one total
+//! order of the `SeqCst` operations. Where the cache reads full, the take loads `received` once
+//! and compares again, with the truth: a refusal by the count is made only on a limit loaded after
+//! the word it compares.
 //!
 //! **While `WAITING` is set,** a unit that the counts show free is one that a call still in
 //! progress gave back and has not yet passed on. It is granted to the oldest reserve in line by the
@@ -81,16 +84,27 @@ pub(crate) const fn word(granted: u64, flags: u64) -> u64 {
   granted << 2 | flags
 }
 
+/// The refusal a word's flags make whatever the limit, where it has either: `SEALED` first, then
+/// `WAITING`. A take reads it before anything else.
+#[inline]
+const fn flagged(word: u64) -> Option<Refusal> {
+  if word & SEALED != 0 {
+    Some(Refusal::Sealed)
+  } else if word & WAITING != 0 {
+    Some(Refusal::Waiting)
+  } else {
+    None
+  }
+}
+
 /// The word after one unit is taken where `limit` units may be out, or why it cannot be.
 ///
 /// The refusals are read in this order, and the order is part of the contract: `SEALED` first,
 /// then `WAITING`, then the count. A refusal by a flag never looks at the limit.
 #[inline]
 pub(crate) const fn take(word: u64, limit: u64) -> Result<u64, Refusal> {
-  if word & SEALED != 0 {
-    Err(Refusal::Sealed)
-  } else if word & WAITING != 0 {
-    Err(Refusal::Waiting)
+  if let Some(refusal) = flagged(word) {
+    Err(refusal)
   } else if granted(word) >= limit {
     Err(Refusal::Full)
   } else {
@@ -154,7 +168,9 @@ pub(crate) struct Sealed(());
 pub(crate) struct Grants {
   /// `granted << 2 | WAITING | SEALED`.
   word: AtomicU64,
-  /// A past `received + capacity`. Where it reads full, a take reads the truth.
+  /// A past `received + capacity`, stored `Release` and loaded `Acquire`: the load of `received`
+  /// that it was made from comes before each take that spends it. Where it reads full, a take
+  /// reads the truth.
   limit: AtomicU64,
   capacity: u64,
 }
@@ -189,10 +205,14 @@ impl Grants {
   /// `received` is the lane's reading of every item taken out of it, a `SeqCst` load. It is called
   /// only where the cache reads full, once for each word read, and never for a refusal by a flag.
   ///
-  /// - **The bound.** `granted` rises only by a compare-and-swap that read `granted` below a
-  ///   limit, and every limit is at most the present `received + capacity`, since `received` never
-  ///   goes back. The word holds the count and both flags, so an equal word is an equal state, and
-  ///   a compare-and-swap that succeeds late is still right.
+  /// - **The bound,** in `S`, the one total order of the `SeqCst` operations. `granted` rises here
+  ///   only by a compare-and-swap that read `granted` below a limit. That limit is the cache's
+  ///   first value, the truth with nothing received, or was made from a `SeqCst` load of
+  ///   `received` that precedes the compare-and-swap in `S`: this call's own load, or, through the
+  ///   cache, the load of the take that stored it. `received` never goes back, so at the
+  ///   compare-and-swap's place in `S` the limit is at most `received + capacity`, and `granted`
+  ///   rises at most to it. The word holds the count and both flags, so an equal word is an equal
+  ///   state, and a compare-and-swap that succeeds late is still right.
   /// - **A refusal by the count** is answered only for a limit loaded after the word it compares:
   ///   the lane was full when that word was read, since `received` only rises.
   /// - **A refusal by a flag** reads this word alone. What one by `WAITING` claims is the module's
@@ -202,10 +222,22 @@ impl Grants {
     // `SeqCst`: a refusal is decided on this word, or on one that a failed compare-and-swap below
     // answers, with no compare-and-swap after it.
     let mut word = self.word.load(Ordering::SeqCst);
-    // `Relaxed`, both ways: a value stored here was the truth at its `SeqCst` load of `received`,
-    // and `received` never goes back, so a stale one is at most the truth now, and costs one more
-    // look. No refusal rests on it.
-    let mut limit = self.limit.load(Ordering::Relaxed);
+    // The flags first, before anything else is loaded: a refusal by one reads this word alone. A
+    // word that a failed compare-and-swap answers has its flags read first too, by `take`.
+    if let Some(refusal) = flagged(word) {
+      return Err(refusal);
+    }
+    // `Acquire`, against the `Release` of each store into the cache. The value read is the cache's
+    // first, the truth with nothing received, or one that a take made from its `SeqCst` load of
+    // `received`, sequenced before its store. That store synchronizes with this load, and this
+    // load is sequenced before each compare-and-swap below. So the load of `received` strongly
+    // happens before the compare-and-swap that spends the limit, and precedes it in `S`, as does
+    // every item taken out that it counted. At the compare-and-swap's place in `S`, `received` is
+    // at least what the limit was made from, so `granted` rises at most to `received + capacity`.
+    // `Relaxed` would order nothing: `S` could then place the compare-and-swap before an item taken
+    // out that the limit counted, and there the lane would hold one unit more than its capacity. A
+    // stale value is never above the truth, and costs one more look; no refusal rests on it.
+    let mut limit = self.limit.load(Ordering::Acquire);
     // Whether `limit` is the truth, loaded after `word`.
     let mut fresh = false;
     loop {
@@ -229,7 +261,10 @@ impl Grants {
         Err(Refusal::Full) if !fresh => {
           counters::hit(Event::TakeLimitRead);
           limit = received() + self.capacity;
-          self.limit.store(limit, Ordering::Relaxed);
+          // `Release`: the `SeqCst` load of `received` just made is sequenced before this store, so
+          // a take whose `Acquire` load reads the value has that load of `received` before its own
+          // compare-and-swap in `S`.
+          self.limit.store(limit, Ordering::Release);
           fresh = true;
         }
         Err(refusal) => return Err(refusal),
@@ -337,7 +372,8 @@ impl Grants {
   pub(crate) fn skip_to(&self, start: u64) {
     assert_eq!(self.load(), 0, "the word is unused");
     self.word.store(word(start, 0), Ordering::SeqCst);
-    self.limit.store(start + self.capacity, Ordering::Relaxed);
+    // `Release`, as every store into the cache.
+    self.limit.store(start + self.capacity, Ordering::Release);
   }
 }
 

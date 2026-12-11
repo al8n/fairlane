@@ -1,11 +1,11 @@
 diff --git a/fairlane/src/grants/mod.rs b/fairlane/src/grants/mod.rs
-index 455c1af..42f245a 100644
+index 8321a85..f136b39 100644
 --- a/fairlane/src/grants/mod.rs
 +++ b/fairlane/src/grants/mod.rs
-@@ -91,7 +91,7 @@ pub(crate) const fn take(word: u64, limit: u64) -> Result<u64, Refusal> {
-     Err(Refusal::Sealed)
-   } else if word & WAITING != 0 {
-     Err(Refusal::Waiting)
+@@ -105,7 +105,7 @@ const fn flagged(word: u64) -> Option<Refusal> {
+ pub(crate) const fn take(word: u64, limit: u64) -> Result<u64, Refusal> {
+   if let Some(refusal) = flagged(word) {
+     Err(refusal)
 -  } else if granted(word) >= limit {
 +  } else if granted(word) > limit {
      Err(Refusal::Full)

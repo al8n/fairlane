@@ -1,13 +1,28 @@
 diff --git a/fairlane/src/grants/mod.rs b/fairlane/src/grants/mod.rs
-index 455c1af..2444110 100644
+index 8321a85..d91e996 100644
 --- a/fairlane/src/grants/mod.rs
 +++ b/fairlane/src/grants/mod.rs
-@@ -205,7 +205,7 @@ impl Grants {
-     // `Relaxed`, both ways: a value stored here was the truth at its `SeqCst` load of `received`,
-     // and `received` never goes back, so a stale one is at most the truth now, and costs one more
-     // look. No refusal rests on it.
--    let mut limit = self.limit.load(Ordering::Relaxed);
+@@ -222,22 +222,12 @@ impl Grants {
+     // `SeqCst`: a refusal is decided on this word, or on one that a failed compare-and-swap below
+     // answers, with no compare-and-swap after it.
+     let mut word = self.word.load(Ordering::SeqCst);
 +    let mut limit = received() + self.capacity;
+     // The flags first, before anything else is loaded: a refusal by one reads this word alone. A
+     // word that a failed compare-and-swap answers has its flags read first too, by `take`.
+     if let Some(refusal) = flagged(word) {
+       return Err(refusal);
+     }
+-    // `Acquire`, against the `Release` of each store into the cache. The value read is the cache's
+-    // first, the truth with nothing received, or one that a take made from its `SeqCst` load of
+-    // `received`, sequenced before its store. That store synchronizes with this load, and this
+-    // load is sequenced before each compare-and-swap below. So the load of `received` strongly
+-    // happens before the compare-and-swap that spends the limit, and precedes it in `S`, as does
+-    // every item taken out that it counted. At the compare-and-swap's place in `S`, `received` is
+-    // at least what the limit was made from, so `granted` rises at most to `received + capacity`.
+-    // `Relaxed` would order nothing: `S` could then place the compare-and-swap before an item taken
+-    // out that the limit counted, and there the lane would hold one unit more than its capacity. A
+-    // stale value is never above the truth, and costs one more look; no refusal rests on it.
+-    let mut limit = self.limit.load(Ordering::Acquire);
      // Whether `limit` is the truth, loaded after `word`.
      let mut fresh = false;
      loop {
