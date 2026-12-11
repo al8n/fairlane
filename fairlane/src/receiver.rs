@@ -523,6 +523,83 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     }
     took
   }
+
+  /// One item of any lane, without waiting: the `try_` door of a single receive. On a channel of
+  /// one lane it is [`receive_one_lane`](Self::receive_one_lane). On two lanes or more it is the
+  /// take of a quota of one item into a slot, under its guard ([`try_receive`](Self::try_receive)):
+  /// that take asks the policy.
+  pub(crate) fn try_receive_one(&self) -> Result<Option<Received<T, L>>, Ended> {
+    let quota = Quota::up_to(1);
+    if self.choice().is_none() {
+      return self.receive_one_lane(&quota);
+    }
+    let mut slot = None;
+    match self.try_receive(&quota, &mut slot) {
+      Took::Items(_) => Ok(slot),
+      Took::Nothing => Ok(None),
+      Took::Ended => Err(Ended::new()),
+    }
+  }
+
+  /// One item of a channel of one lane, with no guard for an unwind: the pop, the pass its room
+  /// owes, the chain under `quota`, and then the wakers of the reserves the pass granted. It is in
+  /// no line, so it has none to leave.
+  ///
+  /// **No code of the caller's runs between the pop and the chain,** so nothing there can unwind,
+  /// and no record that an item was taken has a reader. Each call between them, in a build without
+  /// debug assertions:
+  ///
+  /// - [`Ring::pop`](crate::ring::Ring::pop): loads, one compare-and-swap, a move of the item's
+  ///   bytes out of its cell, and one store, beside the bounds-checked index of the cell. Its wait
+  ///   for a push that has claimed the position is a spin hint, or a yield. No code of the item's
+  ///   type runs: an item is moved, never cloned or dropped;
+  /// - the lane's name: a bounds-checked read of a table that holds one name for each lane, and a
+  ///   copy of it;
+  /// - `Granted::new`: two tables on the stack;
+  /// - [`after_receive`](crate::channel::LaneState::after_receive): one load; where it reads a
+  ///   place, one load of the grant word, and the pass. The pass takes the reserve line's lock,
+  ///   read through a poison, which never unwinds; then loads, a compare-and-swap, and the
+  ///   waiters' own list; then the guard's drop lets the lock go. A waker is taken out of its
+  ///   place, and none is woken, cloned or dropped;
+  /// - `Granted::keep`: the waker stored over a `None`, and a flag;
+  /// - the counters' `hit`, in the pop and in the pass: nothing without their switch, and with it
+  ///   an add to a count reached through a `const` `Cell` with no destructor, whose `with` cannot
+  ///   fail.
+  ///
+  /// From the chain on, wakers run, and they are the caller's code. Each runs under a catch, and
+  /// the first panic is raised again by the chain's last step, or by the last step of the grants'
+  /// run. It unwinds through `granted`, whose drop wakes the grants, and after it through the item:
+  /// the wakers before the item's own drop, as on a guarded path.
+  ///
+  /// In a build with debug assertions, an assertion of the crate's own can fire in the list above,
+  /// and so can an overflow check where a profile turns them on: either is a defect of the crate's,
+  /// whose law fails, and nothing waits on that build's chain. A call added between the pop and
+  /// the chain is read against this list. Code that can run the caller's, as a collector that makes
+  /// room or a policy that chooses, needs the guard that every other take keeps.
+  fn receive_one_lane(&self, quota: &Quota<L>) -> Result<Option<Received<T, L>>, Ended> {
+    let state = self.lane_at(0);
+    let Some(popped) = state.ring.pop() else {
+      return if state.ring.is_ended() {
+        Err(Ended::new())
+      } else {
+        Ok(None)
+      };
+    };
+    // Declared before `granted`, so that an unwind out of the chain or out of the grants' run drops
+    // `granted` first: the grants are woken before the item is dropped.
+    let received = Received {
+      item: popped.item,
+      lane: self.name(0),
+      ordinal: popped.ordinal,
+    };
+    let mut granted = Granted::new(self);
+    // The pop moved the head: the item's room is back, and the pass it owes runs here, at the
+    // take's end.
+    granted.keep(0, state.after_receive());
+    self.chain(quota);
+    granted.run();
+    Ok(Some(received))
+  }
 }
 
 /// What a receive's poll owes the other receivers, should it unwind, wherever and whatever the
@@ -1067,13 +1144,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   ///
   /// As [`recv`](Self::recv).
   pub fn try_recv(&self) -> Result<Option<Received<T, L>>, Ended> {
-    let quota = Quota::up_to(1);
-    let mut slot = None;
-    match self.shared.try_receive(&quota, &mut slot) {
-      Took::Items(_) => Ok(slot),
-      Took::Nothing => Ok(None),
-      Took::Ended => Err(Ended::new()),
-    }
+    self.shared.try_receive_one()
   }
 
   /// [`recv`](Self::recv), parking this thread while it waits. It polls as soon as it is woken, so
