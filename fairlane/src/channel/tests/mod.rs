@@ -857,3 +857,31 @@ fn a_receive_polled_again_under_another_waker_is_woken_by_it() {
     Poll::Ready(Ok(_))
   ));
 }
+
+/// A receive of one lane sleeps with no identity: its place's state is its notice. On a thread of
+/// its own, a receive sleeps and leaves on `bounded`, and under a quota of one lane of three: no
+/// identity is allocated on that thread.
+#[cfg(not(loom))]
+#[test]
+fn a_receive_of_one_lane_sleeps_with_no_identity() {
+  use crate::{arrivals::pool, testing::Three};
+
+  let allocated = std::thread::spawn(|| {
+    let (_one_tx, one_rx) = bounded::<u32>(cap(1)).unwrap();
+    let (_, waker) = Probe::new();
+    let mut recv = one_rx.recv();
+    assert!(poll_with(&mut recv, &waker).is_pending());
+    drop(recv);
+
+    let options = Options::from_fn(|_| LaneOptions::new(cap(1)));
+    let (_three_tx, three_rx) = channel::<u32, Three>(options).unwrap();
+    let mut batch = Vec::new();
+    let mut recv = three_rx.recv_many(&mut batch, Quota::up_to(1).lanes(Three::B..=Three::B));
+    assert!(poll_with(&mut recv, &waker).is_pending());
+    drop(recv);
+    pool::allocated()
+  })
+  .join()
+  .unwrap();
+  assert_eq!(allocated, 0, "a receive of one lane took an identity");
+}

@@ -450,6 +450,59 @@ fn ma12_a_notified_receive_whose_item_another_takes() {
   });
 }
 
+/// A receive of one lane, with no identity, dropped with its notice, passes it on. Capacity 1. P
+/// makes `a` and then `b`, two receives, and polls each once under a flag of its own; then drops
+/// `a`, waits until the main thread has joined S, reads `b`'s flag, and polls `b` once more. S
+/// waits until both have joined, and sends one item. Where S commits before `a` is dropped, the
+/// notice goes to `a`, the oldest, and `a`'s leave reads its place notified, in the hold of the lock
+/// that frees it, and gives the notice again, to `b`. Where `a` is dropped first, it leaves queued,
+/// and S's notice goes to `b`. Either way `b` is woken, and takes the item.
+///
+/// Its bound on branches is `ma11`'s.
+#[test]
+fn ma13_a_receive_of_one_lane_dropped_with_its_notice_passes_it_on() {
+  model_with_branches(20_000, || {
+    let (tx, rx) = channel(1);
+    let polled = Arc::new(AtomicBool::new(false));
+    let settled = Arc::new(AtomicBool::new(false));
+    let poller = {
+      let (rx, polled, settled) = (rx.clone(), polled.clone(), settled.clone());
+      thread::spawn(move || {
+        let (_, a_waker) = flagged();
+        let (b_flag, b_waker) = flagged();
+        let mut a = rx.recv();
+        let mut b = rx.recv();
+        let a_waited = poll_with(&mut a, &a_waker).is_pending();
+        let b_waited = poll_with(&mut b, &b_waker).is_pending();
+        polled.store(true, SeqCst);
+        drop(a);
+        while !settled.load(SeqCst) {
+          thread::yield_now();
+        }
+        let woken = b_flag.0.load(SeqCst);
+        let took = matches!(poll_with(&mut b, &b_waker), Poll::Ready(Ok(_)));
+        (a_waited && b_waited, woken, took)
+      })
+    };
+    let sender = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        while !polled.load(SeqCst) {
+          thread::yield_now();
+        }
+        tx.try_send(Single, 7).unwrap();
+      })
+    };
+    sender.join().unwrap();
+    settled.store(true, SeqCst);
+    let (waited, woken, took) = poller.join().unwrap();
+    assert!(waited, "a receive of an open, empty lane did not wait");
+    assert!(woken, "a notice dropped with its receive went to nobody");
+    assert!(took, "a receive woken for its item did not take it");
+    drop((tx, rx));
+  });
+}
+
 /// `close()` against a parked receiver: it resolves `Ended`.
 #[test]
 fn mc1_a_close_ends_a_parked_receiver() {

@@ -12,7 +12,7 @@ use std::time::Instant;
 use hybrid_array::Array;
 
 use crate::{
-  arrivals::Receive,
+  arrivals::{Receive, pool},
   channel::Shared,
   choice::{Choice, Cut, choose, fits},
   counters::{self, Event},
@@ -1511,7 +1511,8 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Receiver<T, L, Y> {
 pub(crate) struct Arrival<L: Lane> {
   /// Its place in each lane it sleeps on.
   keys: PerLane<Option<Key>, L>,
-  /// Its notification identity while it is in the lines, shared by its places.
+  /// Its notification identity while it is in the lines, shared by its places: on several lanes
+  /// alone. A receive of one lane has none, and its one place's state is its notice.
   receive: Option<Arc<Receive>>,
   /// Whether it is in the lines: from the start of [`sleep`](Self::sleep) to its
   /// [`leave`](Self::leave). Every unwind leaves every line, so it is in the line of every lane
@@ -1528,18 +1529,24 @@ impl<L: Lane> Arrival<L> {
     }
   }
 
-  /// Joins the line of every lane `quota` admits, with a fresh identity. It is called only from
-  /// outside the lines: a panic on a later lane leaves the earlier places to the poll's
-  /// [`Unwind`], which leaves every line.
+  /// Joins the line of every lane `quota` admits. It is called only from outside the lines: a
+  /// panic on a later lane leaves the earlier places to the poll's [`Unwind`], which leaves every
+  /// line.
+  ///
+  /// A receive whose quota admits one lane joins with no identity: its place's state is its
+  /// notice. One whose quota admits several takes an identity from its thread's pool, before its
+  /// first place, each time it joins the lines.
   fn sleep<T, Y: Policy<L>>(&mut self, shared: &Shared<T, L, Y>, quota: &Quota<L>, waker: &Waker) {
     debug_assert!(
       !self.asleep,
       "a receive joins the lines only from outside them"
     );
-    // A fresh identity each time it joins the lines, made before its first place.
-    counters::hit(Event::ReceiveArcAlloc);
-    let receive = Arc::new(Receive::new());
-    self.receive = Some(receive.clone());
+    let several = (0..lane_count::<L>())
+      .filter(|&index| quota.admits_at(index))
+      .nth(1)
+      .is_some();
+    let receive = several.then(pool::take);
+    self.receive = receive.clone();
     self.asleep = true;
     for (index, key) in self.keys.as_mut_slice().iter_mut().enumerate() {
       if quota.admits_at(index) {
@@ -1573,18 +1580,35 @@ impl<L: Lane> Arrival<L> {
   ///
   /// Every line is left before any waker it lets go runs: a waker that blocks then holds up no
   /// lane of this receive's, and a notification can no longer come to a place it is leaving.
+  ///
+  /// - **With an identity,** the identity's swap answers the lane whose notice it held, before any
+  ///   lock, and no line gives it a notice after it. Once every line is left, with no lock held,
+  ///   the identity goes back to its thread's pool, unless a place still holds it.
+  /// - **With none,** a receive of one lane, its one place's leave answers the notice it held: its
+  ///   state, read in the hold of the lock that frees the place. A close's notice reads as held
+  ///   too. Passed on, it finds nobody queued, since the close stored the count at zero; or it
+  ///   wakes one receive that joined after the close, which then reads the lane ended.
   fn leave<T, Y: Policy<L>>(&mut self, shared: &Shared<T, L, Y>, spend: bool, wakes: &mut Wakes) {
     if !self.asleep {
       return;
     }
     self.asleep = false;
     // First the identity, so that no line gives the receive a notice while it leaves.
-    let held = self.receive.take().and_then(|receive| receive.leave());
+    let receive = self.receive.take();
+    let mut held = receive.as_ref().and_then(|receive| receive.leave());
     let mut stored: PerLane<Option<Waker>, L> = PerLane::from_array(Array::from_fn(|_| None));
     for (index, key) in self.keys.as_mut_slice().iter_mut().enumerate() {
       if let Some(key) = key.take() {
-        stored.as_mut_slice()[index] = shared.lane_at(index).arrivals.leave(key);
+        let (waker, notified) = shared.lane_at(index).arrivals.leave(key);
+        stored.as_mut_slice()[index] = waker;
+        if receive.is_none() && notified {
+          held = Some(index);
+        }
       }
+    }
+    // Every line is left, and no lock is held.
+    if let Some(receive) = receive {
+      pool::put(receive);
     }
     // A notice not spent is given again in its lane, once every line is left.
     let passed = held.filter(|_| !spend).and_then(|lane| shared.notify(lane));
