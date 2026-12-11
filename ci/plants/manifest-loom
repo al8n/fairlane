@@ -38,3 +38,4 @@ a-give-back-dispatches-past-the-seal.patch models::channel::mr9_a_give_back_besi
 a-closed-place-is-removed-by-its-reserve.patch models::channel::mr10_a_reserve_polled_again_beside_the_last_receivers_close a close's wake was dropped by the reserve it was owed to
 a-receive-passes-before-it-leaves-its-line.patch models::channel::mr11_a_receive_leaves_its_line_before_it_passes a reserve collected its unit while the receive that freed it still counted as waiting
 a-notified-place-is-removed-by-its-closed-future.patch models::channel::mc16_a_closed_future_leaves_the_wake_its_close_owes_it a close's wake was dropped by the future it was owed to
+a-notified-place-is-removed-by-its-receive.patch models::channel::mc17_a_receive_leaves_the_wake_its_close_owes_it a close's wake was dropped by the receive it was owed to

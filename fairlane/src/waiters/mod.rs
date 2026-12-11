@@ -9,9 +9,14 @@
 //!   time, each chunk after the lock. So a notice to all, or to several, needs no memory beyond the
 //!   places themselves. Nothing here clones, wakes or drops a waker under the lock.
 //! - **The places live in one vector,** reused. The queued ones form a list through it, oldest
-//!   first, and the owed ones another, so a waiter that leaves leaves its list at once. The vector
-//!   keeps the most places ever taken at once: as many as there were waiters at one time. It grows
-//!   through [`Waiters::make_room`], before a waker is handed over.
+//!   first, and the owed ones another, so a place leaves its list at once. The vector keeps the
+//!   most places ever taken at once: waiters, and places left with a wake still owed in them. It
+//!   grows through [`Waiters::make_room`], before a waker is handed over.
+//! - **A holder that leaves through [`Waiters::leave`] leaves a wake owed in its place where it
+//!   is,** for the call that owes it: [`Waiters::take_owed`] frees the place once it takes the
+//!   waker out. Until then the place is on no free list, so no waiter that joins meanwhile is put
+//!   in it. [`Waiters::remove`] frees a place at once, and an owed waker goes with it: a line frees
+//!   a place so only where the wakes owed in it are its holders' to take.
 
 use core::task::Waker;
 
@@ -38,10 +43,10 @@ pub(crate) enum State {
   Closed,
 }
 
-/// A waiter's place. Its one holder gives it back to [`Waiters::remove`]; it is neither `Clone`
-/// nor `Copy`, so a place has one owner and is freed once. A holder may also drop the key of a
-/// place that a close has closed, in a line that takes no waiter again: the place then stays
-/// until the line goes, as a reserve of a sealed lane leaves it.
+/// A waiter's place. Its one holder gives it back to [`Waiters::remove`] or [`Waiters::leave`]; it
+/// is neither `Clone` nor `Copy`, so a place has one owner and is freed once. A holder may also
+/// drop the key of a place that a close has closed, in a line that takes no waiter again: the
+/// place then stays until the line goes, as a reserve of a sealed lane leaves it.
 #[derive(Debug)]
 pub(crate) struct Key {
   index: usize,
@@ -58,6 +63,9 @@ struct Entry<X> {
   waker: Option<Waker>,
   /// Whether it is on the owed list: a notice to all changed its state and left its waker here.
   owed: bool,
+  /// Whether its holder left it while its wake was owed ([`Waiters::leave`]): it stays for that
+  /// wake alone, and is freed once [`Waiters::take_owed`] takes the waker out.
+  left: bool,
   /// The neighbours in its list: the line while queued, the owed list while owed.
   prev: usize,
   next: usize,
@@ -130,7 +138,7 @@ impl<X> Waiters<X> {
     self.slots.capacity()
   }
 
-  /// Waiters notified, and not yet removed by their holders.
+  /// Waiters notified, and not yet removed or left by their holders.
   #[cfg(test)]
   #[inline]
   pub(crate) fn notified(&self) -> usize {
@@ -157,6 +165,7 @@ impl<X> Waiters<X> {
       tag,
       waker: Some(waker),
       owed: false,
+      left: false,
       prev: NIL,
       next: NIL,
     };
@@ -312,7 +321,9 @@ impl<X> Waiters<X> {
     self.queued = 0;
   }
 
-  /// Takes the wakers of up to `out.len()` owed places into `out`, and answers how many.
+  /// Takes the wakers of up to `out.len()` owed places into `out`, and answers how many. A place
+  /// whose holder left it while its wake was owed ([`leave`](Self::leave)) is freed here, once its
+  /// waker is out.
   pub(crate) fn take_owed(&mut self, out: &mut [Option<Waker>]) -> usize {
     let mut taken = 0;
     while taken < out.len() && self.owed.head != NIL {
@@ -321,14 +332,22 @@ impl<X> Waiters<X> {
       let entry = self.entry_at_mut(index);
       entry.owed = false;
       out[taken] = entry.waker.take();
+      if entry.left {
+        drop(self.free(index));
+      }
       taken += 1;
     }
     taken
   }
 
   /// Frees the place of `key`, whatever its state, and answers the state it had and the waker it
-  /// still held, for the caller to drop after the lock. An owed waker is the holder's own, polled
-  /// before the wake of the notice to all reached it: it needs no wake.
+  /// still held, for the caller to drop after the lock.
+  ///
+  /// An owed waker goes with it, unwoken: the holder was polled before its wake reached it, and
+  /// needs none. So a line frees a place here only where the wakes owed in it are its holders' to
+  /// take: a grant's, in a reserve line, or a change's, in a fan-out's list of waiting sends. A
+  /// wake that a close left owed is the closing call's to deliver: a holder that may find one in
+  /// its place leaves through [`leave`](Self::leave), or lets go of its key.
   pub(crate) fn remove(&mut self, key: Key) -> (State, Option<Waker>) {
     let (state, owed) = {
       let entry = self.entry(&key);
@@ -343,10 +362,42 @@ impl<X> Waiters<X> {
     if state == State::Notified {
       self.notified -= 1;
     }
-    let slot = core::mem::replace(&mut self.slots[key.index], Slot::Vacant(self.vacant));
-    self.vacant = key.index;
+    (state, self.free(key.index).waker)
+  }
+
+  /// Lets go of the place of `key`, for a holder that leaves its line, and answers the waker the
+  /// place still held, for the caller to drop after the lock.
+  ///
+  /// **A place whose wake is owed is not freed, and its waker is not taken out.** That wake is
+  /// owed by the call whose notice left it there, which delivers it ([`dispatch`]); taken out here,
+  /// it would be dropped unwoken. So the place stays on the owed list, with its waker, held by
+  /// nobody, and counts as notified no more: [`take_owed`](Self::take_owed) frees it once it takes
+  /// the waker out. It is on no free list until then, so no waiter that joins meanwhile is put in
+  /// it. It answers no waker.
+  ///
+  /// Any other place is freed, as [`remove`](Self::remove) frees it, and its waker answered.
+  pub(crate) fn leave(&mut self, key: Key) -> Option<Waker> {
+    let (state, owed) = {
+      let entry = self.entry(&key);
+      (entry.state, entry.owed)
+    };
+    if !owed {
+      return self.remove(key).1;
+    }
+    if state == State::Notified {
+      self.notified -= 1;
+    }
+    self.entry_mut(&key).left = true;
+    None
+  }
+
+  /// Puts the place at `index`, which is on no list, back on the free list, and answers the entry
+  /// it held.
+  fn free(&mut self, index: usize) -> Entry<X> {
+    let slot = core::mem::replace(&mut self.slots[index], Slot::Vacant(self.vacant));
+    self.vacant = index;
     match slot {
-      Slot::Taken(entry) => (state, entry.waker),
+      Slot::Taken(entry) => entry,
       Slot::Vacant(_) => unreachable!("a key names a taken place"),
     }
   }

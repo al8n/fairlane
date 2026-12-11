@@ -315,3 +315,63 @@ fn a_close_turns_an_owed_notice_closed_and_leaves_its_wake_owed() {
     assert!(matches!(waiters.remove(key), (State::Closed, None)));
   }
 }
+
+/// A waiter that leaves while a notice to all owes its wake leaves the place and the waker where
+/// they are, for the dispatch: it answers no waker, and counts as notified no more. A waiter that
+/// joins meanwhile takes another place. The dispatch takes the wake out once, and frees the place,
+/// which the next waiter to join takes.
+#[test]
+fn a_waiter_that_leaves_while_its_wake_is_owed_leaves_it_to_the_dispatch() {
+  let tasks = Tasks::new(3);
+  let mut waiters = Waiters::new();
+  let first = insert(&mut waiters, tasks.waker(0));
+  waiters.notify_all();
+  assert!(
+    waiters.leave(first).is_none(),
+    "a wake owed in its place was taken out by its holder"
+  );
+  assert_eq!((waiters.queued(), waiters.notified()), (0, 0));
+  let second = insert(&mut waiters, tasks.waker(1));
+  assert_eq!(
+    waiters.slots.len(),
+    2,
+    "a waiter took a place whose wake is owed"
+  );
+  assert_eq!(
+    tasks.owed(&mut waiters),
+    [0],
+    "the wake owed in the place that was left"
+  );
+  assert!(tasks.owed(&mut waiters).is_empty(), "and it comes out once");
+  let third = insert(&mut waiters, tasks.waker(2));
+  assert_eq!(
+    waiters.slots.len(),
+    2,
+    "a place left owed was not freed once its wake was out"
+  );
+  let _ = (waiters.remove(second), waiters.remove(third));
+}
+
+/// A waiter that leaves with no wake owed in its place frees it at once, as `remove` does, and
+/// answers the waker it still held: none, where a notice to it took the waker out, and its own,
+/// where it is in line.
+#[test]
+fn a_waiter_that_leaves_with_no_wake_owed_frees_its_place() {
+  let tasks = Tasks::new(2);
+  let mut waiters = Waiters::new();
+  let first = insert(&mut waiters, tasks.waker(0));
+  let second = insert(&mut waiters, tasks.waker(1));
+  assert_eq!(tasks.notify(&mut waiters), 0);
+  assert!(
+    waiters.leave(first).is_none(),
+    "the notice took the waker out"
+  );
+  let waker = waiters
+    .leave(second)
+    .expect("a waiter in line holds its waker");
+  assert_eq!(tasks.which(&waker), 1, "its own waker comes back");
+  assert_eq!((waiters.queued(), waiters.notified()), (0, 0));
+  let third = insert(&mut waiters, tasks.waker(0));
+  assert_eq!(waiters.slots.len(), 2, "both places were freed");
+  let _ = waiters.remove(third);
+}
