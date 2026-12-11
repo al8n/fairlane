@@ -36,3 +36,4 @@ a-pass-leaves-its-owed-wakes.patch models::channel::mr2_a_run_grants_two_reserve
 leave-on-a-granted-place-frees-nothing.patch models::channel::mr4_a_granted_reserve_leaves_beside_a_pass the unit of a reserve that left went to nobody
 a-give-back-dispatches-past-the-seal.patch models::channel::mr9_a_give_back_beside_the_last_receivers_close a close's wake ran after the destructor of an item it dropped
 a-closed-place-is-removed-by-its-reserve.patch models::channel::mr10_a_reserve_polled_again_beside_the_last_receivers_close a close's wake was dropped by the reserve it was owed to
+a-receive-passes-before-it-leaves-its-line.patch models::channel::mr11_a_receive_leaves_its_line_before_it_passes a reserve collected its unit while the receive that freed it still counted as waiting

@@ -1526,3 +1526,57 @@ fn mr10_a_reserve_polled_again_beside_the_last_receivers_close() {
     drop((reserve, tx));
   });
 }
+
+/// A receive leaves its line before it passes. Capacity 1. R awaits one receive on its own
+/// thread, and joins the arrivals line where the lane is empty when it looks. V's thread sends one
+/// item, and polls V, an owned reserve, which waits behind it where R has not taken it; then polls
+/// V again, with no wake asked for, until V holds its unit, and reads the channel's
+/// `receivers_waiting`. R takes the item, in the poll that joined its line or a later one, leaves
+/// its line and chains, and only then runs the pass that the item's room owes, which grants V. So
+/// where V waited, the reading is 0: no reserve collects a unit while the receive that freed it
+/// still counts as waiting.
+///
+/// V's polls stand for a poll that comes at any instant, as an executor's may, and each yields
+/// before the next, a switch that counts no preemption. Its bound on branches is `md1`'s: a
+/// receive that waits, beside a send and a reserve that waits.
+#[test]
+fn mr11_a_receive_leaves_its_line_before_it_passes() {
+  model_with_branches(20_000, || {
+    let (tx, rx) = channel(1);
+    let receiver = thread::spawn(move || {
+      let took = block_on(rx.recv()).is_ok();
+      (took, rx)
+    });
+    let reserver = {
+      let tx = tx.clone();
+      thread::spawn(move || {
+        tx.try_send(Single, 0).unwrap();
+        let mut reserve = tx.reserve_owned(Single);
+        let first = poll_once(&mut reserve);
+        let waited = first.is_pending();
+        let permit = match first {
+          Poll::Ready(permit) => permit,
+          Poll::Pending => loop {
+            thread::yield_now();
+            if let Poll::Ready(permit) = poll_once(&mut reserve) {
+              break permit;
+            }
+          },
+        };
+        let waiting = tx.snapshot().receivers_waiting(Single);
+        (waited, waiting, permit.map(drop), reserve, tx)
+      })
+    };
+    let (took, rx) = receiver.join().unwrap();
+    let (waited, waiting, collected, reserve, v_tx) = reserver.join().unwrap();
+    assert!(took, "the receive took the item");
+    assert_eq!(collected, Ok(()), "a reserve of an open lane was refused");
+    if waited {
+      assert_eq!(
+        waiting, 0,
+        "a reserve collected its unit while the receive that freed it still counted as waiting"
+      );
+    }
+    drop((reserve, rx, v_tx, tx));
+  });
+}

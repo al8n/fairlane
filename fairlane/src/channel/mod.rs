@@ -275,10 +275,9 @@ impl<T, S: Copy> LaneState<T, S> {
     self.stage(pass, staged);
   }
 
-  /// A receive's half of the room, once it has taken items of this lane: their room is back at
-  /// their pops, or at the store of `taken`. One load of `in_line`, and the pass where it is not
-  /// zero. Answers what the pass left, for the receive to run after it has left its lines and
-  /// chained.
+  /// A receive's half of the room, once it has taken items of this lane, left its lines and
+  /// chained: their room is back at their pops, or at the store of `taken`. One load of `in_line`,
+  /// and the pass where it is not zero. Answers what the pass left, for the receive to run.
   #[inline]
   pub(crate) fn after_receive(&self) -> Pass {
     self
