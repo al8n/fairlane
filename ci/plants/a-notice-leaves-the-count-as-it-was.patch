@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/arrivals.rs b/fairlane/src/arrivals.rs
+index 64ac6da..e7dda26 100644
+--- a/fairlane/src/arrivals.rs
++++ b/fairlane/src/arrivals.rs
+@@ -253,7 +253,6 @@ impl Arrivals {
+       {
+         let waker = line.notify_at(index);
+         // The place is notified, and no longer queued.
+-        self.publish(&line);
+         return waker;
+       }
+       at = line.next_queued(index);

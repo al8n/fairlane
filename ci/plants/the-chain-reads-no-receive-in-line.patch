@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index b60226b..15dc02a 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -476,7 +476,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+   ///   disposed of, never raised over the unwind.
+   pub(crate) fn chain(&self, quota: &Quota<L>) {
+     let count = lane_count::<L>();
+-    let waited = |index: usize| quota.admits_at(index) && self.lane_at(index).arrivals.queued();
++    let waited = |index: usize| quota.admits_at(index) && false;
+     if !(0..count).any(waited) {
+       return;
+     }

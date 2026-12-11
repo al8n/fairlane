@@ -174,8 +174,8 @@ pub(crate) fn bounded_from<T>(
 /// - the reserve line's counts, written by the line's slow paths: a receive loads them at each
 ///   take;
 /// - the reserve line, its lock and its waiters, written under its lock;
-/// - the arrivals line's count of the receives that wait, written by the line's slow paths: a
-///   commit loads it at each item;
+/// - the arrivals line's counts, of its places queued and of its receives, written by the line's
+///   slow paths: a commit loads the first at each item;
 /// - the arrivals line, its lock and its waiters, written under its lock;
 /// - the fixed fields, the capacity and the lookahead flag, written by nobody once the lane is
 ///   built: a take that refreshes its cache of the limit reads the flag.

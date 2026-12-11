@@ -1,21 +1,21 @@
 diff --git a/fairlane/src/arrivals.rs b/fairlane/src/arrivals.rs
-index aeba738..c96f9bf 100644
+index 64ac6da..baf8d11 100644
 --- a/fairlane/src/arrivals.rs
 +++ b/fairlane/src/arrivals.rs
-@@ -78,10 +78,10 @@ impl Receive {
+@@ -98,10 +98,10 @@ impl Receive {
  
  pub(crate) struct Arrivals {
    /// The line, under its lock, on a cache line of its own.
 -  line: CachePadded<Mutex<Waiters<Arc<Receive>>>>,
 +  line: Mutex<Waiters<Arc<Receive>>>,
-   /// The count that the slow paths alone write, on a cache line of its own: a commit loads it at
-   /// each item, and a join or a leave writes it.
+   /// The counts that the slow paths alone write, on a cache line of their own: a commit loads
+   /// `in_line` at each item, and a join, a notice, a close or a leave writes it.
 -  quiet: CachePadded<Quiet>,
 +  quiet: Quiet,
  }
  
- /// An arrivals line's count.
-@@ -93,10 +93,10 @@ struct Quiet {
+ /// An arrivals line's counts.
+@@ -116,11 +116,11 @@ struct Quiet {
  impl Arrivals {
    pub(crate) fn new() -> Self {
      Self {
@@ -23,6 +23,7 @@ index aeba738..c96f9bf 100644
 -      quiet: CachePadded::new(Quiet {
 +      line: Mutex::new(Waiters::new()),
 +      quiet: Quiet {
+         in_line: AtomicUsize::new(0),
          waiting: AtomicUsize::new(0),
 -      }),
 +      },

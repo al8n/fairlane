@@ -1,35 +1,55 @@
-//! A lane's waiting receivers: a line of them under the lane's arrivals lock, and a count.
+//! A lane's waiting receivers: a line of them under the lane's arrivals lock, and two counts.
 //!
-//! - **A receive going to sleep** joins the line of every lane its quota admits, and is counted on
-//!   each, under each lane's lock. Then it looks again, in full.
+//! - **A receive going to sleep** joins the line of every lane its quota admits, under each lane's
+//!   lock, and publishes its place in that lane's count of places queued. Then it looks again, in
+//!   full.
 //! - **A notice belongs to a receive,** not to its place in one lane's line. Each pending receive
 //!   has one identity, a [`Receive`], shared by its places in every line: it holds at most one
 //!   notice, of one lane, and two receives that share a task waker are still two.
-//! - **A commit** moves the tail, then reads the count. Only where it is not zero does it take the
-//!   lock and give its lane's notice: to the oldest receive in line that holds none, whatever
-//!   notices are outstanding. Where every receive in line holds one already, the notice is dropped:
-//!   each of them is awake, and must be polled promptly, or dropped (the crate's contract, "Wakers,
-//!   policies and items"); the chain covers what is left once one of them takes. The count keeps a
-//!   commit that nobody waits for off the lock.
-//! - **No wakeup is lost.** The count's changes and the tail's moves are `SeqCst` read-modify-writes,
-//!   and both reads are `SeqCst` loads. In the single total order `S`, if the receive's look at the
-//!   tail comes before the commit's compare-and-swap, the commit's count load comes after the
-//!   receive's increment and reads it, or a later value that still counts the receive while it is
-//!   in line. That increment happens-before the load, so the commit's lock comes after the
-//!   receive's critical section and finds the receive in line, or the receive already left it,
-//!   awake. Otherwise the receive's look comes after the compare-and-swap, and sees the item.
+//! - **A place is queued** while it is in line with no notice of this lane. `in_line` is the line's
+//!   own count of its queued places: the holder of the line's lock stores it whole at each exit
+//!   that changed the line ([`publish`](Arrivals::publish)), and nothing else writes it. It is
+//!   never moved by one. A count kept by steps could drift from the line by one missed step, and a
+//!   count that read zero beside a queued place would lose a wake. `waiting`, the snapshot's count
+//!   of receives in the line, notified or not, is kept apart, by its own steps.
+//! - **A commit** moves the tail, then reads `in_line` ([`queued`](Arrivals::queued)). Only where
+//!   it is not zero does it take the lock and give its lane's notice: to the oldest receive in line
+//!   that holds none, whatever notices are outstanding. Where every receive in line holds a notice
+//!   already, the notice is dropped: each of them is awake, and must be polled promptly, or dropped
+//!   (the crate's contract, "Wakers, policies and items"); the chain covers what is left once one
+//!   of them takes. So a commit beside receives that all hold this lane's notice takes no lock.
+//! - **The pair: no wakeup is lost.** A receive R joins: it stores the count, then looks. A commit
+//!   moves the tail, then loads the count. Both writes and both reads are `SeqCst`, and every write
+//!   of the count is made under the line's lock, so the count's modification order is the lock's.
+//!   In `S`, the one total order of the `SeqCst` operations: where the commit's load comes before
+//!   R's store, the commit's move of the tail comes before R's look, and the look sees the item. A
+//!   take reads its lanes through the ring's look at the head and the tail, and waits for a push
+//!   that has claimed its position. Where the load comes after the store, it reads the count that
+//!   R's store wrote, or a later one.
+//! - **A later count that reads zero.** The count is the line's queued places, so zero, read after
+//!   R's store, says that R's place is no longer queued: R was notified, or R has left. A place
+//!   never goes back to the queue. A notified receive is awake, and its task polls it or drops it.
+//!   A receive that left took its items, or is being dropped, or joins again: a join stores the
+//!   count again after the commit's load, and looks after it, so its look sees the item. Either way
+//!   R does not sleep beside the item.
+//! - **What is left for the others.** Where a receive takes fewer items than were committed, the
+//!   chain wakes one more queued receive of each lane that still holds an item, by the same read.
+//! - **A place that stays counted.** A receive of several lanes that holds another lane's notice
+//!   stays queued here. A commit to this lane then takes the lock, finds that receive's identity
+//!   held, and gives its notice to the next queued place, or drops it. It costs that lock, until
+//!   the receive is polled.
 //! - **A notified receive that is dropped** gives its notice again in its lane, by the same rule.
 //!   One that woke and goes on to take spends it: the receive that takes the items wakes the next
 //!   receive where items are left (the chain), by the same rule.
 //! - **A wake that a close leaves owed is the closing call's to deliver.** A close notifies every
-//!   receive in line, and leaves each wake owed in its place, for its delivery once every state
-//!   change of the close is done. A receive polled or dropped before that delivery reaches it
-//!   leaves the line, and is counted out, but leaves its place, with the wake owed in it, where it
-//!   is: freed, the place would take the wake with it, and the receive would drop it unwoken. The
-//!   delivery takes the wake out, runs it, and frees the place. Every call that delivers here
-//!   closed this line, a close or a send that found its lane's positions spent, so only a closing
-//!   call takes a wake a close owes out of its place: it runs before that close returns, or on the
-//!   thread of a concurrent close whose delivery took it out first.
+//!   receive in line, leaves each wake owed in its place, for its delivery once every state change
+//!   of the close is done, and stores the count at zero. A receive polled or dropped before that
+//!   delivery reaches it leaves the line, and is counted out, but leaves its place, with the wake
+//!   owed in it, where it is: freed, the place would take the wake with it, and the receive would
+//!   drop it unwoken. The delivery takes the wake out, runs it, and frees the place. Every call
+//!   that delivers here closed this line, a close or a send that found its lane's positions spent,
+//!   so only a closing call takes a wake a close owes out of its place: it runs before that close
+//!   returns, or on the thread of a concurrent close whose delivery took it out first.
 
 use core::task::Waker;
 
@@ -79,13 +99,16 @@ impl Receive {
 pub(crate) struct Arrivals {
   /// The line, under its lock, on a cache line of its own.
   line: CachePadded<Mutex<Waiters<Arc<Receive>>>>,
-  /// The count that the slow paths alone write, on a cache line of its own: a commit loads it at
-  /// each item, and a join or a leave writes it.
+  /// The counts that the slow paths alone write, on a cache line of their own: a commit loads
+  /// `in_line` at each item, and a join, a notice, a close or a leave writes it.
   quiet: CachePadded<Quiet>,
 }
 
-/// An arrivals line's count.
+/// An arrivals line's counts.
 struct Quiet {
+  /// The places queued: in line with no notice of this lane. The line's own count, stored whole
+  /// under the line's lock at each exit that changed the line ([`Arrivals::publish`]).
+  in_line: AtomicUsize,
   /// Receives in the line, notified or not: the snapshot's `receivers_waiting`.
   waiting: AtomicUsize,
 }
@@ -95,9 +118,35 @@ impl Arrivals {
     Self {
       line: CachePadded::new(Mutex::new(Waiters::new())),
       quiet: CachePadded::new(Quiet {
+        in_line: AtomicUsize::new(0),
         waiting: AtomicUsize::new(0),
       }),
     }
+  }
+
+  /// Stores the line's own count of its queued places into `in_line`, `SeqCst`: the one write of
+  /// that count, made by the holder of the line's lock, which `line` shows is held, at each exit
+  /// that changed the line. It is stored whole, and never moved by one: only the lock's holder
+  /// writes it, and it writes what the line itself counts, so no missed step can leave it off by
+  /// one. The count's modification order is then the lock's order.
+  #[inline]
+  fn publish(&self, line: &Waiters<Arc<Receive>>) {
+    self.quiet.in_line.store(line.queued(), Ordering::SeqCst);
+  }
+
+  /// Whether a place in the line is queued, with no notice of this lane: `pair_fence`, then one
+  /// `SeqCst` load of `in_line`. It is the one read of that count, and it decides whether a notice
+  /// is given: a commit's, a chain's, and a notice passed on all ask it.
+  ///
+  /// It is the commit's half of the pair (the module's documentation): a commit moves the tail,
+  /// then reads the count here; a receive going to sleep publishes its place in the count, then
+  /// looks. Zero says that no place is queued: every receive in the line holds a notice of this
+  /// lane and is awake, or none is in the line.
+  #[inline]
+  pub(crate) fn queued(&self) -> bool {
+    // The pair's point on this side, under loom: after the move of the tail, before the load.
+    pair_fence();
+    self.quiet.in_line.load(Ordering::SeqCst) != 0
   }
 
   /// Takes the line's lock once, at the channel's construction: no later call is its first use.
@@ -107,16 +156,21 @@ impl Arrivals {
   }
 
   /// Joins the line with `waker`, a clone made before the lock, and with the identity of its
-  /// receive, and counts itself. The receive looks again after this.
+  /// receive, counts itself, and publishes its place in the count of places queued. The receive
+  /// looks again after this: it is the receive's half of the pair (the module's documentation).
   pub(crate) fn listen(&self, waker: Waker, receive: Arc<Receive>) -> Key {
     let key = {
       counters::hit(Event::ArrivalsLineLock);
       let mut line = lock(&self.line);
+      // Room first: it is the one step here that can unwind, and it changes nothing of the line.
       line.make_room();
       let key = line.insert(waker, receive);
       self.quiet.waiting.fetch_add(1, Ordering::SeqCst);
+      // The place is published before the lock is let go, and before the receive looks again.
+      self.publish(&line);
       key
     };
+    // The pair's point on this side, under loom: after the store, before the look.
     pair_fence();
     key
   }
@@ -162,23 +216,28 @@ impl Arrivals {
   ///
   /// A place whose wake a close left owed is not freed here, and answers no waker: the place
   /// stays, with that wake, for the closing call's [`dispatch`](Self::dispatch), which frees it
-  /// once the wake is out ([`Waiters::leave`]). The receive is counted out all the same, once.
+  /// once the wake is out ([`Waiters::leave`]). The receive is counted out all the same, once, and
+  /// the count of places queued is stored again.
   #[must_use = "the stored waker is to be dropped after the lock"]
   pub(crate) fn leave(&self, key: Key) -> Option<Waker> {
     counters::hit(Event::ArrivalsLineLock);
     let mut line = lock(&self.line);
     let stored = line.leave(key);
     self.quiet.waiting.fetch_sub(1, Ordering::SeqCst);
+    self.publish(&line);
     stored
   }
 
   /// Gives lane `lane`'s notice, this line's lane, to the oldest receive in line that holds none,
   /// and answers its waker, for the caller to wake. Where every receive in line holds a notice, the
   /// notice is dropped: they are all awake. Under this line's lock only; no waker runs here.
+  ///
+  /// Where [`queued`](Self::queued) reads no place queued, it answers `None` and takes no lock:
+  /// the pair's argument, in the module's documentation, is why no receive sleeps beside the item
+  /// then.
   #[must_use = "the notified receive's waker is to be woken"]
   pub(crate) fn notify(&self, lane: usize) -> Option<Waker> {
-    pair_fence();
-    if self.quiet.waiting.load(Ordering::SeqCst) == 0 {
+    if !self.queued() {
       return None;
     }
     counters::hit(Event::ArrivalsLineLock);
@@ -192,7 +251,10 @@ impl Arrivals {
         .compare_exchange(FREE, lane + 1, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
       {
-        return line.notify_at(index);
+        let waker = line.notify_at(index);
+        // The place is notified, and no longer queued.
+        self.publish(&line);
+        return waker;
       }
       at = line.next_queued(index);
     }
@@ -200,10 +262,13 @@ impl Arrivals {
   }
 
   /// Notifies every waiting receiver, at a close, each wake owed, for
-  /// [`dispatch`](Self::dispatch) once every state change of the close is done.
+  /// [`dispatch`](Self::dispatch) once every state change of the close is done. Nobody is queued
+  /// after it, and the count of places queued is stored at zero.
   pub(crate) fn close(&self) {
     counters::hit(Event::ArrivalsLineLock);
-    lock(&self.line).notify_all();
+    let mut line = lock(&self.line);
+    line.notify_all();
+    self.publish(&line);
   }
 
   /// Wakes the receivers a close left owed, a chunk at a time, each chunk after the lock, and
@@ -219,7 +284,15 @@ impl Arrivals {
     self.quiet.waiting.load(Ordering::SeqCst)
   }
 
-  /// The address and the length of each of its two groups, the line and its count, for the law
+  /// Holds the line's lock, as a call paused inside it does: how a test stands a commit beside a
+  /// holder of that lock.
+  #[cfg(test)]
+  pub(crate) fn hold(&self) -> crate::sync::MutexGuard<'_, Waiters<Arc<Receive>>> {
+    counters::hit(Event::ArrivalsLineLock);
+    lock(&self.line)
+  }
+
+  /// The address and the length of each of its two groups, the line and its counts, for the law
   /// that no two groups of a lane's state share a cache line.
   #[cfg(test)]
   pub(crate) fn spans(&self) -> [(usize, usize); 2] {

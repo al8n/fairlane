@@ -350,6 +350,52 @@ fn ma4_a_commit_and_a_receiver_going_to_sleep() {
   });
 }
 
+/// A commit and a receive about to sleep, the receive polled by hand. Capacity 1. R polls a
+/// receive once under a flag; S sends one item. Where R's first poll did not take it, R waits until
+/// the main thread has joined S, then reads its flag and polls once more. R publishes its place in
+/// the count of places queued, then looks; S moves the tail, then reads that count. Where S's read
+/// misses R's place, R's look sees S's item. Where it reads the place, S notifies R, and the wake
+/// sets the flag. So no item rests beside a receive that sleeps and that nobody woke.
+///
+/// R polls by hand and parks no thread, so that a wake that never comes fails an assertion. Its
+/// bound on branches is `md3`'s, whose shape it has: an actor that waits in a loop that yields,
+/// and then polls again.
+#[test]
+fn ma11_a_commit_and_a_receive_about_to_sleep() {
+  model_with_branches(20_000, || {
+    let (tx, rx) = channel(1);
+    let settled = Arc::new(AtomicBool::new(false));
+    let receiver = {
+      let (rx, settled) = (rx.clone(), settled.clone());
+      thread::spawn(move || {
+        let (flag, waker) = flagged();
+        let mut recv = rx.recv();
+        if let Poll::Ready(received) = poll_with(&mut recv, &waker) {
+          return (received.is_ok(), false, false);
+        }
+        while !settled.load(SeqCst) {
+          thread::yield_now();
+        }
+        let woken = flag.0.load(SeqCst);
+        let took = matches!(poll_with(&mut recv, &waker), Poll::Ready(Ok(_)));
+        (false, woken, took)
+      })
+    };
+    let sender = {
+      let tx = tx.clone();
+      thread::spawn(move || tx.try_send(Single, 7).unwrap())
+    };
+    sender.join().unwrap();
+    settled.store(true, SeqCst);
+    let (first, woken, took) = receiver.join().unwrap();
+    if !first {
+      assert!(woken, "a receive sleeps beside an item, and nobody woke it");
+      assert!(took, "a receive woken for its item did not take it");
+    }
+    drop((tx, rx));
+  });
+}
+
 /// `close()` against a parked receiver: it resolves `Ended`.
 #[test]
 fn mc1_a_close_ends_a_parked_receiver() {
