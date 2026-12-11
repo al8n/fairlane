@@ -74,7 +74,9 @@ impl<L: Lane> Snapshot<L> {
     self.lanes.get(lane).senders_waiting
   }
 
-  /// Receives that wait, counted on each lane they admit.
+  /// Receives that wait, counted on each lane they admit. A receive is counted from its join to
+  /// its leave, which comes after its take: for an instant it can be counted beside room that its
+  /// take gave back.
   #[inline]
   pub fn receivers_waiting(&self, lane: L) -> usize {
     self.lanes.get(lane).receivers_waiting

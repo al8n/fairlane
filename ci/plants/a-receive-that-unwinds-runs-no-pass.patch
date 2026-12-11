@@ -1,5 +1,5 @@
 diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
-index bb4bcb6..f3257ec 100644
+index ff980b0..220807c 100644
 --- a/fairlane/src/receiver.rs
 +++ b/fairlane/src/receiver.rs
 @@ -562,6 +562,9 @@ impl<'a, 'g, T, L: Lane, Y: Policy<L>> Passes<'a, 'g, T, L, Y> {
@@ -11,4 +11,4 @@ index bb4bcb6..f3257ec 100644
 +    }
      for (index, &owed) in self.owed.as_slice().iter().enumerate() {
        if owed {
-         self.granted.owe(index);
+         self
