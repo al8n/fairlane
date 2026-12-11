@@ -12,7 +12,7 @@ name: CI
 #   miri-tb.yml, miri-sb.yml  Miri under Tree Borrows and under Stacked Borrows
 #   loom.yml                  the loom models of the ring and the channel's waits
 #   plants.yml                each named law's plant, applied alone: on a label or by hand
-#   perf.yml                  the criterion benches, run once as a smoke check
+#   perf.yml                  bench smoke, instruction counts, allocations and concurrent A/B
 #   coverage.yml              cargo-llvm-cov, uploaded to codecov; never a required check
 #
 # Each can be paused alone (Actions > the workflow > ... > Disable workflow) while you work, and
