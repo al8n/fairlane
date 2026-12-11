@@ -1,5 +1,5 @@
 diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
-index ff980b0..32951a6 100644
+index fdb9c46..659fbf1 100644
 --- a/fairlane/src/receiver.rs
 +++ b/fairlane/src/receiver.rs
 @@ -629,11 +629,6 @@ impl<'a, T, L: Lane, Y: Policy<L>> Granted<'a, T, L, Y> {
@@ -8,7 +8,7 @@ index ff980b0..32951a6 100644
      }
 -    for (index, more) in self.more.as_mut_slice().iter_mut().enumerate() {
 -      if mem::take(more) {
--        self.shared.lane_at(index).dispatch_reserves(&mut wakes);
+-        self.shared.lane_at(index).dispatch_granted(&mut wakes);
 -      }
 -    }
      wakes.finish();

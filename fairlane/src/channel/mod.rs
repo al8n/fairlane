@@ -191,10 +191,12 @@ impl<T, S> LaneState<T, S> {
   }
 
   /// Wakes the reserves whose wakes are owed in the lane's line, a chunk at a time, each chunk
-  /// after the line's lock: what a pass that granted more than one reserve left for its caller.
+  /// after the line's lock: what a pass that granted more than one reserve left for its caller. It
+  /// is the delivery of a call that did not seal the lane's room, and it stops at the seal: from
+  /// then on, every wake owed in the line is the sealing call's ([`Shared::close`]).
   #[inline]
-  pub(crate) fn dispatch_reserves(&self, wakes: &mut Wakes) {
-    self.reserves.dispatch(wakes);
+  pub(crate) fn dispatch_granted(&self, wakes: &mut Wakes) {
+    self.reserves.dispatch_granted(&self.grants, wakes);
   }
 
   /// Every unit ever taken out of the lane's room and not given back: a reading of the grant word,
@@ -204,12 +206,15 @@ impl<T, S> LaneState<T, S> {
     granted(self.grants.load())
   }
 
-  /// Keeps what a pass left in `staged`: its first waker, and, where it left more wakes owed, every
-  /// wake owed in the lane's reserve line, taken out now. None runs here.
+  /// Keeps what a pass left in `staged`: its first waker, and, where it left more wakes owed, the
+  /// wakes owed in the lane's reserve line, taken out now up to the seal, as
+  /// [`dispatch_granted`](Self::dispatch_granted) takes them. None runs here.
   pub(crate) fn stage(&self, pass: Pass, staged: &mut Staged) {
     staged.keep(pass.first);
     if pass.more {
-      self.reserves.take_owed(|waker| staged.keep(Some(waker)));
+      self
+        .reserves
+        .take_granted(&self.grants, |waker| staged.keep(Some(waker)));
     }
   }
 }
@@ -248,8 +253,8 @@ impl<T, S: Copy> LaneState<T, S> {
 
   /// [`release`](Self::release), for a caller with no other state to change: a permit's drop, a
   /// unit's, a commit guard's. The pass's first waker is woken and, where it left more wakes owed,
-  /// the line is dispatched, each under one `Wakes`' catch. Where the pass left nothing, no `Wakes`
-  /// is made.
+  /// the line is dispatched up to its seal ([`dispatch_granted`](Self::dispatch_granted)), each
+  /// under one `Wakes`' catch. Where the pass left nothing, no `Wakes` is made.
   pub(crate) fn release_and_wake(&self) {
     let Pass { first, more } = self.release();
     if first.is_none() && !more {
@@ -258,7 +263,7 @@ impl<T, S: Copy> LaneState<T, S> {
     let mut wakes = Wakes::new();
     wakes.wake(first);
     if more {
-      self.reserves.dispatch(&mut wakes);
+      self.dispatch_granted(&mut wakes);
     }
     wakes.finish();
   }
@@ -337,10 +342,12 @@ impl<T, S: Copy> LaneState<T, S> {
   /// Closes the lane: seals its room, then marks its ring. It is the one sequence every close
   /// runs. A second call changes nothing. Answers whether THIS call sealed the room.
   ///
-  /// **The call that sealed the room delivers the wakes of the lane's reserves,** and no other
-  /// does: only that call left them owed. A call that finds the room sealed takes no lock of the
-  /// reserve line, so it never waits for the closer that sealed, which may be paused inside that
-  /// lock. The wakes of the receivers in the lane's arrivals are every caller's to deliver.
+  /// **The call that sealed the room delivers every wake owed in the lane's reserve line from the
+  /// seal on,** its close's and any a grant pass left there: a call that did not seal takes none
+  /// out after it ([`dispatch_granted`](Self::dispatch_granted)). A call that finds the room
+  /// sealed takes no lock of the reserve line, so it never waits for the closer that sealed, which
+  /// may be paused inside that lock. The wakes of the receivers in the lane's arrivals are every
+  /// caller's to deliver.
   fn close(&self) -> bool {
     let (sealed, mine) = self.reserves.close(&self.grants);
     self.mark(&sealed);
@@ -785,9 +792,11 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// **Who delivers what.** A lane's reserves are woken by the call that sealed the lane's room:
   /// this close, a concurrent one, or the send that found the lane spent. Every seal is made by
   /// such a call, and each delivers once its state changes are done, so no reserve's wake is
-  /// lost. A close that finds a room sealed takes no lock of that reserve line: it does not wait
-  /// for the closer that sealed it. The receivers of every lane, and the `closed()` futures, are
-  /// woken by every close, each from a line of its own.
+  /// lost. Before the seal, a call whose grant pass left wakes owed in the line delivers them; it
+  /// reads the seal under the line's lock before each chunk it takes, and stops there, so every
+  /// wake owed at the seal is the sealing call's. A close that finds a room sealed takes no lock of
+  /// that reserve line: it does not wait for the closer that sealed it. The receivers of every
+  /// lane, and the `closed()` futures, are woken by every close, each from a line of its own.
   pub(crate) fn close(&self) -> bool {
     let (first, sealed) = self.shut();
     let mut wakes = Wakes::new();
@@ -1013,9 +1022,12 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// still dropped, and their room given back, while it unwinds. A second destructor that panics
   /// then aborts the process, as Rust does.
   ///
-  /// The wakes this close resolves run before the destructors of the items it drops. A wake that a
-  /// concurrent close took from its waiter's place first is that close's to deliver, and may run
-  /// later; the item contract makes neither order one a destructor can wait on.
+  /// The wakes this close resolves run before the destructors of the items it drops: in a lane
+  /// whose room it sealed, every wake owed in the reserve line from the seal on is this call's, and
+  /// is delivered before the first item is dropped. A wake that another call took from its
+  /// waiter's place first is that call's to deliver, and may run later: a concurrent close's, or
+  /// that of a reserve granted before this close, which the call that granted it delivers. The
+  /// item contract makes neither order one a destructor can wait on.
   ///
   /// A waker that panics is caught, so the other wakes still run. The first such panic is resumed
   /// once every item is dropped, and a later one is dropped at once; where the thread is unwinding

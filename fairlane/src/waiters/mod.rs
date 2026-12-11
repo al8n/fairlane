@@ -424,23 +424,28 @@ impl<X> Waiters<X> {
 }
 
 /// Wakes every waker left owed in `line`, [`CHUNK`] at a time: [`drain_owed`], with `counted` as
-/// there, each waker woken under `wakes`'s catch. Fairlane allocates nothing here, so no
-/// allocation of its own stands between the notices' state changes and their wakes.
+/// there and no stop, each waker woken under `wakes`'s catch. Fairlane allocates nothing here, so
+/// no allocation of its own stands between the notices' state changes and their wakes.
 pub(crate) fn dispatch<X>(line: &Mutex<Waiters<X>>, counted: Option<Event>, wakes: &mut Wakes) {
-  drain_owed(line, counted, |waker| wakes.wake(Some(waker)));
+  drain_owed(line, counted, || false, |waker| wakes.wake(Some(waker)));
 }
 
-/// Takes out every waker left owed in `line`, [`CHUNK`] at a time: each chunk is taken out under
+/// Takes out the wakers left owed in `line`, [`CHUNK`] at a time: each chunk is taken out under
 /// the lock into a buffer on the stack, and handed to `each` after it, one waker at a time. For a
 /// caller that wakes them now, [`dispatch`]; for one that keeps them for later, a closure that
 /// keeps.
 ///
+/// `stop` is asked under the lock, before each chunk is taken. Where it answers true, the drain
+/// ends there with nothing more taken, and every waker still owed stays in its place, for another
+/// call to take. [`dispatch`] never stops.
+///
 /// `counted` is the event that each taking of `line`'s lock counts, as every other taking of that
 /// lock does; `None` for a lock that counts none. The last taking counts too, even one that finds
-/// nothing.
+/// nothing, or that stops.
 pub(crate) fn drain_owed<X>(
   line: &Mutex<Waiters<X>>,
   counted: Option<Event>,
+  stop: impl Fn() -> bool,
   mut each: impl FnMut(Waker),
 ) {
   loop {
@@ -448,7 +453,13 @@ pub(crate) fn drain_owed<X>(
     if let Some(event) = counted {
       counters::hit(event);
     }
-    let taken = lock(line).take_owed(&mut chunk);
+    let taken = {
+      let mut waiters = lock(line);
+      if stop() {
+        return;
+      }
+      waiters.take_owed(&mut chunk)
+    };
     for waker in chunk[..taken].iter_mut().filter_map(Option::take) {
       each(waker);
     }

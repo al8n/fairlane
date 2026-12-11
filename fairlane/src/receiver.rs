@@ -617,10 +617,10 @@ impl<'a, T, L: Lane, Y: Policy<L>> Granted<'a, T, L, Y> {
     self.kept = true;
   }
 
-  /// Wakes every first waker kept, then dispatches the line of every lane that owes more, each
-  /// under one `Wakes`' catch; the first panic is raised last, unless the thread is unwinding.
-  /// Where nothing was kept it returns at once, and makes no `Wakes`: the receive's fast path. It
-  /// keeps nothing after.
+  /// Wakes every first waker kept, then dispatches the line of every lane that owes more, up to the
+  /// lane's seal, each under one `Wakes`' catch; the first panic is raised last, unless the thread
+  /// is unwinding. Where nothing was kept it returns at once, and makes no `Wakes`: the receive's
+  /// fast path. It keeps nothing after.
   pub(crate) fn run(&mut self) {
     if !mem::take(&mut self.kept) {
       return;
@@ -631,7 +631,7 @@ impl<'a, T, L: Lane, Y: Policy<L>> Granted<'a, T, L, Y> {
     }
     for (index, more) in self.more.as_mut_slice().iter_mut().enumerate() {
       if mem::take(more) {
-        self.shared.lane_at(index).dispatch_reserves(&mut wakes);
+        self.shared.lane_at(index).dispatch_granted(&mut wakes);
       }
     }
     wakes.finish();

@@ -1409,3 +1409,75 @@ fn mc15_a_reserve_about_to_join_beside_a_close() {
     drop((reserve, c_tx, rx, tx));
   });
 }
+
+/// An item whose destructor records whether a flag was set when it ran.
+struct Witness {
+  flag: std::sync::Arc<Flag>,
+  saw: Arc<AtomicBool>,
+}
+
+impl Drop for Witness {
+  fn drop(&mut self) {
+    self.saw.store(self.flag.0.load(SeqCst), SeqCst);
+  }
+}
+
+/// A waker that yields the thread it runs on when it is woken: under loom, a switch to another
+/// thread that counts no preemption.
+struct Yields;
+
+impl std::task::Wake for Yields {
+  fn wake(self: std::sync::Arc<Self>) {
+    thread::yield_now();
+  }
+}
+
+/// A give-back beside the last receiver's close. Capacity 3: one item queued, whose destructor
+/// records whether C's flag is set, and two units held in owned permits; reserves A, B and C, each
+/// polled once, wait in that order, C under a flag. P drops one permit; R drops the other, then the
+/// last receiver, which the room's other models keep: its close is what this one judges.
+///
+/// Where both units are back before P's pass, that pass grants A and B: it takes A's waker out, and
+/// leaves B's wake owed. R's drop then seals the lane, which closes C's place and leaves its wake
+/// owed in the same line. From the seal on, every wake owed there is R's to deliver: P's dispatch
+/// reads the seal under the line's lock before it takes a chunk, and stops. So R wakes C before it
+/// drops the item. The units go back on two threads because a give-back runs its own pass before it
+/// returns: on one thread, no pass would find two units back.
+///
+/// A's and B's wakers yield the thread they run on, as a waker may. Under loom a yield is a switch
+/// that counts no preemption, so P's two pauses, after A's wake before its dispatch and after B's
+/// wake before C's, cost none, and the history fits the bound.
+#[test]
+fn mr9_a_give_back_beside_the_last_receivers_close() {
+  model(|| {
+    let (tx, rx) = bounded::<Witness>(NonZeroUsize::new(3).unwrap()).unwrap();
+    let (c_flag, c_waker) = flagged();
+    let saw = Arc::new(AtomicBool::new(false));
+    let item = Witness {
+      flag: c_flag,
+      saw: saw.clone(),
+    };
+    tx.try_send(Single, item).unwrap();
+    let first = block_on(tx.reserve_owned(Single)).unwrap();
+    let second = block_on(tx.reserve_owned(Single)).unwrap();
+    let yields = Waker::from(std::sync::Arc::new(Yields));
+    let mut a = tx.reserve_owned(Single);
+    let mut b = tx.reserve_owned(Single);
+    let mut c = tx.reserve_owned(Single);
+    assert!(poll_with(&mut a, &yields).is_pending());
+    assert!(poll_with(&mut b, &yields).is_pending());
+    assert!(poll_with(&mut c, &c_waker).is_pending());
+    let dropper = thread::spawn(move || drop(first));
+    let receiver = thread::spawn(move || {
+      drop(second);
+      drop(rx);
+    });
+    dropper.join().unwrap();
+    receiver.join().unwrap();
+    assert!(
+      saw.load(SeqCst),
+      "a close's wake ran after the destructor of an item it dropped"
+    );
+    drop((a, b, c, tx));
+  });
+}

@@ -52,6 +52,15 @@
 //! - **A pass and a leave run no waker at all.** Each answers the wakers it took out, a pass in a
 //!   [`Pass`] and a leave in a [`Left`], for its caller to run once the caller's own state changes
 //!   are done.
+//! - **Who delivers a wake left owed.** A pass that grants more than one reserve leaves the wake
+//!   of each after the first owed in its place, and a close leaves owed the wake of every place it
+//!   closes. Before the seal the line holds the passes' wakes alone, and a call whose pass left
+//!   some takes out what it finds owed. From the seal on, every wake owed in the line is the
+//!   sealing call's. No pass grants after the seal and no join puts a place in, so nothing more is
+//!   left owed; and a call that did not seal reads the seal under the lock before each chunk it
+//!   takes, and stops there. So every wake owed at the seal reaches the sealing call, which
+//!   delivers it before it returns, and a chunk that another call took out before the seal holds
+//!   none of the close's: the seal leaves those owed in its own hold of the lock.
 //! - **No user code runs while a place or a grant has no owner.** A reserve's [`Key`] stays in its
 //!   future across every waker clone. It leaves it under the lock, in the step that frees its
 //!   place; or with no lock where the room reads sealed, and the place is then the closer's.
@@ -117,7 +126,8 @@ pub(crate) struct Pass {
   /// The waker of the first reserve the pass granted, taken out of its place: to be woken.
   pub(crate) first: Option<Waker>,
   /// The pass granted more than one reserve, and left the wakes of the others owed in their
-  /// places: the line is to be dispatched.
+  /// places: the line is to be dispatched, up to its seal
+  /// ([`dispatch_granted`](Reserves::dispatch_granted)).
   pub(crate) more: bool,
 }
 
@@ -518,8 +528,9 @@ impl Reserves {
   /// line.
   ///
   /// The place's wake is taken out and answered, or, with `owed`, left owed in its place for
-  /// [`dispatch`](Self::dispatch). `None` where the word has moved since `read`: the caller looks
-  /// again.
+  /// [`dispatch_granted`](Self::dispatch_granted); where the room is sealed first, for the sealing
+  /// call's [`dispatch`](Self::dispatch). `None` where the word has moved since `read`: the caller
+  /// looks again.
   fn grant_oldest(
     &self,
     line: &mut Waiters,
@@ -576,9 +587,10 @@ impl Reserves {
   /// set, every grant not taken up settled back, and every reserve in line closed, its wake owed.
   /// A second call changes nothing, and answers the same proof with `false`.
   ///
-  /// **The call that seals owes the line's wakes,** and delivers them with
-  /// [`dispatch`](Self::dispatch) once every state change of its close is done. A call that finds
-  /// the room sealed owes none: another call sealed it, and delivers.
+  /// **The call that seals owes every wake owed in the line from then on,** its close's and any a
+  /// pass left there, and delivers them with [`dispatch`](Self::dispatch) once every state change
+  /// of its close is done. A call that finds the room sealed owes none: another call sealed it,
+  /// and delivers.
   ///
   /// A room sealed already answers its proof with no lock. A reserve that read the seal comes
   /// here for it, and must not wait for the closer that set the seal, which may be paused before
@@ -615,17 +627,35 @@ impl Reserves {
   }
 
   /// Wakes the reserves whose wakes are owed in the line, a chunk at a time, each chunk after the
-  /// lock. A wake is left owed by a close, or by a pass that granted more than one reserve: the
-  /// call that left it owed delivers it, and delivers whatever else it finds owed there. A wake
-  /// is delivered by the thread that took it from its waiter's place.
+  /// lock: **the delivery of the call that sealed the room,** once every state change of its close
+  /// is done. From the seal on, every wake owed in the line is that call's: its close's, and any a
+  /// pass left that no other call took out before the seal. A wake is delivered by the thread that
+  /// took it from its waiter's place.
   pub(crate) fn dispatch(&self, wakes: &mut Wakes) {
     waiters::dispatch(&self.line, Some(Event::ReserveLineLock), wakes);
   }
 
-  /// Takes out every wake owed in the line, a chunk at a time under the lock, and hands each waker
-  /// to `each` after the lock: [`dispatch`](Self::dispatch), for a caller that wakes them later.
-  pub(crate) fn take_owed(&self, each: impl FnMut(Waker)) {
-    waiters::drain_owed(&self.line, Some(Event::ReserveLineLock), each);
+  /// [`take_granted`](Self::take_granted), each waker woken under `wakes`'s catch: **the delivery
+  /// of a call that did not seal the room,** whose pass left wakes owed.
+  pub(crate) fn dispatch_granted(&self, grants: &Grants, wakes: &mut Wakes) {
+    self.take_granted(grants, |waker| wakes.wake(Some(waker)));
+  }
+
+  /// Takes out the wakes owed in the line for a call that did not seal the room, a chunk at a time
+  /// under the lock, and hands each waker to `each` after the lock. Before each chunk, under the
+  /// lock, it reads the seal; where the seal reads set, it takes nothing more, and every wake still
+  /// owed is left to the sealing call, which delivers it before it returns.
+  ///
+  /// A seal takes this lock, and leaves its close's wakes owed in that hold. So a chunk taken in an
+  /// earlier hold holds none of them, and none is taken in a later one: a call that did not seal
+  /// delivers the wakes of grants alone, and the sealing call every wake its close leaves owed.
+  pub(crate) fn take_granted(&self, grants: &Grants, each: impl FnMut(Waker)) {
+    waiters::drain_owed(
+      &self.line,
+      Some(Event::ReserveLineLock),
+      || grants.sealed().is_some(),
+      each,
+    );
   }
 
   /// The check of the count, at each exit from the line's lock, in debug builds: `in_line` is the
