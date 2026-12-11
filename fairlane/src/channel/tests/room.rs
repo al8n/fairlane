@@ -1,5 +1,8 @@
 //! Laws of a lane's room: `granted − received`, the grant word on the sending side and the
 //! received count on the receiving side, and the reserve line between them.
+//!
+//! Beside them, the laws of a batch that unwinds after its first item: it wakes what its return
+//! would, in the same order, the chain before the reserves its passes granted, and no more.
 
 use core::{
   panic::AssertUnwindSafe,
@@ -326,4 +329,71 @@ fn an_awaited_partial_batch_that_unwinds_chains_before_its_grants_wake() {
   unwind_a_partial_batch(|rx| poll_with(&mut rx.recv_many(&mut batch, 3), &waker));
   let lanes: Vec<Three> = batch.iter().map(Received::lane).collect();
   assert_eq!(lanes, [Three::A], "the batch holds A's item");
+}
+
+/// A partial batch that unwinds spends its notice, as its return would: the item it leaves wakes
+/// one receive. Lane B express; a batch of every lane, then two receives of lane A alone, each
+/// asleep; an item in each lane. A's commit notifies the batch, the oldest in A's line, and B's
+/// and C's find it holding a notice already. The batch takes B's item, by express, and the policy
+/// panics at its second choice, between A and C. Both receives of A are held unpolled through the
+/// unwind: the batch's chain wakes the older for A's item, and nothing wakes the younger. Every
+/// item still reaches a receive: the batch keeps B's, the older takes A's, and the batch, polled
+/// again, takes C's.
+#[test]
+fn a_partial_batch_that_unwinds_spends_its_notice() {
+  let options = Options::from_fn(|lane| match lane {
+    Three::B => LaneOptions::new(cap(1)).with_express(true),
+    Three::A | Three::C => LaneOptions::new(cap(1)),
+  });
+  let (tx, rx) = channel_with::<u32, Three, Panicky>(options, Panicky::default()).unwrap();
+  let only_a = || Quota::up_to(1).lanes(Three::A..=Three::A);
+  let (batch_probe, batch_waker) = Probe::new();
+  let (older_probe, older_waker) = Probe::new();
+  let (younger_probe, younger_waker) = Probe::new();
+  let (mut batch, mut older_batch, mut younger_batch) = (Vec::new(), Vec::new(), Vec::new());
+  let mut batched = rx.recv_many(&mut batch, 3);
+  let mut older = rx.recv_many(&mut older_batch, only_a());
+  let mut younger = rx.recv_many(&mut younger_batch, only_a());
+  assert!(poll_with(&mut batched, &batch_waker).is_pending());
+  assert!(poll_with(&mut older, &older_waker).is_pending());
+  assert!(poll_with(&mut younger, &younger_waker).is_pending());
+  tx.try_send(Three::A, 0).unwrap();
+  tx.try_send(Three::B, 1).unwrap();
+  tx.try_send(Three::C, 2).unwrap();
+  assert!(batch_probe.take(), "A's commit notified the batch");
+  assert!(!older_probe.take(), "the older receive of A sleeps");
+  assert!(!younger_probe.take(), "the younger receive of A sleeps");
+
+  rx.policy().armed.store(true, Ordering::SeqCst);
+  let unwound = catch_unwind(AssertUnwindSafe(|| poll_with(&mut batched, &batch_waker)));
+  rx.policy().armed.store(false, Ordering::SeqCst);
+  assert!(unwound.is_err(), "the policy panicked at the second choice");
+  assert_eq!(
+    (older_probe.take(), younger_probe.take()),
+    (true, false),
+    "only the older receive of A is woken, for A's one item"
+  );
+
+  assert!(matches!(
+    poll_with(&mut older, &older_waker),
+    Poll::Ready(Ok(held)) if held.get() == 1
+  ));
+  assert!(matches!(
+    poll_with(&mut batched, &batch_waker),
+    Poll::Ready(Ok(held)) if held.get() == 1
+  ));
+  assert!(
+    poll_with(&mut younger, &younger_waker).is_pending(),
+    "no item is left for the younger receive of A"
+  );
+  drop((batched, older, younger));
+  let lanes: Vec<Three> = batch.iter().map(Received::lane).collect();
+  assert_eq!(
+    lanes,
+    [Three::B, Three::C],
+    "the batch holds B's item, and then C's"
+  );
+  let lanes: Vec<Three> = older_batch.iter().map(Received::lane).collect();
+  assert_eq!(lanes, [Three::A], "the older receive of A holds A's item");
+  assert!(younger_batch.is_empty());
 }

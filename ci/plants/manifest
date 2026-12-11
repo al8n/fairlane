@@ -189,6 +189,7 @@ a-lane-that-looks-ahead-reads-its-head-as-received.patch channel::tests::room::a
 a-receive-that-unwinds-runs-no-pass.patch channel::tests::room::a_receive_that_unwinds_runs_its_passes
 a-partial-batch-that-unwinds-does-not-chain.patch channel::tests::room::a_partial_batch_that_unwinds_chains_before_its_grants_wake
 a-partial-batch-that-unwinds-does-not-chain.patch channel::tests::room::an_awaited_partial_batch_that_unwinds_chains_before_its_grants_wake
+a-partial-batch-that-unwinds-passes-its-notice-on.patch channel::tests::room::a_partial_batch_that_unwinds_spends_its_notice
 a-pass-leaves-its-owed-wakes.patch channel::tests::a_batch_wakes_every_reserve_it_grants
 the-take-of-one-lane-makes-room-before-it-looks.patch channel::tests::an_empty_lane_asks_its_collector_for_no_room
 a-run-yields-its-items-last-first.patch channel::tests::differential::x5_a_batch_of_one_lane_equals_single_receives

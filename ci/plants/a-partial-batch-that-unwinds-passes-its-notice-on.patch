@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index cbc4db6..958550b 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -565,7 +565,7 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Unwind<'_, T, L, Y> {
+     // The notification is spent where the take had taken an item, as a return spends it: the
+     // chain below wakes a receiver of each lane where items are left, and the notification passed
+     // on as well would wake a second receiver for one item.
+-    self.arrival.leave(self.shared, self.taken, &mut wakes);
++    self.arrival.leave(self.shared, false, &mut wakes);
+     wakes.finish();
+     if self.spent || self.taken {
+       self.shared.chain(self.quota);
