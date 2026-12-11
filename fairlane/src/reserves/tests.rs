@@ -418,3 +418,62 @@ fn a_give_back_on_a_sealed_word_waits_for_no_closer() {
   );
   assert_eq!(granted(grants.load()), 0, "the unit went back");
 }
+
+/// A receive's half of the room, once it has taken the lane's one item, after a close has sealed
+/// the room, beside the closer that sealed it, paused inside the line's lock: every place closed
+/// and the seal set, and `in_line` not yet stored at zero, so it still reads the place that close
+/// closed. The receive's load of `in_line` reads that place, and its load of the word reads the
+/// seal: it returns with no pass and no lock. On real threads, under a timeout.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_receive_on_a_sealed_word_waits_for_no_closer() {
+  use std::{
+    thread,
+    time::{Duration, Instant},
+  };
+
+  let reserves = Reserves::new();
+  let grants = Grants::new(1);
+  assert_eq!(grants.try_take(|| 0), Ok(()), "the item's unit");
+  let (_, waker) = Probe::new();
+  let mut wait = Wait::Start;
+  let mut spare = Spare::new();
+  assert!(
+    reserves
+      .begin(&grants, || 0, &mut wait, waker.clone(), &mut spare)
+      .is_pending(),
+    "a lane with no room puts the reserve in line"
+  );
+  let (pass, waited) = thread::scope(|scope| {
+    // This thread is the closer, paused inside the line's lock: every place closed and the seal
+    // set, and the count of places queued not yet stored.
+    let mut held = lock(&reserves.line);
+    let settled = held.close_all();
+    let _sealed = grants.seal(settled);
+    assert_eq!(
+      reserves.quiet.in_line.load(SeqCst),
+      1,
+      "the count still reads the place the close closed"
+    );
+    // The receive took the item: the lane's `received` reads 1.
+    let running = scope.spawn(|| reserves.after_receive(&grants, || 1));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !running.is_finished() && Instant::now() < deadline {
+      thread::sleep(Duration::from_millis(1));
+    }
+    let waited = !running.is_finished();
+    // The closer's last step, and the lock let go, so that a receive that did wait can end, and
+    // the scope can join it.
+    reserves.quiet.in_line.store(0, SeqCst);
+    drop(held);
+    (running.join().unwrap(), waited)
+  });
+  assert!(
+    !waited,
+    "a receive on a sealed word waited for the line's lock"
+  );
+  assert!(
+    pass.first.is_none() && !pass.more,
+    "a receive's pass on a sealed word granted"
+  );
+}

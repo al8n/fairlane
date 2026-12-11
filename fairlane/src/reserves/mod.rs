@@ -23,10 +23,13 @@
 //!   `in_line` after it; a receive, from its load of `in_line` once it has moved `received`. The
 //!   pass's first waker is taken out for the caller; each further one is left owed in its place,
 //!   for the caller to dispatch. No waker runs in the pass, and none under the lock.
-//! - **A unit given back on a sealed word owes nothing.** Its step reads `SEALED`, and it returns
-//!   at once, with no pass, no load of `in_line` and no lock: the seal closed every place and
-//!   settled every grant, and nothing is granted after it. So it never waits for the closer that
-//!   sealed, which may not have let the lock go yet, nor stored `in_line` at zero.
+//! - **A call that finds the room sealed owes no pass, and takes no lock for one.** A unit given
+//!   back with no item reads `SEALED` in its own step, and returns at once, with no load of
+//!   `in_line`. A receive whose load of `in_line` reads a place loads the word once before its
+//!   pass, and returns at once where it reads `SEALED`. The seal closed every place and settled
+//!   every grant, nothing is granted after it, and no place goes in after it, since a join reads
+//!   the seal under the lock before it inserts. So neither waits for the closer that sealed, which
+//!   may not have let the lock go yet, nor stored `in_line` at zero.
 //! - **No instant of a grant is fixed at the pop.** A unit that comes back is granted within the
 //!   call that gave it, by its return, where its pass runs. With two gives and one reserve in
 //!   line, the pass that runs first grants it, whichever pop came first.
@@ -501,8 +504,17 @@ impl Reserves {
   }
 
   /// A receive's half, once it has taken items: their room is back already, at the pop or at the
-  /// store of the lane's `received`. One load of `in_line`, and the pass where it is not zero.
-  /// Answers what the pass left, for the caller to run after the receive.
+  /// store of the lane's `received`. One load of `in_line`; where it reads a place, one load of the
+  /// word, and the pass where the word reads no seal. Answers what the pass left, for the caller
+  /// to run after the receive.
+  ///
+  /// A sealed word owes no pass: the seal closed every place in the line and settled every grant
+  /// not taken up, nothing is granted after it, and no place goes in after it, since a join reads
+  /// the seal under the lock before it inserts. So a pass could grant nobody. And it must not wait
+  /// for one: the closer that sealed may still hold the line's lock, and `in_line` still reads the
+  /// places it closed until that closer stores its zero. So a receive after a close has returned
+  /// never waits for another closer that has not, as a unit given back never does. The word is
+  /// loaded only where `in_line` reads a place: a receive beside an empty line pays one load.
   #[inline]
   pub(crate) fn after_receive(&self, grants: &Grants, received: impl Fn() -> u64) -> Pass {
     // The pair's point on this side, under loom: after the move of `received`, before the load.
@@ -512,6 +524,10 @@ impl Reserves {
     // other side's write: where the join's look missed this receive's room, this load reads its
     // place.
     if self.quiet.in_line.load(Ordering::SeqCst) == 0 {
+      return Pass::nothing();
+    }
+    // The seal, with no lock. Where it reads set, the seal closed every place this load read.
+    if grants.sealed().is_some() {
       return Pass::nothing();
     }
     self.pass(grants, received)
