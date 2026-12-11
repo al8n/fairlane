@@ -33,6 +33,8 @@
 
 use core::task::Waker;
 
+use crossbeam_utils::CachePadded;
+
 use crate::{
   counters::{self, Event},
   sync::{Arc, AtomicUsize, Mutex, Ordering, lock, pair_fence},
@@ -75,15 +77,26 @@ impl Receive {
 }
 
 pub(crate) struct Arrivals {
-  count: AtomicUsize,
-  line: Mutex<Waiters<Arc<Receive>>>,
+  /// The line, under its lock, on a cache line of its own.
+  line: CachePadded<Mutex<Waiters<Arc<Receive>>>>,
+  /// The count that the slow paths alone write, on a cache line of its own: a commit loads it at
+  /// each item, and a join or a leave writes it.
+  quiet: CachePadded<Quiet>,
+}
+
+/// An arrivals line's count.
+struct Quiet {
+  /// Receives in the line, notified or not: the snapshot's `receivers_waiting`.
+  waiting: AtomicUsize,
 }
 
 impl Arrivals {
   pub(crate) fn new() -> Self {
     Self {
-      count: AtomicUsize::new(0),
-      line: Mutex::new(Waiters::new()),
+      line: CachePadded::new(Mutex::new(Waiters::new())),
+      quiet: CachePadded::new(Quiet {
+        waiting: AtomicUsize::new(0),
+      }),
     }
   }
 
@@ -101,7 +114,7 @@ impl Arrivals {
       let mut line = lock(&self.line);
       line.make_room();
       let key = line.insert(waker, receive);
-      self.count.fetch_add(1, Ordering::SeqCst);
+      self.quiet.waiting.fetch_add(1, Ordering::SeqCst);
       key
     };
     pair_fence();
@@ -155,7 +168,7 @@ impl Arrivals {
     counters::hit(Event::ArrivalsLineLock);
     let mut line = lock(&self.line);
     let stored = line.leave(key);
-    self.count.fetch_sub(1, Ordering::SeqCst);
+    self.quiet.waiting.fetch_sub(1, Ordering::SeqCst);
     stored
   }
 
@@ -165,7 +178,7 @@ impl Arrivals {
   #[must_use = "the notified receive's waker is to be woken"]
   pub(crate) fn notify(&self, lane: usize) -> Option<Waker> {
     pair_fence();
-    if self.count.load(Ordering::SeqCst) == 0 {
+    if self.quiet.waiting.load(Ordering::SeqCst) == 0 {
       return None;
     }
     counters::hit(Event::ArrivalsLineLock);
@@ -203,6 +216,22 @@ impl Arrivals {
   /// Receivers counted as waiting.
   #[inline]
   pub(crate) fn waiting(&self) -> usize {
-    self.count.load(Ordering::SeqCst)
+    self.quiet.waiting.load(Ordering::SeqCst)
+  }
+
+  /// The address and the length of each of its two groups, the line and its count, for the law
+  /// that no two groups of a lane's state share a cache line.
+  #[cfg(test)]
+  pub(crate) fn spans(&self) -> [(usize, usize); 2] {
+    [
+      (
+        core::ptr::from_ref(&self.line).addr(),
+        size_of_val(&self.line),
+      ),
+      (
+        core::ptr::from_ref(&self.quiet).addr(),
+        size_of_val(&self.quiet),
+      ),
+    ]
   }
 }

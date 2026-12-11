@@ -542,6 +542,7 @@ fn raw<T, L: Lane, Y: Policy<L>>(shared: &Shared<T, L, Y>, index: usize) -> usiz
   let state = shared.lane_at(index);
   let held = granted(state.grants.load()).saturating_sub(state.received());
   state
+    .fixed
     .capacity
     .saturating_sub(usize::try_from(held).unwrap_or(usize::MAX))
 }

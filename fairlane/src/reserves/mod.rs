@@ -729,6 +729,22 @@ impl Reserves {
     counters::hit(Event::ReserveLineLock);
     lock(&self.line)
   }
+
+  /// The address and the length of each of its two groups, the line and its counts, for the law
+  /// that no two groups of a lane's state share a cache line.
+  #[cfg(test)]
+  pub(crate) fn spans(&self) -> [(usize, usize); 2] {
+    [
+      (
+        core::ptr::from_ref(&self.line).addr(),
+        size_of_val(&self.line),
+      ),
+      (
+        core::ptr::from_ref(&self.quiet).addr(),
+        size_of_val(&self.quiet),
+      ),
+    ]
+  }
 }
 
 #[inline]
