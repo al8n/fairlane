@@ -479,6 +479,10 @@ fn a_receive_whose_take_unwinds_passes_its_notifications_on() {
 /// last clone's.
 struct DropPanics(StdArc<AtomicBool>);
 
+#[allow(
+  clippy::manual_noop_waker,
+  reason = "the waker is made for its drop, and is never woken"
+)]
 impl std::task::Wake for DropPanics {
   fn wake(self: StdArc<Self>) {}
 }
