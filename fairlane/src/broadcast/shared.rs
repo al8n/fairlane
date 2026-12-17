@@ -242,7 +242,9 @@ struct Shared<T, L: Lane, Y: Policy<L>> {
   version: AtomicUsize,
   /// The present subscribers: `subscriber_count`.
   count: AtomicUsize,
-  /// The departures nobody has taken yet: `take_departed`'s first read. Moved under the lock.
+  /// The departures nobody has taken yet: `take_departed`'s first read, which answers `None` where
+  /// it reads none. Moved under the lock, in the hold that changes the departures, and `SeqCst` at
+  /// every step ([`take_departed`](Broadcast::take_departed)).
   recorded: AtomicUsize,
 }
 
@@ -347,7 +349,10 @@ impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
     }
     entry.left.store(true, Ordering::SeqCst);
     self.departed.push_back(entry.id);
-    shared.recorded.fetch_add(1, Ordering::Relaxed);
+    // `SeqCst`, as every step of the count, which answers `take_departed`'s `None`. The caller
+    // sheds the subscriber after this, in the same hold: the count rises in `S` before the set's
+    // version moves.
+    shared.recorded.fetch_add(1, Ordering::SeqCst);
     shared.count.fetch_sub(1, Ordering::Relaxed);
     true
   }
@@ -566,8 +571,8 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   }
 
   /// Takes the oldest departure that nobody has taken yet: the id of a subscriber that left
-  /// because a send found its channel closed. `None` where there is none, which one relaxed read
-  /// tells: calling it after every send costs nothing.
+  /// because a send found its channel closed. `None` where there is none, which one load tells,
+  /// with no lock: calling it after every send costs that load.
   ///
   /// The subscriber has left by then, as after an [`unsubscribe`](Self::unsubscribe): a departure
   /// takes it out of the present set. A send that began before the departure, and is not granted
@@ -587,13 +592,27 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// subscriber then leaves the broadcast entirely, though its channel is open.
   pub fn take_departed(&self) -> Option<SubscriberId> {
     let shared = &*self.shared;
-    if shared.recorded.load(Ordering::Relaxed) == 0 {
+    // `SeqCst`, as every step of the count: a `None` is an answer, and this load is its step in
+    // `S`, the one total order of the `SeqCst` operations. It reads the count as the last step
+    // before it in `S` left it. A departure is counted in the hold of the lock that marks its
+    // subscriber, before that hold moves the set's version, and before the send that met it
+    // answers. So a call that comes after that answer in `S`, through a step on any channel, reads
+    // the count past zero, and takes the id under the lock, unless another call took it first. A
+    // `Relaxed` load could read the count from before the departure: a reserve could take out its
+    // last subscriber, closed, and answer `NoSubscribers`, its caller then find another channel
+    // empty, and a call that sent to that channel next read no departure.
+    //
+    // The count decides the `None`, rather than the lock, so that a call where nothing is recorded
+    // takes no lock. Where it reads a departure that another call takes first, the `None` is
+    // decided under the lock, by the queue in that hold.
+    if shared.recorded.load(Ordering::SeqCst) == 0 {
       return None;
     }
     counters::hit(Event::BroadcastLock);
     let mut subscribers = lock(&shared.subscribers);
     let id = subscribers.departed.pop_front()?;
-    shared.recorded.fetch_sub(1, Ordering::Relaxed);
+    // `SeqCst`, as every step of the count.
+    shared.recorded.fetch_sub(1, Ordering::SeqCst);
     Some(id)
   }
 
