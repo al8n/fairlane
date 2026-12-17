@@ -56,8 +56,8 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   }
 
   /// The strong count of the channel's `Arc`: one for each half and each handle that holds the
-  /// channel. A door for the laws.
-  #[cfg(all(test, not(loom)))]
+  /// channel. A door for the sinks' laws, built with them.
+  #[cfg(all(test, not(loom), feature = "futures-sink"))]
   pub(crate) fn strong_count(&self) -> usize {
     Arc::strong_count(&self.shared)
   }
