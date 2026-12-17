@@ -596,7 +596,9 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// - Where the broadcast cannot make room to record this subscriber's departure, beside the
   ///   room of every subscriber and of every departure not taken yet with
   ///   [`take_departed`](Self::take_departed): its queue's size would overflow, or the memory is
-  ///   not there. The panic is raised once the lock is let go, and nothing is changed.
+  ///   not there. Nothing of the broadcast is changed. The panic is raised once the lock is let go,
+  ///   and the sender given is let go first: where it was the last sender of its channel, that
+  ///   channel is closed.
   /// - A send that waits is woken right after the lock of the change that takes its waker from
   ///   the list of waiting sends: this call, or a change that overlaps it on another thread.
   ///   Changes coalesce until the send registers again: a send that waits is woken at least once
@@ -626,8 +628,8 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
       match present {
         // A refusal changes nothing. The sender is handed back once the lock is let go.
         Some(id) => Ok((Err(AlreadySubscribed::new(id, sender)), None)),
-        // No room for its departure: nothing is changed, and the panic waits for the lock to be
-        // let go.
+        // No room for its departure: nothing of the broadcast is changed. The sender is given back
+        // to be let go, and the panic waits for the lock to be let go.
         None if !subscribers.room(shared) => Err(sender),
         None => {
           let entry = Arc::new(Subscriber {

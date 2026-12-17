@@ -8,6 +8,6 @@ index f80e455..86f375c 100644
          // A refusal changes nothing. The sender is handed back once the lock is let go.
 -        Some(id) => Ok((Err(AlreadySubscribed::new(id, sender)), None)),
 +        Some(id) => panic!("the channel is subscriber {id:?} already"),
-         // No room for its departure: nothing is changed, and the panic waits for the lock to be
-         // let go.
+         // No room for its departure: nothing of the broadcast is changed. The sender is given back
+         // to be let go, and the panic waits for the lock to be let go.
          None if !subscribers.room(shared) => Err(sender),
