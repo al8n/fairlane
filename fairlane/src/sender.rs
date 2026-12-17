@@ -1128,7 +1128,20 @@ impl<T, L: Lane, Y: Policy<L>> WeakSender<T, L, Y> {
   /// # Ok::<(), fairlane::Malformed>(())
   /// ```
   pub fn upgrade(&self) -> Option<Sender<T, L, Y>> {
-    let shared = self.shared.upgrade()?;
+    let Some(shared) = self.shared.upgrade() else {
+      // Every handle of the channel is gone, the last sender's among them: std's `upgrade` read the
+      // count of handles at zero, by a read that std does not say orders anything. The fence makes
+      // that read an acquire. Every step of that count is a read-modify-write, a clone, an upgrade
+      // or a drop, and each drop releases: so the drop of the last sender's handle heads a release
+      // sequence that holds the zero read here, and it synchronizes with the fence. That sender's
+      // `SeqCst` step of the senders' count came before its handle's drop, so it strongly happens
+      // before every `SeqCst` step that this caller makes after the fence, and precedes each in
+      // `S`, the one total order of the `SeqCst` operations: the `None` is ordered after the last
+      // sender, on this channel and on any other. Under loom the stand-in `Weak` always upgrades.
+      #[cfg(not(loom))]
+      core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+      return None;
+    };
     shared.try_add_sender().then(|| Sender::new(shared))
   }
 }
