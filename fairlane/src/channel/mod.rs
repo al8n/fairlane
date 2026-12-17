@@ -963,7 +963,11 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// futures notified, each wake left owed in its waiter's place.
   fn finish(&self) {
     // `Release`, after every mark: a thread that reads the flag set (`Acquire`) sees every lane
-    // closed, so a send it makes afterwards reads its lane's mark.
+    // closed, so a send it makes afterwards reads its lane's mark. And the flag's answer is
+    // ordered as the marks' is. Before this store, this thread made or read every lane's mark in a
+    // `SeqCst` step, or read the flag set by a thread that did. So each such step strongly
+    // happens before every `SeqCst` step that a reader of the flag makes after its load, and
+    // comes before it in `S`, the one total order of the `SeqCst` operations.
     self.closed.store(true, Ordering::Release);
     lock(&self.closers).notify_all();
   }
@@ -989,6 +993,11 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// taken back, so reading them one after another is sound: all read marked are all marked at
   /// the last read, and one read unmarked was open then. They are read from the last lane back: a
   /// close marks it last, so an open channel costs one read.
+  ///
+  /// The flag's load is `Acquire`, and the marks' are `SeqCst`. Either way, the marks that an
+  /// answer of closed rests on come, in `S`, before every `SeqCst` step that the caller makes after
+  /// it, on this channel and on any other: the flag is stored only after a `SeqCst` step that made
+  /// or read each mark ([`finish`](Self::finish)).
   #[inline]
   pub(crate) fn is_closed(&self) -> bool {
     self.closed.load(Ordering::Acquire)

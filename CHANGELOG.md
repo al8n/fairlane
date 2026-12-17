@@ -22,6 +22,11 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - A blocking send or reserve, `route_blocking` and the timed forms among them, may spin for a few
   microseconds where other reserves are in line, or where its lane is nearly full, before it
   parks.
+- Each of these answers is ordered against the caller's other calls, on the same channel and on
+  any other, on every machine: a receive that reads its lanes ended, a send refused because its
+  lane closed, `take_departed`'s `None`, a `WeakSender::upgrade` that answers `None`, and
+  `sender_count`, `receiver_count` and `subscriber_count`. On a machine with a weak memory order,
+  such as Arm, 0.1 could give any of them out of that order.
 
 ## 0.1.1 (2026-12-04)
 

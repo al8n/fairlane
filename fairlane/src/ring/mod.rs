@@ -289,6 +289,9 @@ impl<T, S: Copy> Ring<T, S> {
   /// Whether a push now would take a stamp: the ring keeps stamps, and its positions are open. A
   /// push that comes after an answer of `false` calls no `stamp`: the mark is permanent, and the
   /// push's own read of the tail sees at least as far as this one.
+  ///
+  /// A hint, `Relaxed` as the push's first load: it decides whether a commit reads a stamp, and no
+  /// answer. A refusal is the push's, on its own `SeqCst` load ([`refuse`](Self::refuse)).
   #[inline]
   pub(crate) fn takes_stamp(&self) -> bool {
     self.stamps.is_some() && self.tail.load(Ordering::Relaxed) <= LAST
