@@ -217,3 +217,4 @@ a-frame-makes-a-fresh-parker-each-time.patch park::tests::a_parker_goes_back_to_
 the-door-spins-on-after-a-refusal-by-the-count.patch channel::tests::limit::a_blocking_door_refused_by_the_count_does_not_spin
 a-place-alone-in-line-spins-on-its-flag.patch reserves::tests::a_join_says_whether_it_stands_behind_another_place
 a-committed-unit-keeps-its-handle.patch sink::tests::a_lane_sink_moves_no_count_between_items
+a-timed-park-uses-the-time-read-before-its-spin.patch channel::tests::limit::a_deadline_that_passes_in_the_flags_spin_ends_the_wait_blocking

@@ -29,7 +29,7 @@ use core::time::Duration;
 use std::time::Instant;
 
 #[cfg(all(test, not(loom)))]
-pub(crate) use self::std_driver::{kept, made, spins};
+pub(crate) use self::std_driver::{kept, made, parks, spins};
 #[cfg(not(loom))]
 pub(crate) use self::std_driver::{
   park_on, park_on_spinning, park_on_until, park_on_until_spinning,
@@ -139,6 +139,8 @@ mod std_driver {
     /// The spins of a wait on its flag on this thread, each run of a backoff. A `const` count with
     /// no destructor.
     static SPINS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// The parks of a wait on this thread, timed or not. A `const` count with no destructor.
+    static PARKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
   }
 
   /// One wait of the driver, which holds a parker of its own for its whole life. No code of the
@@ -234,7 +236,10 @@ mod std_driver {
   /// - **A poll, then the deadline, then the park.** The deadline is looked at only after a poll
   ///   that found nothing, and before any spin.
   /// - **Where `spins` answers yes,** a backoff runs to its completion on the flag's load before
-  ///   the first park after the poll.
+  ///   the first park after the poll. Its snoozes yield, so it can outlast the deadline: a timed
+  ///   wait reads the time left again after the spin, and parks for that, never for the time read
+  ///   before it. Where the deadline passed inside the spin, the wait does not park, and the future
+  ///   is polled once more, as after a park that the deadline ends.
   /// - **The frame parks only while its own flag reads no wake.** The swap takes the wake, so a
   ///   park that ends with the flag still clear, on a token another frame's wake left or on
   ///   nothing, is followed by another park, and no poll.
@@ -261,11 +266,23 @@ mod std_driver {
       };
       if spins(future.as_ref().get_ref()) {
         spin_on(&parker.woken);
+        // The spin took time, and the time read before it is stale: parked for that, the wait
+        // could stay in its line past its deadline, and take a grant made after it. So the time
+        // left is read again. Where the deadline has passed, nothing parks: the future is polled
+        // once more, and the look after that poll answers `None`.
+        if let Some((deadline, _)) = timed {
+          match deadline.left() {
+            Some(now) => timed = Some((deadline, now)),
+            None => continue,
+          }
+        }
       }
       // `SeqCst`, as the wake's store. A wake stored before this swap is taken by it, and the
       // future is polled again with no park; one stored after it unparks the park below.
       while !parker.woken.swap(false, Ordering::SeqCst) {
         counters::hit(Event::ThreadPark);
+        #[cfg(test)]
+        let _ = PARKS.try_with(|parks| parks.set(parks.get() + 1));
         let Some((deadline, left)) = timed else {
           thread::park();
           continue;
@@ -306,6 +323,12 @@ mod std_driver {
   #[cfg(test)]
   pub(crate) fn spins() -> usize {
     SPINS.try_with(core::cell::Cell::get).unwrap_or(0)
+  }
+
+  /// The parks of a wait on this thread so far.
+  #[cfg(test)]
+  pub(crate) fn parks() -> usize {
+    PARKS.try_with(core::cell::Cell::get).unwrap_or(0)
   }
 
   /// The parkers this thread's pool keeps now.

@@ -1572,3 +1572,89 @@ fn a_blocking_door_behind_a_line_spins_before_it_joins() {
     "the send did not spin on its flag: its join read no place before its own"
   );
 }
+
+/// A deadline with an hour left until this thread begins a spin of a wait on its flag, and passed
+/// from then on: the spin outlasts it, however short the spin.
+#[cfg(not(loom))]
+struct PassesInTheSpin {
+  /// The spins on a flag that this thread had made when the deadline was made.
+  spins: usize,
+}
+
+#[cfg(not(loom))]
+impl PassesInTheSpin {
+  /// A deadline for a wait on this thread.
+  fn new() -> Self {
+    Self {
+      spins: crate::park::spins(),
+    }
+  }
+}
+
+#[cfg(not(loom))]
+impl crate::park::Deadline for PassesInTheSpin {
+  fn left(&self) -> Option<Duration> {
+    (crate::park::spins() == self.spins).then_some(Duration::from_secs(3600))
+  }
+}
+
+/// Blocking: a deadline that passes while a wait spins on its flag ends the wait with the
+/// deadline's answer. A full lane with one reserve in line, polled by hand; a timed reserve runs on
+/// a second thread, under a deadline that has an hour left until the reserve's spin on its flag
+/// begins, and has passed from then on. The reserve joins behind the first and spins, and nobody
+/// wakes it: it answers `Timeout`, and never parks. Only then does a unit come back: the first
+/// reserve leaves, and a receive frees its item's room, which no reserve is left in line to take.
+///
+/// The timed reserve's thread is not joined: a wait parked for the time read before its spin would
+/// sleep for the hour. The test waits for its answer under a bound, frees the unit whether or not
+/// the answer came, and waits again: a wait still parked is granted that unit, and answers with it.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_deadline_that_passes_in_the_flags_spin_ends_the_wait_blocking() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 0).unwrap();
+  let (_, waker) = Probe::new();
+  let mut first = tx.reserve(Single);
+  assert!(
+    poll_with(&mut first, &waker).is_pending(),
+    "the first reserve joins the line"
+  );
+  let sender = tx.clone();
+  let (answers, answer) = std::sync::mpsc::channel();
+  std::thread::spawn(move || {
+    let deadline = PassesInTheSpin::new();
+    let reserved = sender.reserve_parked(Single, &deadline).map(drop);
+    let spins = crate::park::spins() - deadline.spins;
+    let _ = answers.send((reserved, spins, crate::park::parks()));
+  });
+  let bound = Duration::from_secs(5);
+  let early = answer.recv_timeout(bound).ok();
+  // A unit back, after the deadline: the first reserve leaves, and the receive frees its item's
+  // room, which a wait still in line is granted.
+  drop(first);
+  let received = rx.try_recv().unwrap().map(|received| received.into_item());
+  let answered = early.or_else(|| answer.recv_timeout(bound).ok());
+  assert_eq!(received, Some(0));
+  let Some((reserved, spins, parks)) = answered else {
+    panic!("the timed reserve did not answer");
+  };
+  assert_eq!(
+    spins, 1,
+    "the wait did not spin on its flag: its join read no place before its own"
+  );
+  assert_eq!(
+    reserved,
+    Err(ReserveTimeoutError::Timeout),
+    "a timed reserve took a unit granted after its deadline passed in its spin"
+  );
+  assert_eq!(
+    parks, 0,
+    "a timed wait parked after its deadline passed in its spin"
+  );
+  assert_eq!(
+    tx.snapshot().remaining(Single),
+    1,
+    "the unit freed after the deadline went to a wait that gave up"
+  );
+}
