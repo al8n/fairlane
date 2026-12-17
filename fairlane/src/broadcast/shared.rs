@@ -61,7 +61,7 @@ use crate::{
 };
 
 /// How many owed wakers a change's dispatch takes out under the lock at a time.
-const CHUNK: usize = 32;
+pub(super) const CHUNK: usize = 32;
 
 /// How many slots a send keeps inline for the subscribers before the last one: a send to one
 /// subscriber more than this allocates nothing for them.
@@ -381,16 +381,38 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
 
   /// Wakes the sends that a change of the set notified, [`CHUNK`] at a time: each chunk is taken
   /// out under the lock, into a buffer on the stack, and woken after it.
+  ///
+  /// **It takes out no more wakes than its first look finds owed,** under the lock that takes its
+  /// first chunk. Every change notifies the sends that wait under its lock, and dispatches right
+  /// after it, so its first look counts each wake of its notice that is still owed then, neither
+  /// taken out by another dispatch nor taken off by its send, polled first. So at every instant
+  /// the wakes owed number no more than what the dispatches under way may still take, by their
+  /// counts, and the wakes of changes that have not looked yet; a dispatch ends short of its count
+  /// only where it finds none left. Every wake is taken out, and no change waits on the others: one
+  /// that took what later changes leave could go on for as long as changes came, and sends waited
+  /// again, while its own caller waited for it.
   fn dispatch(&self, wakes: &mut Wakes) {
+    // What is left of the count that the first look made.
+    let mut left = None;
     loop {
       let mut chunk: [Option<Waker>; CHUNK] = [const { None }; CHUNK];
       counters::hit(Event::BroadcastLock);
-      let taken = lock(&self.subscribers).waiting.take_owed(&mut chunk);
+      let taken = {
+        let mut subscribers = lock(&self.subscribers);
+        let asked = (*left.get_or_insert_with(|| subscribers.waiting.owed())).min(CHUNK);
+        subscribers.waiting.take_owed(&mut chunk[..asked])
+      };
       for waker in chunk.iter_mut().take(taken) {
         wakes.wake(waker.take());
       }
       if taken < CHUNK {
         return;
+      }
+      if let Some(left) = &mut left {
+        *left -= taken;
+        if *left == 0 {
+          return;
+        }
       }
     }
   }
@@ -662,6 +684,33 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// nobody holds, reads free.
   pub(crate) fn lock_is_free(&self) -> bool {
     sync::try_lock(&self.shared.subscribers).is_some()
+  }
+
+  /// Puts a place for each of `wakers` in the list of waiting sends, as a send that waits puts
+  /// its own, with no send behind it: its key is let go, and the place stays until the fan-out
+  /// goes.
+  pub(crate) fn listen_by_hand(&self, wakers: Vec<Waker>) {
+    counters::hit(Event::BroadcastLock);
+    let mut subscribers = lock(&self.shared.subscribers);
+    for waker in wakers {
+      subscribers.waiting.make_room();
+      subscribers.waiting.insert(waker, ());
+    }
+  }
+
+  /// Notifies every place in line in the list of waiting sends, as a change does, and dispatches
+  /// nothing: a change whose dispatch has not come yet. The wakes stay owed until a dispatch takes
+  /// them out.
+  pub(crate) fn notify_by_hand(&self) {
+    counters::hit(Event::BroadcastLock);
+    lock(&self.shared.subscribers).waiting.notify_all();
+  }
+
+  /// A change's dispatch, by hand: the wakes owed in the list of waiting sends, woken.
+  pub(crate) fn dispatch_by_hand(&self) {
+    let mut wakes = Wakes::new();
+    self.shared.dispatch(&mut wakes);
+    wakes.finish();
   }
 }
 

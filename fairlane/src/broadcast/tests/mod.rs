@@ -2011,3 +2011,79 @@ fn clones_share_the_subscribers() {
   assert!(broadcast.unsubscribe(id));
   assert_eq!(other.subscriber_count(), 0);
 }
+
+/// A waker that counts its wakes, and those of its clones.
+struct Counts(AtomicUsize);
+
+impl std::task::Wake for Counts {
+  fn wake(self: StdArc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &StdArc<Self>) {
+    self.0.fetch_add(1, SeqCst);
+  }
+}
+
+/// The first wake of a change's dispatch: it puts `count` places, each with a clone of `later`,
+/// in the list of waiting sends, and notifies them as a later change does before its own dispatch.
+struct Hook {
+  broadcast: Broadcast<u32>,
+  later: core::task::Waker,
+  count: usize,
+}
+
+impl std::task::Wake for Hook {
+  fn wake(self: StdArc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &StdArc<Self>) {
+    let wakers = (0..self.count).map(|_| self.later.clone()).collect();
+    self.broadcast.listen_by_hand(wakers);
+    self.broadcast.notify_by_hand();
+  }
+}
+
+/// A change's dispatch takes out no more wakes than its first look finds owed: the notice of a
+/// later change, left between its chunks, is that change's to deliver, and keeps the first one
+/// going no longer.
+///
+/// A full chunk of places waits in the list of waiting sends, the first of them a hook's. A
+/// `subscribe` notifies them all, and its dispatch takes them out in one chunk. The hook, woken
+/// first, puts another chunk of places in the list and notifies them, as a later change does
+/// before its own dispatch. The `subscribe` returns having woken none of those; that later
+/// change's dispatch, made here by hand, then wakes each of them once.
+#[test]
+fn a_changes_dispatch_takes_no_wake_that_a_later_change_left_owed() {
+  let chunk = super::shared::CHUNK;
+  let broadcast = Broadcast::<u32>::new();
+  let early = StdArc::new(Counts(AtomicUsize::new(0)));
+  let later = StdArc::new(Counts(AtomicUsize::new(0)));
+  let hook = core::task::Waker::from(StdArc::new(Hook {
+    broadcast: broadcast.clone(),
+    later: core::task::Waker::from(later.clone()),
+    count: chunk,
+  }));
+  let mut waiting = vec![hook];
+  waiting.extend((1..chunk).map(|_| core::task::Waker::from(early.clone())));
+  broadcast.listen_by_hand(waiting);
+  let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+  broadcast.subscribe(tx).unwrap();
+  let at_return = later.0.load(SeqCst);
+  assert_eq!(
+    early.0.load(SeqCst),
+    chunk - 1,
+    "the change woke every place it notified"
+  );
+  assert_eq!(
+    at_return, 0,
+    "a change's dispatch took the wakes that a later change left owed"
+  );
+  broadcast.dispatch_by_hand();
+  assert_eq!(
+    later.0.load(SeqCst),
+    chunk,
+    "a wake that the later change left owed was delivered by nobody"
+  );
+}

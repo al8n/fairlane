@@ -219,3 +219,4 @@ a-place-alone-in-line-spins-on-its-flag.patch reserves::tests::a_join_says_wheth
 a-committed-unit-keeps-its-handle.patch sink::tests::a_lane_sink_moves_no_count_between_items
 a-timed-park-uses-the-time-read-before-its-spin.patch channel::tests::limit::a_deadline_that_passes_in_the_flags_spin_ends_the_wait_blocking
 an-open-dispatch-takes-what-later-passes-add.patch channel::tests::lanes::a_later_pass_in_one_lane_holds_back_no_grant_in_another
+a-fan-out-dispatch-takes-what-later-sends-add.patch broadcast::tests::a_changes_dispatch_takes_no_wake_that_a_later_change_left_owed

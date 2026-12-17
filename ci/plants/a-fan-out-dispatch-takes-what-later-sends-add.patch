@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index c94b6cb..87e0031 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -399,7 +399,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+       counters::hit(Event::BroadcastLock);
+       let taken = {
+         let mut subscribers = lock(&self.subscribers);
+-        let asked = (*left.get_or_insert_with(|| subscribers.waiting.owed())).min(CHUNK);
++        let asked = (*left.get_or_insert_with(|| usize::MAX)).min(CHUNK);
+         subscribers.waiting.take_owed(&mut chunk[..asked])
+       };
+       for waker in chunk.iter_mut().take(taken) {
