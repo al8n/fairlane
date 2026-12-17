@@ -222,3 +222,6 @@ an-open-dispatch-takes-what-later-passes-add.patch channel::tests::lanes::a_late
 a-fan-out-dispatch-takes-what-later-sends-add.patch broadcast::tests::a_changes_dispatch_takes_no_wake_that_a_later_change_left_owed
 the-edge-watches-the-cell-at-its-caches-limit.patch channel::tests::room::the_edge_watches_the_pop_that_frees_a_share
 a-door-at-a-full-cache-reads-received-at-once.patch channel::tests::limit::a_blocking_door_at_a_full_lane_waits_out_its_bound_and_joins
+a-change-marks-a-subscriber-before-it-moves-the-version.patch broadcast::tests::paused::a_reserve_that_spans_a_departure_answers_full_of_no_channel_that_left
+a-change-marks-a-subscriber-before-it-moves-the-version.patch broadcast::tests::paused::a_reserve_that_spans_a_departure_takes_no_room_in_a_channel_that_left
+a-change-marks-a-subscriber-before-it-moves-the-version.patch broadcast::tests::paused::a_reserve_that_spans_an_unsubscribe_answers_full_of_no_channel_that_left

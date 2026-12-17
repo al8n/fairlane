@@ -30,6 +30,8 @@ use crate::{
 
 mod differential;
 mod doors;
+#[cfg(not(loom))]
+mod paused;
 
 fn cap(n: usize) -> NonZeroUsize {
   NonZeroUsize::new(n).unwrap()

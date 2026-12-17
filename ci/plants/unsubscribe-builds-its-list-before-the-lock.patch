@@ -1,25 +1,28 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 0ae914a..0c9bea9 100644
+index d5baeed..8450d48 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -545,14 +545,16 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+@@ -616,13 +616,19 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
    /// taken out.
    pub fn unsubscribe(&self, id: SubscriberId) -> bool {
      let shared = &*self.shared;
-+    counters::hit(Event::BroadcastLock);
-+    let stale = lock(&shared.subscribers).list.clone();
-     let old = {
+-    let old = {
 -      counters::hit(Event::BroadcastLock);
 -      let mut subscribers = lock(&shared.subscribers);
--      let Some(entry) = subscribers.list.iter().find(|entry| entry.id == id) else {
-+      let Some(entry) = stale.iter().find(|entry| entry.id == id) else {
++    counters::hit(Event::BroadcastLock);
++    let stale = {
++      let subscribers = lock(&shared.subscribers);
+       if !subscribers.take_out(shared, id) {
          return false;
-       };
-       entry.left.store(true, Ordering::SeqCst);
+       }
 -      subscribers.shed(shared)
++      subscribers.list.clone()
++    };
++    let old = {
 +      let next = remaining(&stale);
 +      counters::hit(Event::BroadcastLock);
-+      lock(&shared.subscribers).install(shared, next)
++      let mut subscribers = lock(&shared.subscribers);
++      subscribers.install(shared, next)
      };
      shared.changed(old);
      true
