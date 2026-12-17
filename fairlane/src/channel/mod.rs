@@ -1174,9 +1174,13 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   }
 
   /// The receivers alive, read once: true at one instant, and no more.
+  ///
+  /// `SeqCst`, and so is every step of the count, for the reason the senders' count is
+  /// ([`sender_count`](Self::sender_count)): the count is an answer, and this load is its step in
+  /// `S`.
   #[inline]
   pub(crate) fn receiver_count(&self) -> usize {
-    self.receivers.load(Ordering::Relaxed)
+    self.receivers.load(Ordering::SeqCst)
   }
 
   /// The last sender gone closes the channel; what is queued can still be received. `SeqCst`, as
@@ -1187,8 +1191,10 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     }
   }
 
+  /// Counts one more receiver: a clone of one alive. `SeqCst`, as every step of the count
+  /// ([`receiver_count`](Self::receiver_count)).
   pub(crate) fn add_receiver(&self) {
-    self.receivers.fetch_add(1, Ordering::Relaxed);
+    self.receivers.fetch_add(1, Ordering::SeqCst);
   }
 
   /// The last receiver gone closes the channel and lets go of every queued item, as a `Vec` drops
@@ -1207,7 +1213,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// once every item is dropped, and a later one is dropped at once; where the thread is unwinding
   /// already, the first is disposed of too ([`Wakes::finish`]).
   pub(crate) fn drop_receiver(&self) {
-    if self.receivers.fetch_sub(1, Ordering::AcqRel) != 1 {
+    // `SeqCst`, as every step of the count (see `receiver_count`).
+    if self.receivers.fetch_sub(1, Ordering::SeqCst) != 1 {
       return;
     }
     let (_, sealed) = self.shut();
