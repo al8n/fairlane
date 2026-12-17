@@ -12,10 +12,12 @@ name: perf
 #     (`--self`), or against a dispatched revision (`--against`).
 #   * `instruction counts (<image>)`: runs `solo`'s count mode under callgrind (`PERF_ONLY=icount`)
 #     on `ubuntu-26.04` and `ubuntu-26.04-arm` on every trigger, uploading raw JSON readings.
-#   * `concurrent`: runs the four criterion executables (`PERF_ONLY=concurrent`) interleaved one
-#     criterion group at a time across base and head, reporting head/base medians against each
-#     group's non-oversubscribed competitor reference floor, plus head-against-reference and
-#     oversubscribed-shape tables, and uploading the raw criterion JSON outputs.
+#   * `concurrent`: runs on `workflow_dispatch` only (never on pull requests or pushes to `main`).
+#     Runs the four criterion executables (`PERF_ONLY=concurrent`) interleaved one criterion group
+#     at a time across base and head (`--self` when `base` is empty, `--against` when given),
+#     reporting head/base medians against each group's non-oversubscribed competitor reference
+#     floor, plus head-against-reference and oversubscribed-shape tables, and uploading the raw
+#     criterion JSON outputs.
 #
 # `ci/perf/run.sh` builds both trees in one run with no committed baseline, laying the head's
 # standalone `fairlane-bench` workspace member over the base revision's library tree under the
@@ -33,8 +35,9 @@ name: perf
 #     their parents by dispatch) to stay under the `+1%` threshold on that image.
 #   * **Single-thread wall clock:** promoted only if those same ten `--self` runs on `main` stay
 #     under half of its `+12%` threshold (`+6%`); otherwise it remains advisory or is retired.
-#   * **`concurrent`:** never promoted. Shared runners are too noisy to block merges on multi-thread
-#     wall-clock timings, so this job only reports.
+#   * **`concurrent`:** never promoted, and runs on `workflow_dispatch` only. Shared runners are too
+#     noisy to block merges on multi-thread wall-clock timings, and each run takes roughly an hour,
+#     so this job reports on demand only.
 #
 # ── PYTHON >= 3.9 ───────────────────────────────────────────────────────────────────────────
 #
@@ -257,6 +260,7 @@ jobs:
 
   concurrent:
     name: concurrent
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 90
@@ -282,16 +286,11 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-perf-concurrent-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-perf-concurrent-
-      - name: ci/perf/run.sh ${{ github.base_ref }}, concurrent only
-        if: github.event_name == 'pull_request'
-        run: ci/perf/run.sh "origin/${{ github.base_ref }}"
       - name: ci/perf/run.sh --self, concurrent only
-        if: >-
-          github.event_name != 'pull_request'
-          && !(github.event_name == 'workflow_dispatch' && inputs.base != '')
+        if: inputs.base == ''
         run: ci/perf/run.sh --self
       - name: ci/perf/run.sh --against "$PERF_BASE", concurrent only
-        if: github.event_name == 'workflow_dispatch' && inputs.base != ''
+        if: inputs.base != ''
         env:
           PERF_BASE: ${{ inputs.base }}
         run: ci/perf/run.sh --against "$PERF_BASE"
