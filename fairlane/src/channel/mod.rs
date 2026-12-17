@@ -14,7 +14,7 @@ use crate::{
   choice::{Choice, table},
   counters::{self, Event},
   error::{Closed, TryReserveError},
-  grants::{Grants, Refusal, Sealed, WAITING, granted},
+  grants::{Cached, Grants, Refusal, Sealed, WAITING, granted},
   lane::{Lane, PerLane, Single, index_of, lane_at, lane_count},
   options::{LaneOptions, Malformed, Options},
   policy::{DefaultPolicy, Policy},
@@ -177,8 +177,9 @@ pub(crate) fn bounded_from<T>(
 /// - the arrivals line's counts, of its places queued and of its receives, written by the line's
 ///   slow paths: a commit loads the first at each item;
 /// - the arrivals line, its lock and its waiters, written under its lock;
-/// - the fixed fields, the capacity and the lookahead flag, written by nobody once the lane is
-///   built: a take that refreshes its cache of the limit reads the flag.
+/// - the fixed fields, the capacity, the lookahead flag and the share, written by nobody once the
+///   lane is built: a take that refreshes its cache of the limit reads the flag, and a blocking
+///   door at a full cache reads the capacity and the share.
 pub(crate) struct LaneState<T, S> {
   pub(crate) ring: Ring<T, S>,
   /// The grant word and its cache of the lane's limit: the senders write it, and the reserve
@@ -202,6 +203,9 @@ pub(crate) struct Fixed {
   /// that is not express, of a channel of two lanes or more, under a policy whose stamp is not
   /// zero-sized.
   pub(crate) lookahead: bool,
+  /// The units that a blocking door at a full cache waits to see freed before it takes with the
+  /// truth: an eighth of the capacity, and one where that is less.
+  pub(crate) share: usize,
 }
 
 impl<T, S> LaneState<T, S> {
@@ -331,29 +335,92 @@ impl<T, S: Copy> LaneState<T, S> {
     self.reserved(self.try_take())
   }
 
-  /// [`try_reserve`](Self::try_reserve), for a blocking door that parks where it is refused: the
-  /// take is made again, under a bounded backoff, while a reserve in line refuses it.
+  /// [`try_reserve`](Self::try_reserve), for a blocking door that parks where it is refused. The
+  /// take is made again, under one bounded backoff, while a reserve in line refuses it, and while
+  /// its cache of the lane's limit reads full and the pop that frees a share of the lane has not
+  /// finished.
   ///
-  /// - **It goes on only while the take is refused by a reserve in line.** That refusal reads the
-  ///   grant word alone, so the spin reads no line of the receiving side. A refusal by the count
-  ///   ends it: a next turn would load the lane's `received`, the receiving side's line, at every
-  ///   turn. A seal ends it too, and so does the backoff's end.
-  /// - **It holds nothing:** no unit and no place, and a send's item is not moved while it spins.
+  /// - **Behind a line,** a refusal by `WAITING` reads the grant word alone, so the spin reads no
+  ///   line of the receiving side.
+  /// - **At a full cache,** the door loads no `received`, the receiving side's line, while it
+  ///   waits. It watches one cell of the ring, that of the pop that frees a share of the lane past
+  ///   the units out ([`watched`](Self::watched)). A pop stores its cell's next sequence once it
+  ///   has moved the head past it, so the door learns that a share is free from a cell that the
+  ///   receiving side writes once on that lap. Once the cell reads freed, or the backoff
+  ///   completes, it takes with the truth, as `try_reserve` does.
+  /// - **The take with the truth is the door's last,** and its answer, whatever it is, is the
+  ///   door's. It is the only take that refuses by the count, and a turn after it would load
+  ///   `received` again, and so at every turn. A seal ends the door too, and so does the backoff's
+  ///   end behind a line.
+  /// - **It holds nothing:** no unit and no place, and a send's item is not moved while it waits.
   ///   It passes no reserve in line, since every take is refused while one waits.
-  /// - Its answer is the last take's, as `try_reserve` answers it.
+  /// - **The cell decides nothing:** no refusal, grant or wake rests on it. One that reads freed
+  ///   early costs a take with the truth, which may refuse; one that reads freed late costs the
+  ///   rest of the bound. On a lane that looks ahead the head runs ahead of `received` by the item
+  ///   that the choice holds ahead, one at most, so the cell can read freed one item early.
   #[cfg(not(loom))]
   pub(crate) fn reserve_behind_a_line(&self) -> Result<(), TryReserveError> {
     let backoff = crossbeam_utils::Backoff::new();
     loop {
-      match self.try_take() {
-        Err(Refusal::Waiting) if !backoff.is_completed() => {
+      match self.grants.try_take_cached() {
+        Ok(()) => return Ok(()),
+        Err(Cached::Refused(Refusal::Waiting)) if !backoff.is_completed() => {
           counters::hit(Event::DoorSpin);
           #[cfg(test)]
           let _ = SNOOZES.try_with(|snoozes| snoozes.set(snoozes.get() + 1));
           backoff.snooze();
         }
-        taken => return self.reserved(taken),
+        Err(Cached::Refused(refusal)) => return self.reserved(Err(refusal)),
+        Err(Cached::Full { granted }) => {
+          // The bound: once the backoff is spent, the truth, and its answer.
+          if backoff.is_completed() {
+            return self.reserved(self.try_take());
+          }
+          if self.ring.freed(self.watched(granted)) {
+            counters::hit(Event::EdgeFreed);
+            return self.reserved(self.try_take());
+          }
+          counters::hit(Event::EdgeWait);
+          #[cfg(test)]
+          let _ = SNOOZES.try_with(|snoozes| snoozes.set(snoozes.get() + 1));
+          backoff.snooze();
+        }
       }
+    }
+  }
+
+  /// The position whose pop frees a share of the lane past `granted` units out: the cell that a
+  /// blocking door at a full cache watches. `granted` is the count of the word that the door's take
+  /// compared with the cache, and found full beside it.
+  ///
+  /// The lane holds `granted − received` units, so a share of its room is free once `received`
+  /// reaches `granted − capacity + share`: once the pop of the position just below that has moved
+  /// the head past it.
+  ///
+  /// - **The word's count, not the cache's limit.** A grant by a pass adds a unit to the word and
+  ///   leaves the cache where it was, so a position made from the cache's limit can name a pop
+  ///   that finished long ago. A sender that parked and was granted would read that pop freed at
+  ///   its next send, take with the truth, be refused, and park again: on a lane of one unit, at
+  ///   every unit. Where the cache's limit is the word's count, the two positions are one.
+  /// - **It is never below zero:** the take answers a full cache only where `granted` is at least
+  ///   the cache's limit, and every value of the cache is some `received` plus the capacity.
+  /// - **It is at most a share of pops past the head:** each step that raises `granted` keeps it
+  ///   at most `received + capacity`, and `received` never goes back. Where some of the units out
+  ///   are not items yet, the watched pop waits for their sends too, and the door may wait out its
+  ///   bound.
+  #[inline]
+  fn watched(&self, granted: u64) -> u64 {
+    granted - self.fixed.capacity as u64 + (self.fixed.share as u64 - 1)
+  }
+
+  /// The position that this lane's blocking door would watch now: its take on the cache alone,
+  /// and where that reads full, the position it watches. `None` where the take answers anything
+  /// else. A law asks it of a full lane: elsewhere the take can succeed, and its unit is then out.
+  #[cfg(test)]
+  pub(crate) fn edge(&self) -> Option<u64> {
+    match self.grants.try_take_cached() {
+      Err(Cached::Full { granted }) => Some(self.watched(granted)),
+      _ => None,
     }
   }
 
@@ -571,6 +638,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         fixed: CachePadded::new(Fixed {
           capacity: capacity(index),
           lookahead: stamped(index) && size_of::<Y::Stamp>() != 0,
+          share: (capacity(index) / 8).max(1),
         }),
       });
     }

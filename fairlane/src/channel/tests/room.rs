@@ -51,6 +51,48 @@ fn a_take_looks_past_a_cache_that_reads_full() {
   );
 }
 
+/// A blocking door whose cache of the limit reads full watches the pop that frees a share of the
+/// lane past the units out: the grant word's `granted`, less the capacity, plus the share, less
+/// one. The share is an eighth of the capacity, and one where that is less. For capacities 1, 8,
+/// 64 and 1024: on a full lane, where the cache's limit is the word's count; and once a receive's
+/// pass has granted a reserve in line, which adds a unit to the word and leaves the cache behind.
+#[test]
+fn the_edge_watches_the_pop_that_frees_a_share() {
+  for (capacity, share) in [(1_u64, 1_u64), (8, 1), (64, 8), (1024, 128)] {
+    let (tx, rx) = bounded::<u64>(cap(capacity as usize)).unwrap();
+    for item in 0..capacity {
+      tx.try_send(Single, item).unwrap();
+    }
+    let state = tx.shared().lane_at(0);
+    assert_eq!(
+      state.edge(),
+      Some(share - 1),
+      "capacity {capacity}: a full lane's door watched another pop than the one that frees a \
+       share"
+    );
+    let (probe, waker) = Probe::new();
+    let mut waiting = tx.reserve(Single);
+    assert!(
+      poll_with(&mut waiting, &waker).is_pending(),
+      "capacity {capacity}: the lane is full"
+    );
+    assert_eq!(
+      rx.try_recv().unwrap().map(|received| received.into_item()),
+      Some(0)
+    );
+    assert!(
+      probe.take(),
+      "capacity {capacity}: the receive's pass granted the reserve"
+    );
+    assert_eq!(
+      state.edge(),
+      Some(share),
+      "capacity {capacity}: a door watched the pop that frees a share past its cache's limit, \
+       which a grant had left behind the word"
+    );
+  }
+}
+
 /// Capacity 1 with one item queued. A and B reserve; a receive grants A; A's future is dropped
 /// before it collects, and its grant passes on to B, the last in line; B collects and sends; a
 /// receive takes that item. The pass on emptied the line, so `WAITING` is clear: a take succeeds.

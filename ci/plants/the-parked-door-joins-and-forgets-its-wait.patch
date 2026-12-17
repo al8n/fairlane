@@ -1,18 +1,18 @@
 diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
-index 050c239..b2333bf 100644
+index 5e0b422..b7444be 100644
 --- a/fairlane/src/sender.rs
 +++ b/fairlane/src/sender.rs
-@@ -289,9 +289,6 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
+@@ -296,9 +296,6 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
        Err(TryReserveError::Closed) => return Err(ReserveTimeoutError::Closed),
        Err(TryReserveError::Full) => {}
      }
 -    if deadline.left().is_none() {
 -      return Err(ReserveTimeoutError::Timeout);
 -    }
-     // Time is left: the door's spin, which goes on only while a reserve in line refuses it.
+     // Time is left: the door's spin, which goes on only while a reserve in line refuses it, or
+     // while the lane is full until a share of it is free.
      match self.spin_reserve_at(index, lane) {
-       Ok(permit) => return Ok(permit),
-@@ -302,7 +299,10 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
+@@ -310,7 +307,10 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
      match park_on_until_spinning(&mut reserve, deadline, Reserve::behind) {
        Some(verdict) => verdict.map_err(ReserveTimeoutError::from),
        // The deadline was seen passed: the wait's drop, at the end of this call, leaves the line.

@@ -560,6 +560,22 @@ impl<T, S: Copy> Ring<T, S> {
     self.head.load(Ordering::SeqCst)
   }
 
+  /// Whether the pop of `position` has finished: one load of the sequence of its cell, and whether
+  /// it reads `position` plus the ring's cells, or more. The pop of `position` stores that value
+  /// once it has read the cell, after its compare-and-swap moved the head past `position`.
+  ///
+  /// A hint, on which no decision rests. A cell's sequence only rises, so a position a lap or more
+  /// behind reads true, and one not yet committed, or committed and not yet popped, reads false.
+  #[inline]
+  pub(crate) fn freed(&self, position: u64) -> bool {
+    let cell = &self.cells[(position & self.mask) as usize];
+    // `Acquire`, against the `Release` of that pop's store, or of a later store into the cell,
+    // each of which acquired the one before it. Where it reads one, the pop's move of the head
+    // happens before this thread's next steps, so a `SeqCst` load of the head after this one reads
+    // the head past `position`.
+    cell.sequence.load(Ordering::Acquire) > position + self.mask
+  }
+
   /// Moves an empty, unshared ring's positions on to `start`, as if `start` items had passed:
   /// how a test reaches the end of a ring's positions.
   ///

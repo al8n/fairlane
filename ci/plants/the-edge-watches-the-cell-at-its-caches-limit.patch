@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/grants/mod.rs b/fairlane/src/grants/mod.rs
+index 2e66088..89920f2 100644
+--- a/fairlane/src/grants/mod.rs
++++ b/fairlane/src/grants/mod.rs
+@@ -339,7 +339,7 @@ impl Grants {
+         // compare-and-swap that answered it. Nothing is decided on it here.
+         Err(Refusal::Full) => {
+           return Err(Cached::Full {
+-            granted: granted(word),
++            granted: limit,
+           });
+         }
+         Err(refusal) => return Err(Cached::Refused(refusal)),

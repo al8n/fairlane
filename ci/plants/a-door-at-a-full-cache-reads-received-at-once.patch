@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
+index 539e589..6109b30 100644
+--- a/fairlane/src/channel/mod.rs
++++ b/fairlane/src/channel/mod.rs
+@@ -372,6 +372,7 @@ impl<T, S: Copy> LaneState<T, S> {
+         }
+         Err(Cached::Refused(refusal)) => return self.reserved(Err(refusal)),
+         Err(Cached::Full { granted }) => {
++          return self.reserved(self.try_take());
+           // The bound: once the backoff is spent, the truth, and its answer.
+           if backoff.is_completed() {
+             return self.reserved(self.try_take());

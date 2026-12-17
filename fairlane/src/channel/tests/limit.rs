@@ -1497,15 +1497,47 @@ fn waits_until(holds: impl Fn() -> bool) -> bool {
   holds()
 }
 
-/// Blocking: a door refused by the count does not spin, since its next turn would load the
-/// lane's `received`, the receiving side's line. A full lane with nobody in line; a blocking send
-/// runs on a second thread, and the test waits, under a bound, until the snapshot reads one sender
-/// waiting: the door was refused, and has joined. A receive then frees a unit, which a pass grants
-/// to the send's place, and the send returns. The send's thread counted no snooze of its door.
+/// Blocking: a door whose cache of the limit reads full looks at once where a share of its lane is
+/// free. For capacities 1, 8, 64 and 1024: a full lane, then a share of its items received. The
+/// cache still reads full, and the pop that frees that share has finished: a blocking send takes
+/// with the truth at its first turn and commits, and its thread counted no snooze of its door.
+#[cfg(not(loom))]
+#[test]
+fn a_blocking_door_at_a_full_cache_looks_at_once_where_a_share_is_free() {
+  for (capacity, share) in [(1_u32, 1_u32), (8, 1), (64, 8), (1024, 128)] {
+    let (tx, rx) = bounded::<u32>(cap(capacity as usize)).unwrap();
+    for item in 0..capacity {
+      tx.try_send(Single, item).unwrap();
+    }
+    for item in 0..share {
+      assert_eq!(
+        rx.try_recv().unwrap().map(|received| received.into_item()),
+        Some(item)
+      );
+    }
+    let snoozed = crate::channel::snoozes();
+    assert!(
+      tx.send_blocking(Single, capacity).is_ok(),
+      "capacity {capacity}: the blocking send did not commit"
+    );
+    assert_eq!(
+      crate::channel::snoozes() - snoozed,
+      0,
+      "capacity {capacity}: a door at a full cache waited, though a share of its lane was free"
+    );
+  }
+}
+
+/// Blocking: a door at a full lane waits out its bound for a share of the lane, and then joins. A
+/// full lane with nobody in line; a blocking send runs on a second thread, and the test frees no
+/// room until the snapshot reads one sender waiting: the door waited at its full cache for the pop
+/// that frees a share, took with the truth once its bound was spent, was refused by the count, and
+/// joined. A receive then frees a unit, which a pass grants to the send's place, and the send
+/// returns. The send's thread counted snoozes of its door.
 #[cfg(not(loom))]
 #[cfg_attr(miri, ignore = "real threads and a timeout")]
 #[test]
-fn a_blocking_door_refused_by_the_count_does_not_spin() {
+fn a_blocking_door_at_a_full_lane_waits_out_its_bound_and_joins() {
   let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
   tx.try_send(Single, 0).unwrap();
   let sender = tx.clone();
@@ -1519,7 +1551,10 @@ fn a_blocking_door_refused_by_the_count_does_not_spin() {
   assert!(joined, "the blocking send did not join the line");
   assert_eq!(received, Some(0));
   assert!(sent, "the blocking send did not commit");
-  assert_eq!(snoozes, 0, "a door refused by the count spun");
+  assert!(
+    snoozes > 0,
+    "a door at a full lane joined without waiting for a share of it"
+  );
 }
 
 /// Blocking: a door behind a line spins before it joins, and on its flag before it parks. A full

@@ -214,9 +214,11 @@ an-identity-is-never-handed-back.patch channel::tests::lanes::an_identity_goes_b
 a-parkers-wake-sets-no-flag.patch park::tests::a_wake_ends_the_wait_it_was_made_for
 one-parker-for-the-thread-whatever-the-frame.patch park::tests::a_frame_inside_a_poll_leaves_the_outer_frames_wake
 a-frame-makes-a-fresh-parker-each-time.patch park::tests::a_parker_goes_back_to_its_threads_pool
-the-door-spins-on-after-a-refusal-by-the-count.patch channel::tests::limit::a_blocking_door_refused_by_the_count_does_not_spin
+the-door-spins-on-after-a-refusal-by-the-count.patch channel::tests::limit::a_blocking_door_at_a_full_lane_waits_out_its_bound_and_joins
 a-place-alone-in-line-spins-on-its-flag.patch reserves::tests::a_join_says_whether_it_stands_behind_another_place
 a-committed-unit-keeps-its-handle.patch sink::tests::a_lane_sink_moves_no_count_between_items
 a-timed-park-uses-the-time-read-before-its-spin.patch channel::tests::limit::a_deadline_that_passes_in_the_flags_spin_ends_the_wait_blocking
 an-open-dispatch-takes-what-later-passes-add.patch channel::tests::lanes::a_later_pass_in_one_lane_holds_back_no_grant_in_another
 a-fan-out-dispatch-takes-what-later-sends-add.patch broadcast::tests::a_changes_dispatch_takes_no_wake_that_a_later_change_left_owed
+the-edge-watches-the-cell-at-its-caches-limit.patch channel::tests::room::the_edge_watches_the_pop_that_frees_a_share
+a-door-at-a-full-cache-reads-received-at-once.patch channel::tests::limit::a_blocking_door_at_a_full_lane_waits_out_its_bound_and_joins

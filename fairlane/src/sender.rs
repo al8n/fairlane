@@ -111,8 +111,8 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   }
 
   /// [`try_reserve_at`](Self::try_reserve_at) for a blocking door: the lane's take, made again
-  /// under a bounded backoff while a reserve in line refuses it, and answered as the `try_` door
-  /// answers it.
+  /// under a bounded backoff while a reserve in line refuses it, or while the lane is full until a
+  /// share of it is free, and answered as the `try_` door answers it.
   fn spin_reserve_at(&self, index: usize, lane: L) -> Result<Permit<'_, T, L, Y>, TryReserveError> {
     self
       .shared
@@ -122,7 +122,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   }
 
   /// [`reserve`](Self::reserve), parking this thread while it waits. Where other reserves are in
-  /// line, it may spin for a few microseconds before it parks.
+  /// line, or where its lane is nearly full, it may spin for a few microseconds before it parks.
   ///
   /// ```
   /// # use core::num::NonZeroUsize;
@@ -222,7 +222,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
 
   /// [`reserve_blocking`](Self::reserve_blocking), giving up once `timeout` has passed: a
   /// [`Permit`], or [`Timeout`](ReserveTimeoutError::Timeout). Where other reserves are in line,
-  /// it may spin for a few microseconds before it parks.
+  /// or where its lane is nearly full, it may spin for a few microseconds before it parks.
   ///
   /// A nonzero timeout reads the clock once, at entry, to make its deadline. The door then tries
   /// once, and parks against that deadline, polling its wait each time it is woken. It checks the
@@ -266,8 +266,8 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// [`reserve_blocking`](Self::reserve_blocking), giving up at `deadline`: as
   /// [`reserve_timeout_blocking`](Self::reserve_timeout_blocking), with the instant given. A
   /// deadline that has passed already makes it [`try_reserve`](Self::try_reserve), answering
-  /// `Timeout` where that answers `Full`. Where other reserves are in line, it may spin for a few
-  /// microseconds before it parks.
+  /// `Timeout` where that answers `Full`. Where other reserves are in line, or where its lane is
+  /// nearly full, it may spin for a few microseconds before it parks.
   ///
   /// # Errors
   ///
@@ -299,7 +299,8 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
     if deadline.left().is_none() {
       return Err(ReserveTimeoutError::Timeout);
     }
-    // Time is left: the door's spin, which goes on only while a reserve in line refuses it.
+    // Time is left: the door's spin, which goes on only while a reserve in line refuses it, or
+    // while the lane is full until a share of it is free.
     match self.spin_reserve_at(index, lane) {
       Ok(permit) => return Ok(permit),
       Err(TryReserveError::Closed) => return Err(ReserveTimeoutError::Closed),
@@ -383,7 +384,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   }
 
   /// [`send`](Self::send), parking this thread while it waits. Where other reserves are in line,
-  /// it may spin for a few microseconds before it parks.
+  /// or where its lane is nearly full, it may spin for a few microseconds before it parks.
   ///
   /// On a channel of routed messages, the lane given is used as it is: the message's own lane is
   /// not read.
@@ -528,7 +529,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
 
   /// [`send_blocking`](Self::send_blocking), giving up once `timeout` has passed: the item is
   /// committed, or handed back in [`Timeout`](SendTimeoutError::Timeout). Where other reserves are
-  /// in line, it may spin for a few microseconds before it parks.
+  /// in line, or where its lane is nearly full, it may spin for a few microseconds before it parks.
   ///
   /// It makes its deadline, tries once, and then parks against the deadline, as
   /// [`reserve_timeout_blocking`](Self::reserve_timeout_blocking) does, with the item in its wait.
@@ -573,9 +574,9 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
 
   /// [`send_blocking`](Self::send_blocking), giving up at `deadline`: as
   /// [`send_timeout_blocking`](Self::send_timeout_blocking), with the instant given. Where other
-  /// reserves are in line, it may spin for a few microseconds before it parks. A deadline that has
-  /// passed already makes it [`try_send`](Self::try_send), answering `Timeout` where that answers
-  /// `Full`:
+  /// reserves are in line, or where its lane is nearly full, it may spin for a few microseconds
+  /// before it parks. A deadline that has passed already makes it [`try_send`](Self::try_send),
+  /// answering `Timeout` where that answers `Full`:
   ///
   /// ```
   /// use core::num::NonZeroUsize;
@@ -631,7 +632,8 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
     if deadline.left().is_none() {
       return Err(SendTimeoutError::Timeout(item));
     }
-    // Time is left: the door's spin, which goes on only while a reserve in line refuses it.
+    // Time is left: the door's spin, which goes on only while a reserve in line refuses it, or
+    // while the lane is full until a share of it is free.
     let item = match self.spin_send_at(index, lane, item) {
       Ok(()) => return Ok(()),
       Err(TrySendError::Closed(item)) => return Err(SendTimeoutError::Closed(item)),
@@ -904,7 +906,7 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
 
   /// [`route`](Self::route), parking this thread while it waits. The lane is read once, here,
   /// before the first try: a wait after it is for room in the same lane. Where other reserves are
-  /// in line, it may spin for a few microseconds before it parks.
+  /// in line, or where its lane is nearly full, it may spin for a few microseconds before it parks.
   ///
   /// # Panics
   ///
@@ -968,8 +970,8 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// read once, here, before the first try: a wait after it is for room in the same lane. The
   /// deadline is taken before the lane is read, so the time `lane` takes counts against the
   /// timeout. A zero timeout makes it [`try_route`](Self::try_route), answering `Timeout` where
-  /// that answers `Full`, and takes no deadline. Where other reserves are in line, it may spin for
-  /// a few microseconds before it parks.
+  /// that answers `Full`, and takes no deadline. Where other reserves are in line, or where its
+  /// lane is nearly full, it may spin for a few microseconds before it parks.
   ///
   /// # Errors
   ///
@@ -999,8 +1001,8 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   }
 
   /// [`send_deadline_blocking`](Self::send_deadline_blocking), to the lane `msg` names. The lane
-  /// is read once, here, before the first try. Where other reserves are in line, it may spin for a
-  /// few microseconds before it parks.
+  /// is read once, here, before the first try. Where other reserves are in line, or where its lane
+  /// is nearly full, it may spin for a few microseconds before it parks.
   ///
   /// # Errors
   ///

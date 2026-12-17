@@ -48,9 +48,9 @@ macro_rules! events {
 }
 
 events! {
-  /// One call of `Grants::try_take`.
+  /// One call of `Grants::try_take`, or of `Grants::try_take_cached`.
   TakeCalls => "take_calls",
-  /// One compare-and-swap in `Grants::try_take` that lost.
+  /// One compare-and-swap in `Grants::try_take`, or in `Grants::try_take_cached`, that lost.
   TakeCasFail => "take_cas_fail",
   /// One load of a lane's `received` by `Grants::try_take`, whose cache of the lane's limit read
   /// full.
@@ -118,6 +118,12 @@ events! {
   DoorSpin => "door_spin",
   /// One wait of the blocking driver that its flag ended while it spun, before any park.
   FlagWake => "flag_wake",
+  /// One snooze of a blocking door whose cache of its lane's limit read full, while the cell of
+  /// the pop that frees a share of the lane had not read freed.
+  EdgeWait => "edge_wait",
+  /// One wait of a blocking door at a full cache that the watched cell ended before its bound,
+  /// after any number of snoozes, none included: the door then took with the truth.
+  EdgeFreed => "edge_freed",
   /// One item popped ahead by the take of several lanes.
   LookaheadPop => "lookahead_pop",
 }

@@ -762,3 +762,49 @@ fn published_counts_the_published_positions_at_the_head() {
     }
   }
 }
+
+/// `freed` reads true once the pop of a position has read its cell, and not before: false for a
+/// position never committed, and for one committed and not yet popped; true once it is popped,
+/// and still true a lap behind, once the cell holds a later position's item. A position that a
+/// run claimed reads freed once the run has handed its item over, and not at the claim.
+#[test]
+fn freed_reads_the_end_of_a_pop() {
+  let ring = Ring::<u32, ()>::new(4, false).unwrap();
+  assert_eq!(ring.mask, 3);
+  assert!(!ring.freed(0), "a position never committed read freed");
+  assert_eq!(ring.push(0, || ()), Ok(0));
+  assert!(
+    !ring.freed(0),
+    "a position committed and not popped read freed"
+  );
+  assert_eq!(ring.pop().unwrap().item, 0);
+  assert!(ring.freed(0), "a popped position did not read freed");
+  assert!(!ring.freed(1), "a position never committed read freed");
+  // Positions 1 to 4: position 4 lives in the cell of position 0, a lap on.
+  for item in 1..=4 {
+    assert_eq!(ring.push(item, || ()), Ok(u64::from(item)));
+  }
+  assert!(ring.freed(0), "a position a lap behind did not read freed");
+  assert!(
+    !ring.freed(4),
+    "a position committed and not popped read freed"
+  );
+  let mut run = ring.pop_run(most(4)).unwrap();
+  assert!(
+    !ring.freed(1),
+    "a position that a run claimed, and has not read, read freed"
+  );
+  assert_eq!(run.next().map(|popped| popped.item), Some(1));
+  assert!(
+    ring.freed(1),
+    "a position that a run handed over did not read freed"
+  );
+  assert!(
+    !ring.freed(2),
+    "a position that a run claimed, and has not read, read freed"
+  );
+  assert_eq!(run.map(|popped| popped.item).collect::<Vec<_>>(), [2, 3, 4]);
+  assert!(ring.freed(4), "a popped position did not read freed");
+  assert!(ring.freed(0), "a position a lap behind did not read freed");
+  assert!(!ring.freed(8), "a position never committed read freed");
+}
