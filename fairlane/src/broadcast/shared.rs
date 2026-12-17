@@ -345,12 +345,16 @@ impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
     if entry.left.load(Ordering::SeqCst) {
       return false;
     }
-    entry.left.store(true, Ordering::SeqCst);
     self.departed.push_back(entry.id);
-    // `SeqCst`, as every step of the count, which answers `take_departed`'s `None`. The caller
-    // sheds the subscriber after this, in the same hold: the count rises in `S` before the set's
-    // version moves.
+    // `SeqCst`, as every step of the count, which answers `take_departed`'s `None`. The count
+    // rises before the mark is set, and the caller sheds the subscriber after both, in the same
+    // hold. A send reads the mark beside its push with no lock, so a send that passes this
+    // subscriber over reads a mark that `S` places after the count's rise: the call that follows
+    // its answer reads the departure counted. Set first, the mark could be read while the count
+    // was still zero, and a `take_departed` after that send answer `None`. The lock keeps the
+    // three steps one hold, so the departure is still recorded once.
     shared.recorded.fetch_add(1, Ordering::SeqCst);
+    entry.left.store(true, Ordering::SeqCst);
     true
   }
 }
