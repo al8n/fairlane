@@ -408,9 +408,9 @@ an executor of its own, so all of it runs on the thread of the call that set it 
   broadcast, the channel is every subscriber's, and the broadcast with them. A wake should be
   prompt and only schedule its task, as executors expect. A channel, or a broadcast, runs every
   waker outside its locks, once the state changes the wake stands for are made.
-  - Fairlane's own waker, for its blocking calls, is std's `Thread::unpark`. On some targets
-    (Windows 7's keyed events, the pthread parker) an unpark waits for the parked thread to reach
-    its wait.
+  - Fairlane's own waker, for its blocking calls, sets its wait's flag and then calls std's
+    `Thread::unpark`. On some targets (Windows 7's keyed events, the pthread parker) an unpark
+    waits for the parked thread to reach its wait.
   - That thread needs no channel lock to get there, nor a broadcast's lock: every queue guard is
     let go before it parks, and so is a broadcast's lock. So the unpark can delay the wakes after
     it, but never stop them.

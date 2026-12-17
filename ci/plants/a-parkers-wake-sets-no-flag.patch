@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/park/mod.rs b/fairlane/src/park/mod.rs
+index 2628c75..2c8353d 100644
+--- a/fairlane/src/park/mod.rs
++++ b/fairlane/src/park/mod.rs
+@@ -110,7 +110,6 @@ mod std_driver {
+       // `SeqCst`, as the wait's swap: the flag first, then the unpark. A swap after this store
+       // takes the wake; a swap before it was followed by a park, which this unpark ends, and the
+       // swap after that park takes it.
+-      self.woken.store(true, Ordering::SeqCst);
+       self.thread.unpark();
+     }
+   }

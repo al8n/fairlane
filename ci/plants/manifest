@@ -211,3 +211,6 @@ a-receive-in-line-answers-pending-without-reading-its-place.patch channel::tests
 a-receive-of-one-lane-drops-its-notice.patch channel::tests::a_cancelled_notified_receive_passes_its_notice_on_while_another_is_outstanding
 a-receive-of-one-lane-takes-an-identity.patch channel::tests::a_receive_of_one_lane_sleeps_with_no_identity
 an-identity-is-never-handed-back.patch channel::tests::lanes::an_identity_goes_back_to_its_threads_pool
+a-parkers-wake-sets-no-flag.patch park::tests::a_wake_ends_the_wait_it_was_made_for
+one-parker-for-the-thread-whatever-the-frame.patch park::tests::a_frame_inside_a_poll_leaves_the_outer_frames_wake
+a-frame-makes-a-fresh-parker-each-time.patch park::tests::a_parker_goes_back_to_its_threads_pool

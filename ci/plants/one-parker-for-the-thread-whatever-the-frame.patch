@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/park/mod.rs b/fairlane/src/park/mod.rs
+index 2628c75..ec41599 100644
+--- a/fairlane/src/park/mod.rs
++++ b/fairlane/src/park/mod.rs
+@@ -146,7 +146,7 @@ mod std_driver {
+       let pooled = POOL
+         .try_with(|pool| {
+           let mut pool = pool.try_borrow_mut().ok()?;
+-          pool.iter_mut().rev().find_map(Option::take)
++          pool.iter_mut().rev().find_map(|slot| slot.clone())
+         })
+         .ok()
+         .flatten();

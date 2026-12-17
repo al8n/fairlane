@@ -29,7 +29,7 @@ use std::{
 macro_rules! events {
   ($($(#[$doc:meta])* $variant:ident => $name:literal,)+) => {
     /// An event that the channel counts.
-    // The blocking driver is not built on loom, so its two events have no hook there.
+    // The blocking driver is not built on loom, so its events have no hook there.
     #[cfg_attr(loom, allow(dead_code))]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Event {
@@ -110,6 +110,9 @@ events! {
   /// One `Wakes` made: the catch under which a call runs the wakers it lets go. A poll or a drop
   /// that lets no waker go makes none.
   WakesMade => "wakes_made",
+  /// One parker made for a wait of the blocking driver: its thread's pool held none, or its
+  /// thread's storage was gone.
+  ParkerAlloc => "parker_alloc",
   /// One item popped ahead by the take of several lanes.
   LookaheadPop => "lookahead_pop",
 }

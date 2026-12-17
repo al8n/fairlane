@@ -1181,9 +1181,30 @@ fn a_send_with_a_deadline_hands_its_item_back_blocking() {
 /// Blocking: a close that comes with the deadline answers the close. At the look after the
 /// wait joined, the test closes the channel, and the deadline passes at the look after that. The
 /// reserve reads `Closed`, and the receive and the batched receive `Ended`, at the poll after the
-/// close, and none looks again.
+/// close, and none looks again. And where the close comes at the very look that finds the deadline
+/// passed, the first look after a park, the wait stops and polls once more, and the reserve still
+/// reads `Closed`.
 #[test]
 fn a_close_that_comes_with_the_deadline_answers_the_close_blocking() {
+  // On a thread of its own, whose wait takes a fresh parker: a stale wake left in a parker of this
+  // thread's pool would cost a poll, and that poll would move the looks.
+  let answered = std::thread::spawn(|| {
+    let tally = Tally::default();
+    let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+    tx.try_send(Single, 0).unwrap();
+    let close = || {
+      tx.close();
+    };
+    let deadline = Scripted::with(&tally, 3, 3, close);
+    tx.reserve_parked(Single, &deadline).err()
+  })
+  .join()
+  .unwrap();
+  assert_eq!(
+    answered,
+    Some(ReserveTimeoutError::Closed),
+    "a close at the look that found the deadline passed, after a park, lost to the deadline"
+  );
   {
     let tally = Tally::default();
     let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
