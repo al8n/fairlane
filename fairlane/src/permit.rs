@@ -320,6 +320,16 @@ pub(crate) struct Unit<T, L: Lane, Y: Policy<L>> {
   lane: L,
 }
 
+/// What [`Unit::try_take`] answers: the unit, holding the handle it was given; or why not, with
+/// that handle back.
+#[cfg_attr(not(any(test, feature = "futures-sink")), allow(dead_code))]
+pub(crate) type Taken<T, L, Y> = Result<Unit<T, L, Y>, (TryReserveError, Arc<Shared<T, L, Y>>)>;
+
+/// What [`Unit::send`] answers: the verdict, beside the unit's handle on its channel where the
+/// unit still held one.
+#[cfg_attr(not(any(test, feature = "futures-sink")), allow(dead_code))]
+pub(crate) type Sent<T, L, Y> = (Result<(), SendError<T>>, Option<Arc<Shared<T, L, Y>>>);
+
 #[cfg_attr(not(any(test, feature = "futures-sink")), allow(dead_code))]
 impl<T, L: Lane, Y: Policy<L>> Unit<T, L, Y> {
   /// The unit a grant gave: for [`OwnedWait::poll`](crate::sender::OwnedWait::poll) alone.
@@ -333,11 +343,7 @@ impl<T, L: Lane, Y: Policy<L>> Unit<T, L, Y> {
 
   /// Room now, holding `shared`, a handle on the channel; or why not, with `shared` back:
   /// `try_reserve`'s take, the lane's own. It joins no line.
-  pub(crate) fn try_take(
-    shared: Arc<Shared<T, L, Y>>,
-    index: usize,
-    lane: L,
-  ) -> Result<Self, (TryReserveError, Arc<Shared<T, L, Y>>)> {
+  pub(crate) fn try_take(shared: Arc<Shared<T, L, Y>>, index: usize, lane: L) -> Taken<T, L, Y> {
     match shared.lane_at(index).try_reserve() {
       Ok(()) => Ok(Self::granted(shared, index, lane)),
       Err(refused) => Err((refused, shared)),
@@ -348,10 +354,7 @@ impl<T, L: Lane, Y: Policy<L>> Unit<T, L, Y> {
   /// the verdict, for a sink's next item. The unit is consumed first: the commit owns it from then
   /// on, and gives it back itself where it refuses or where a `stamp` unwinds, and the handle goes
   /// with such an unwind.
-  pub(crate) fn send(
-    mut self,
-    item: T,
-  ) -> (Result<(), SendError<T>>, Option<Arc<Shared<T, L, Y>>>) {
+  pub(crate) fn send(mut self, item: T) -> Sent<T, L, Y> {
     match self.shared.take() {
       Some(shared) => {
         let sent = Permit::new(&shared, self.index, self.lane).send(item);

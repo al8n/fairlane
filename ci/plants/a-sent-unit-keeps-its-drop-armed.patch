@@ -1,11 +1,11 @@
 diff --git a/fairlane/src/permit.rs b/fairlane/src/permit.rs
-index 9abff67..d6b6b76 100644
+index 220c782..7cc3422 100644
 --- a/fairlane/src/permit.rs
 +++ b/fairlane/src/permit.rs
-@@ -352,7 +352,7 @@ impl<T, L: Lane, Y: Policy<L>> Unit<T, L, Y> {
-     mut self,
-     item: T,
-   ) -> (Result<(), SendError<T>>, Option<Arc<Shared<T, L, Y>>>) {
+@@ -355,7 +355,7 @@ impl<T, L: Lane, Y: Policy<L>> Unit<T, L, Y> {
+   /// on, and gives it back itself where it refuses or where a `stamp` unwinds, and the handle goes
+   /// with such an unwind.
+   pub(crate) fn send(mut self, item: T) -> Sent<T, L, Y> {
 -    match self.shared.take() {
 +    match self.shared.clone() {
        Some(shared) => {
