@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..a11044f 100644
+index d22a584..1fb3746 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -989,7 +989,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
-     }
+@@ -1387,7 +1387,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+     );
      let mut left = None;
      if let Some(at) = before.get(held) {
 -      let stays = present.get(keep).is_some_and(|next| Arc::ptr_eq(next, at));
