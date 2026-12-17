@@ -420,10 +420,10 @@ fn the_owed_count_follows_the_owed_list() {
   }
 }
 
-/// A drain that reaches what it saw takes the places that its first look found owed, over as many
-/// chunks as they fill, and none left owed after that look: those stay owed, for the call that left
-/// them. Here `each` leaves a chunk more places owed when it is handed the first waker, as a later
-/// pass would; a drain that reaches all takes them too.
+/// A drain that reaches what it saw takes no more places than its first look found owed, over as
+/// many chunks as they fill: the places left owed after that look stay owed here, where no other
+/// drain took any. Here `each` leaves a chunk more places owed when it is handed the first waker,
+/// as a later pass would; a drain that reaches all takes them too.
 #[test]
 fn a_drain_that_reaches_what_it_saw_takes_no_place_left_owed_after_its_look() {
   for (reach, reached) in [(Reach::Seen, CHUNK + 1), (Reach::All, 2 * CHUNK + 1)] {

@@ -506,9 +506,12 @@ pub(crate) enum Reach {
   /// Every one, to the end of the list, with those that other calls leave owed while the drain
   /// runs: [`dispatch`]'s, the delivery of a call that closed the line.
   All,
-  /// Those that the drain's first look finds owed, and no more: a place left owed after that look
-  /// is for the call that left it to take out. So the drain ends however many places other calls
-  /// go on leaving, and a caller that drains so takes out, itself, every place it leaves owed.
+  /// At most as many as the drain's first look finds owed, so the drain ends however many places
+  /// other calls go on leaving. A place it takes may be one that another call left after that
+  /// look, since another drain may have taken some of those it counted: any drain may take any
+  /// place owed. No place is left owed with no drain to take it: a drain ends short of its count
+  /// only where the list is empty, and the places owed never outnumber what the drains under way
+  /// may still take, by their counts, plus the places of callers that have not yet looked.
   Seen,
 }
 
@@ -524,7 +527,8 @@ pub(crate) enum Reach {
 /// `reach` bounds the drain. With [`Reach::Seen`], its first look, made under the lock that takes
 /// its first chunk, counts the places owed, and the drain takes no more than that count: each
 /// chunk asks for no more than is left of it. Under either reach, a chunk short of a full one ends
-/// the drain: the list was empty, or the count is spent.
+/// the drain: the list was empty, or the count is spent. A place taken under [`Reach::Seen`] may
+/// have been left after the first look; see there.
 ///
 /// `counted` is the event that each taking of `line`'s lock counts, as every other taking of that
 /// lock does; `None` for a lock that counts none. The last taking counts too, even one that finds

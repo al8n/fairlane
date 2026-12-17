@@ -969,9 +969,9 @@ fn waits_for(flag: &AtomicBool) -> bool {
   flag.load(Ordering::SeqCst)
 }
 
-/// A receive's dispatch of a lane's owed wakes ends at those it found owed: a later pass that
-/// leaves wakes owed in that lane delivers them itself, and holds back no grant that the receive
-/// made in another lane.
+/// A receive's dispatch of a lane's owed wakes ends at the count it found owed: wakes that a later
+/// pass leaves owed in that lane stay owed here, where no other call took any of those counted, and
+/// hold back no grant that the receive made in another lane.
 ///
 /// Lanes A and B are full, A of 66 items and B of two, with 66 reserves in A's line and two in
 /// B's. A first receive takes B's two items, by the policy, and 33 of A's: its passes grant 33

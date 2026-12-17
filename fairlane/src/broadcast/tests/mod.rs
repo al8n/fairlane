@@ -2046,8 +2046,8 @@ impl std::task::Wake for Hook {
 }
 
 /// A change's dispatch takes out no more wakes than its first look finds owed: the notice of a
-/// later change, left between its chunks, is that change's to deliver, and keeps the first one
-/// going no longer.
+/// later change, left between its chunks, stays owed where no other dispatch took any of those
+/// counted, and keeps the first dispatch going no longer.
 ///
 /// A full chunk of places waits in the list of waiting sends, the first of them a hook's. A
 /// `subscribe` notifies them all, and its dispatch takes them out in one chunk. The hook, woken
