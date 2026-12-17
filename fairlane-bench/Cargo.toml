@@ -40,3 +40,7 @@ harness = false
 [[bench]]
 name = "broadcast"
 harness = false
+
+[[bench]]
+name = "solo"
+harness = false
