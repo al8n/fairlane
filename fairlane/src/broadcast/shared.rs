@@ -261,6 +261,10 @@ struct Shared<T, L: Lane, Y: Policy<L>> {
   /// lock knows that a send it stands beside has gone back for the present set.
   #[cfg(all(test, not(loom)))]
   reconciles: AtomicUsize,
+  /// The pushes into the departures that grew the queue while the set's version was withdrawn,
+  /// each counted before it is made: how a law knows that no hold could have unwound there.
+  #[cfg(all(test, not(loom)))]
+  grown_withdrawn: AtomicUsize,
 }
 
 /// What the lock guards.
@@ -326,14 +330,19 @@ fn joined<T, L: Lane, Y: Policy<L>>(
 }
 
 /// `list` without the entries that have left, in the order it had: built by leaving them out.
+///
+/// It is built in room the size of `list`, which never grows, so no size that it asks for can
+/// overflow: a change that has withdrawn the set's version builds it before its install, and
+/// must not unwind in between ([`Subscribers::withdraw`]).
 fn remaining<T, L: Lane, Y: Policy<L>>(list: &[Entry<T, L, Y>]) -> List<T, L, Y> {
-  sync::arc_slice(
+  let mut next = Vec::with_capacity(list.len());
+  next.extend(
     list
       .iter()
       .filter(|entry| !entry.left.load(Ordering::SeqCst))
-      .cloned()
-      .collect(),
-  )
+      .cloned(),
+  );
+  sync::arc_slice(next)
 }
 
 impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
@@ -380,6 +389,12 @@ impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
   ///   the new list's address, or a later change's. None is the address of a list that a send
   ///   has held since before the change: a replaced list is never installed again, and no list
   ///   takes the address of one that is alive. So that send goes back for the present set.
+  /// - **Nothing between it and the install can unwind.** A hold that let the lock go with
+  ///   [`WITHDRAWN`] in place would leave every send going back for the present set for ever. A
+  ///   hold that marks several subscribers reserves the departures' room before its first mark,
+  ///   so that no later mark's push grows the queue (a commit's settle). The list without them is
+  ///   built in room the size of the present one ([`remaining`]), so no size that it asks for can
+  ///   overflow. An allocation that fails aborts the process: it does not unwind.
   /// - **No send waits on it for longer than this hold.** A send that reads [`WITHDRAWN`] takes
   ///   the present set under the lock, which it gets once this hold ends. Every hold that
   ///   withdraws the version installs a list before it lets the lock go, and runs no user code
@@ -408,6 +423,12 @@ impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
   fn mark(&mut self, shared: &Shared<T, L, Y>, entry: &Subscriber<T, L, Y>) -> bool {
     if entry.left.load(Ordering::SeqCst) {
       return false;
+    }
+    #[cfg(all(test, not(loom)))]
+    if self.departed.len() == self.departed.capacity()
+      && shared.version.load(Ordering::SeqCst) == WITHDRAWN
+    {
+      shared.grown_withdrawn.fetch_add(1, Ordering::SeqCst);
     }
     self.departed.push_back(entry.id);
     self.withdraw(shared);
@@ -438,6 +459,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       recorded: AtomicUsize::new(0),
       #[cfg(all(test, not(loom)))]
       reconciles: AtomicUsize::new(0),
+      #[cfg(all(test, not(loom)))]
+      grown_withdrawn: AtomicUsize::new(0),
     }
   }
 
@@ -881,6 +904,12 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   #[cfg(not(loom))]
   pub(crate) fn reconciles(&self) -> usize {
     self.shared.reconciles.load(Ordering::SeqCst)
+  }
+
+  /// The pushes into the departures that grew the queue while the set's version was withdrawn.
+  #[cfg(not(loom))]
+  pub(crate) fn grown_while_withdrawn(&self) -> usize {
+    self.shared.grown_withdrawn.load(Ordering::SeqCst)
   }
 }
 
@@ -1342,8 +1371,16 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
     // the one list without them, after the last push: no push waits behind this lock.
     let replaced = if refused {
       let shared = &*self.shared;
+      // Every mark but the first pushes its id after the hold has withdrawn the set's version, so
+      // the departures' room for all of them is reserved before the first: a push that grew the
+      // queue there could unwind with the version withdrawn ([`Subscribers::withdraw`]). A
+      // reserve that cannot be made unwinds here, before anything is changed.
+      let refusals = paired(entries(&self.snapshot), &mut slots)
+        .filter(|(_, slot)| slot.refused)
+        .count();
       counters::hit(Event::BroadcastLock);
       let mut subscribers = lock(&shared.subscribers);
+      subscribers.departed.reserve(refusals);
       let mut marked = false;
       for (entry, slot) in paired(entries(&self.snapshot), &mut slots) {
         if slot.refused {

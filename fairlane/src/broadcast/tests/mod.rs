@@ -887,6 +887,39 @@ fn a_subscriber_closed_after_the_grant_departs_at_the_commit() {
   );
 }
 
+/// A commit that finds many subscribers closed records them all in one hold, and grows no queue
+/// in that hold once it has withdrawn the set's version: a push that grew the departures there
+/// could unwind with the version withdrawn. Nine subscribers of capacity 1 are granted, and then
+/// eight of them close: more than the departures' first room holds. The commit answers `Ok`,
+/// the survivor holds the item, and each of the eight is named once.
+#[cfg(not(loom))]
+#[test]
+fn a_commit_that_loses_many_subscribers_grows_no_queue_while_the_version_is_withdrawn() {
+  let (broadcast, subs) = fanout::<u32>(&[1; 9]);
+  let permit = broadcast.try_reserve(Single).unwrap();
+  for sub in &subs[1..] {
+    assert!(sub.rx.close());
+  }
+
+  assert_eq!(permit.send(7), Ok(()));
+  assert_eq!(take(&subs[0]), Some(7));
+  assert_eq!(
+    broadcast.grown_while_withdrawn(),
+    0,
+    "every departure's room was reserved before the version was withdrawn"
+  );
+  let mut named = Vec::new();
+  while let Some(id) = broadcast.take_departed() {
+    named.push(id);
+  }
+  assert_eq!(named.len(), 8, "each departure is named once");
+  assert!(
+    subs[1..].iter().all(|sub| named.contains(&sub.id)),
+    "the eight that closed are the ones named"
+  );
+  assert_eq!(broadcast.subscriber_count(), 1);
+}
+
 /// A commit that shuts a subscriber's lane wakes that lane's waiters. A subscriber of one
 /// lane of capacity 2, its positions spent, beside one subscriber more. The law holds one of its
 /// units in a plain permit, and the broadcast's permit the other; a plain reserve and a `closed()`

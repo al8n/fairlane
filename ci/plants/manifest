@@ -225,3 +225,4 @@ a-door-at-a-full-cache-reads-received-at-once.patch channel::tests::limit::a_blo
 a-change-marks-a-subscriber-before-it-moves-the-version.patch broadcast::tests::paused::a_reserve_that_spans_a_departure_answers_full_of_no_channel_that_left
 a-change-marks-a-subscriber-before-it-moves-the-version.patch broadcast::tests::paused::a_reserve_that_spans_a_departure_takes_no_room_in_a_channel_that_left
 a-change-marks-a-subscriber-before-it-moves-the-version.patch broadcast::tests::paused::a_reserve_that_spans_an_unsubscribe_answers_full_of_no_channel_that_left
+a-commit-grows-its-departures-after-the-version-is-withdrawn.patch broadcast::tests::a_commit_that_loses_many_subscribers_grows_no_queue_while_the_version_is_withdrawn
