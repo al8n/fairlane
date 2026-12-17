@@ -55,6 +55,13 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
     &self.shared
   }
 
+  /// The strong count of the channel's `Arc`: one for each half and each handle that holds the
+  /// channel. A door for the laws.
+  #[cfg(all(test, not(loom)))]
+  pub(crate) fn strong_count(&self) -> usize {
+    Arc::strong_count(&self.shared)
+  }
+
   /// Room in `lane`, waiting for it where there is none: a [`Permit`].
   ///
   /// Waiting reserves are granted in the order they began to wait, and a reserve that does not
@@ -1243,7 +1250,9 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Reserve<'_, T, L, Y> {
 /// make one.
 #[cfg_attr(not(any(test, feature = "futures-sink")), allow(dead_code))]
 pub(crate) struct OwnedWait<T, L: Lane, Y: Policy<L>> {
-  shared: Arc<Shared<T, L, Y>>,
+  /// The handle on the channel: `None` once a grant has moved it into its unit. The wait reads
+  /// `Done` then, and its drop owes nothing.
+  shared: Option<Arc<Shared<T, L, Y>>>,
   /// As [`Reserve`]'s: resolved once, by the caller.
   index: usize,
   lane: L,
@@ -1252,22 +1261,34 @@ pub(crate) struct OwnedWait<T, L: Lane, Y: Policy<L>> {
 
 #[cfg_attr(not(any(test, feature = "futures-sink")), allow(dead_code))]
 impl<T, L: Lane, Y: Policy<L>> OwnedWait<T, L, Y> {
-  pub(crate) fn new(sender: &Sender<T, L, Y>, index: usize, lane: L) -> Self {
+  /// A wait for room in lane `index`, holding `shared`, a handle on the channel that counts as no
+  /// sender. It joins no line until it is polled.
+  pub(crate) fn new(shared: Arc<Shared<T, L, Y>>, index: usize, lane: L) -> Self {
     Self {
-      shared: sender.shared.clone(),
+      shared: Some(shared),
       index,
       lane,
       wait: Wait::Start,
     }
   }
 
-  /// The reserve's poll. A grant comes out as a [`Unit`], made before a spare waker is dropped.
+  /// The reserve's poll. A grant comes out as a [`Unit`], which takes the wait's handle, and is
+  /// made before a spare waker is dropped. Polled after it answered, it answers `Pending`.
   pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Unit<T, L, Y>, Closed>> {
+    let Some(shared) = &self.shared else {
+      return Poll::Pending;
+    };
     let mut spare = Spare::new();
-    let output = self
-      .shared
-      .poll_reserve(self.index, &mut self.wait, cx, &mut spare)
-      .map_ok(|()| Unit::granted(self.shared.clone(), self.index, self.lane));
+    let output = match shared.poll_reserve(self.index, &mut self.wait, cx, &mut spare) {
+      Poll::Pending => Poll::Pending,
+      Poll::Ready(Err(closed)) => Poll::Ready(Err(closed)),
+      // The handle's one move: the grant ends the wait, which reads `Done`, and its unit takes the
+      // handle.
+      Poll::Ready(Ok(())) => match self.shared.take() {
+        Some(shared) => Poll::Ready(Ok(Unit::granted(shared, self.index, self.lane))),
+        None => Poll::Pending,
+      },
+    };
     // As `Reserve`'s: the unit exists before a spare waker's drop runs.
     drop(spare);
     output
@@ -1277,7 +1298,9 @@ impl<T, L: Lane, Y: Policy<L>> OwnedWait<T, L, Y> {
 impl<T, L: Lane, Y: Policy<L>> Drop for OwnedWait<T, L, Y> {
   #[inline]
   fn drop(&mut self) {
-    self.shared.leave_reserve(self.index, &mut self.wait);
+    if let Some(shared) = &self.shared {
+      shared.leave_reserve(self.index, &mut self.wait);
+    }
   }
 }
 

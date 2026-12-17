@@ -23,9 +23,12 @@ use crate::{
   routed::Routed,
 };
 
+/// A broadcast's wait and its room each hold the broadcast's shared state themselves, so its
+/// sinks' handle is nothing.
 impl<T, L: Lane, Y: Policy<L>> Target for Broadcast<T, L, Y> {
   type Item = T;
   type Lane = L;
+  type Handle = ();
   type Wait = OwnedReserve<T, L, Y>;
   type Unit = Permit<T, L, Y>;
   type Error = SinkError<T>;
@@ -36,7 +39,10 @@ impl<T, L: Lane, Y: Policy<L>> Target for Broadcast<T, L, Y> {
   }
 
   #[inline]
-  fn wait(&self, index: usize, lane: L) -> OwnedReserve<T, L, Y> {
+  fn handle(&self) {}
+
+  #[inline]
+  fn wait(&self, (): (), index: usize, lane: L) -> OwnedReserve<T, L, Y> {
     OwnedReserve::new(self, index, lane)
   }
 
@@ -49,12 +55,12 @@ impl<T, L: Lane, Y: Policy<L>> Target for Broadcast<T, L, Y> {
   }
 
   #[inline]
-  fn try_take(&self, index: usize, lane: L) -> Result<Permit<T, L, Y>, Untaken> {
+  fn try_take(&self, (): (), index: usize, lane: L) -> Result<Permit<T, L, Y>, (Untaken, ())> {
     self
       .try_reserve_at(index, lane)
       .map_err(|refused| match refused {
-        TryReserveError::Full => Untaken::Full,
-        TryReserveError::NoSubscribers => Untaken::Refused,
+        TryReserveError::Full => (Untaken::Full, ()),
+        TryReserveError::NoSubscribers => (Untaken::Refused, ()),
       })
   }
 
@@ -78,8 +84,8 @@ impl<T, L: Lane, Y: Policy<L>> Target for Broadcast<T, L, Y> {
 
 impl<T: Clone, L: Lane, Y: Policy<L>> Commit for Broadcast<T, L, Y> {
   #[inline]
-  fn send(unit: Permit<T, L, Y>, item: T) -> Result<(), T> {
-    unit.send(item).map_err(SendError::into_inner)
+  fn send(unit: Permit<T, L, Y>, item: T) -> (Result<(), T>, Option<()>) {
+    (unit.send(item).map_err(SendError::into_inner), Some(()))
   }
 }
 

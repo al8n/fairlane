@@ -1,16 +1,46 @@
 diff --git a/fairlane/src/sink/mod.rs b/fairlane/src/sink/mod.rs
-index 5100d4a..121e52d 100644
+index 1d21e42..2de78ed 100644
 --- a/fairlane/src/sink/mod.rs
 +++ b/fairlane/src/sink/mod.rs
-@@ -216,20 +216,22 @@ impl<G: Target> LaneCore<G> {
+@@ -267,36 +267,38 @@ impl<G: Target> LaneCore<G> {
      // The wait is out of the state while it is polled, and goes back only on `Pending`: a grant
      // puts the unit in its place, a close leaves nothing, and an unwind drops the wait as a local,
      // so that the sink holds nothing.
 -    let mut wait = match mem::replace(&mut self.held, Held::Nothing) {
 -      Held::Waiting(wait) => wait,
--      Held::Nothing | Held::Ready(_) => target.wait(self.index, self.lane),
+-      Held::Nothing | Held::Ready(_) => {
+-        // Room now first, by the take that joins no line, with the spare handle. A wait is made
+-        // only where the take answers `Full`, as it does where a reserve waits in line: so the
+-        // sink passes nobody.
+-        let handle = self.spare.take().unwrap_or_else(|| target.handle());
+-        match target.try_take(handle, self.index, self.lane) {
+-          Ok(unit) => {
+-            self.held = Held::Ready(unit);
+-            return Poll::Ready(Ok(()));
+-          }
+-          Err((Untaken::Refused, handle)) => {
+-            self.spare = Some(handle);
+-            return Poll::Ready(Err(G::refused(None)));
+-          }
+-          Err((Untaken::Full, handle)) => target.wait(handle, self.index, self.lane),
 +    if let Held::Nothing = self.held {
-+      self.held = Held::Waiting(target.wait(self.index, self.lane));
++      // Room now first, by the take that joins no line, with the spare handle. A wait is made
++      // only where the take answers `Full`, as it does where a reserve waits in line: so the
++      // sink passes nobody.
++      let handle = self.spare.take().unwrap_or_else(|| target.handle());
++      match target.try_take(handle, self.index, self.lane) {
++        Ok(unit) => {
++          self.held = Held::Ready(unit);
++          return Poll::Ready(Ok(()));
++        }
++        Err((Untaken::Refused, handle)) => {
++          self.spare = Some(handle);
++          return Poll::Ready(Err(G::refused(None)));
++        }
++        Err((Untaken::Full, handle)) => {
++          self.held = Held::Waiting(target.wait(handle, self.index, self.lane));
+         }
+       }
 +    }
 +    let Held::Waiting(wait) = &mut self.held else {
 +      return Poll::Pending;

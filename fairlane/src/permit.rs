@@ -331,22 +331,33 @@ impl<T, L: Lane, Y: Policy<L>> Unit<T, L, Y> {
     }
   }
 
-  /// Room now, or why not: `try_reserve`'s take, the lane's own. It joins no line.
+  /// Room now, holding `shared`, a handle on the channel; or why not, with `shared` back:
+  /// `try_reserve`'s take, the lane's own. It joins no line.
   pub(crate) fn try_take(
-    sender: &Sender<T, L, Y>,
+    shared: Arc<Shared<T, L, Y>>,
     index: usize,
     lane: L,
-  ) -> Result<Self, TryReserveError> {
-    sender.shared().lane_at(index).try_reserve()?;
-    Ok(Self::granted(sender.shared_arc().clone(), index, lane))
+  ) -> Result<Self, (TryReserveError, Arc<Shared<T, L, Y>>)> {
+    match shared.lane_at(index).try_reserve() {
+      Ok(()) => Ok(Self::granted(shared, index, lane)),
+      Err(refused) => Err((refused, shared)),
+    }
   }
 
-  /// Commits `item` through a [`Permit`] over the unit. The unit is consumed first: the commit
-  /// owns it from then on, and gives it back itself where it refuses or where a `stamp` unwinds.
-  pub(crate) fn send(mut self, item: T) -> Result<(), SendError<T>> {
+  /// Commits `item` through a [`Permit`] over the unit, and hands the unit's handle back beside
+  /// the verdict, for a sink's next item. The unit is consumed first: the commit owns it from then
+  /// on, and gives it back itself where it refuses or where a `stamp` unwinds, and the handle goes
+  /// with such an unwind.
+  pub(crate) fn send(
+    mut self,
+    item: T,
+  ) -> (Result<(), SendError<T>>, Option<Arc<Shared<T, L, Y>>>) {
     match self.shared.take() {
-      Some(shared) => Permit::new(&shared, self.index, self.lane).send(item),
-      None => Err(SendError(item)),
+      Some(shared) => {
+        let sent = Permit::new(&shared, self.index, self.lane).send(item);
+        (sent, Some(shared))
+      }
+      None => (Err(SendError(item)), None),
     }
   }
 }
