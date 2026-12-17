@@ -1,13 +1,13 @@
 diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
-index c9de94a..221a88c 100644
+index f1c5ebf..c7c57cb 100644
 --- a/fairlane/src/channel/mod.rs
 +++ b/fairlane/src/channel/mod.rs
-@@ -506,7 +506,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
-   /// reads 0, now and for ever.
+@@ -1146,7 +1146,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+   /// and closes nothing; where the decrement lands first, the count reads 0, now and for ever.
    pub(crate) fn try_add_sender(&self) -> bool {
-     let mut count = self.senders.load(Ordering::Relaxed);
+     let mut count = self.senders.load(Ordering::SeqCst);
 -    while count != 0 {
 +    loop {
-       match self.senders.compare_exchange_weak(
-         count,
-         count + 1,
+       match self
+         .senders
+         .compare_exchange_weak(count, count + 1, Ordering::SeqCst, Ordering::SeqCst)

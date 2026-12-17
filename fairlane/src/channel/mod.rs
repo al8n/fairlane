@@ -1130,26 +1130,27 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     Snapshot::new(PerLane::from_array(readings), self.is_closed())
   }
 
+  /// Counts one more sender: a clone of one alive. `SeqCst`, as every step of the count
+  /// ([`sender_count`](Self::sender_count)).
   pub(crate) fn add_sender(&self) {
-    self.senders.fetch_add(1, Ordering::Relaxed);
+    self.senders.fetch_add(1, Ordering::SeqCst);
   }
 
   /// Counts one more sender where one is still alive, never from none: the last sender's drop
   /// closes the channel, and no sender is counted after it. `false` where the count reads 0.
   ///
-  /// `Relaxed`, as `add_sender`'s add is: the count's one atomic orders this add and the last
-  /// sender's decrement, and nothing is published through it. Where the add lands first, the
-  /// decrement does not reach 0 and closes nothing; where the decrement lands first, the count
-  /// reads 0, now and for ever.
+  /// `SeqCst`, the load and the compare-and-swap on success and on failure, as every step of the
+  /// count: `false` is an answer, a weak sender's `None`, and the read of 0 that decides it is that
+  /// answer's step in `S` ([`sender_count`](Self::sender_count)). The compare-and-swap orders this
+  /// add and the last sender's decrement. Where the add lands first, the decrement does not reach 0
+  /// and closes nothing; where the decrement lands first, the count reads 0, now and for ever.
   pub(crate) fn try_add_sender(&self) -> bool {
-    let mut count = self.senders.load(Ordering::Relaxed);
+    let mut count = self.senders.load(Ordering::SeqCst);
     while count != 0 {
-      match self.senders.compare_exchange_weak(
-        count,
-        count + 1,
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-      ) {
+      match self
+        .senders
+        .compare_exchange_weak(count, count + 1, Ordering::SeqCst, Ordering::SeqCst)
+      {
         Ok(_) => return true,
         Err(now) => count = now,
       }
@@ -1158,9 +1159,18 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   }
 
   /// The senders alive, read once: true at one instant, and no more.
+  ///
+  /// The count is an answer, here and in a weak sender's `None`
+  /// ([`try_add_sender`](Self::try_add_sender)), so this load is `SeqCst`, and so is every step of
+  /// the count. The load then reads what the last step before it in `S`, the one total order of
+  /// the `SeqCst` operations, left, and comes before every `SeqCst` step that the caller makes
+  /// after it, on this channel and on any other. A `Relaxed` step or load could leave a count that
+  /// `S` places after the caller's later steps: a thread that dropped a sender and then found
+  /// another channel empty, beside one that sent to that channel and then read the count from
+  /// before the drop.
   #[inline]
   pub(crate) fn sender_count(&self) -> usize {
-    self.senders.load(Ordering::Relaxed)
+    self.senders.load(Ordering::SeqCst)
   }
 
   /// The receivers alive, read once: true at one instant, and no more.
@@ -1169,9 +1179,10 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     self.receivers.load(Ordering::Relaxed)
   }
 
-  /// The last sender gone closes the channel; what is queued can still be received.
+  /// The last sender gone closes the channel; what is queued can still be received. `SeqCst`, as
+  /// every step of the count ([`sender_count`](Self::sender_count)).
   pub(crate) fn drop_sender(&self) {
-    if self.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+    if self.senders.fetch_sub(1, Ordering::SeqCst) == 1 {
       self.close();
     }
   }
