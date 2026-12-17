@@ -894,3 +894,193 @@ fn a_receive_inside_a_thread_locals_destructor_uses_no_pool() {
     "the receive in the destructor did not sleep"
   );
 }
+
+/// What the wakers of the reserves in the law of a lane granted again share with the test.
+#[derive(Default)]
+struct Relay {
+  /// Set by the hook: the second receive may take its items.
+  go: AtomicBool,
+  /// Set by the waker of the second receive's first grant: that receive's pass has run.
+  passed: AtomicBool,
+  /// Set by the test: that waker may return, and the second receive go on to its dispatch.
+  release: AtomicBool,
+  /// Lane B's second reserve was woken.
+  second_of_b: AtomicBool,
+  /// Wakes of the reserves whose wakes the second receive's pass left owed.
+  late: AtomicUsize,
+}
+
+/// A reserve's part in the law of a lane granted again.
+#[derive(Clone, Copy)]
+enum Part {
+  /// Nothing, when woken.
+  Plain,
+  /// The first wake of the first receive's dispatch: it starts the second receive, and returns
+  /// once that receive's pass has run, or after 5 seconds.
+  Hook,
+  /// The second receive's first grant: it says that the pass has run, and returns once the test
+  /// lets it go, or after 5 seconds.
+  Pause,
+  /// A grant of the second receive whose wake its pass left owed.
+  Late,
+  /// Lane B's second reserve, whose wake the first receive's pass left owed.
+  SecondOfB,
+}
+
+/// A reserve's waker, which plays the reserve's part over the relay.
+struct Plays {
+  part: Part,
+  relay: StdArc<Relay>,
+}
+
+impl std::task::Wake for Plays {
+  fn wake(self: StdArc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &StdArc<Self>) {
+    let relay = &self.relay;
+    match self.part {
+      Part::Plain => {}
+      Part::Hook => {
+        relay.go.store(true, Ordering::SeqCst);
+        waits_for(&relay.passed);
+      }
+      Part::Pause => {
+        relay.passed.store(true, Ordering::SeqCst);
+        waits_for(&relay.release);
+      }
+      Part::Late => {
+        relay.late.fetch_add(1, Ordering::SeqCst);
+      }
+      Part::SecondOfB => relay.second_of_b.store(true, Ordering::SeqCst),
+    }
+  }
+}
+
+/// Waits, for 5 seconds at most, until `flag` is set; and answers whether it was.
+fn waits_for(flag: &AtomicBool) -> bool {
+  use std::time::{Duration, Instant};
+
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while !flag.load(Ordering::SeqCst) && Instant::now() < deadline {
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  flag.load(Ordering::SeqCst)
+}
+
+/// A receive's dispatch of a lane's owed wakes ends at those it found owed: a later pass that
+/// leaves wakes owed in that lane delivers them itself, and holds back no grant that the receive
+/// made in another lane.
+///
+/// Lanes A and B are full, A of 66 items and B of two, with 66 reserves in A's line and two in
+/// B's. A first receive takes B's two items, by the policy, and 33 of A's: its passes grant 33
+/// reserves of A and both of B, and leave the wakes of 32 of A's owed, a full chunk, and one of
+/// B's. It dispatches A's line first. The first wake it delivers there is a hook's, which has a
+/// second receive, on a thread of its own, take A's other 33 items: that receive's pass grants the
+/// other 33 reserves of A, and leaves 32 more wakes owed in A's line, and the receive then pauses in
+/// the waker of its first grant, before its own dispatch. The first receive takes no more of A's
+/// line than it found owed there, and wakes B's second reserve before it returns. The test then
+/// lets the second receive go on, and it delivers the wakes that its own pass left.
+///
+/// On real threads, under bounds: the hook waits 5 seconds at most for the second receive's pass,
+/// and the paused waker as long for the test.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_later_pass_in_one_lane_holds_back_no_grant_in_another() {
+  // The reserves that one pass grants: the first, whose waker the pass takes out, and a full chunk
+  // of owed wakes after it.
+  const GRANTED: usize = crate::waiters::CHUNK + 1;
+
+  let options = Options::from_fn(|lane| {
+    LaneOptions::new(cap(match lane {
+      Three::A => 2 * GRANTED,
+      Three::B => 2,
+      Three::C => 1,
+    }))
+  });
+  let (tx, rx) = channel_with::<u32, Three, _>(options, Peeks).unwrap();
+  for item in 0..2 * GRANTED {
+    tx.try_send(Three::A, item as u32).unwrap();
+  }
+  for item in 0..2 {
+    tx.try_send(Three::B, item).unwrap();
+  }
+  let relay = StdArc::new(Relay::default());
+  let plays = |part| {
+    core::task::Waker::from(StdArc::new(Plays {
+      part,
+      relay: relay.clone(),
+    }))
+  };
+  // A's line, oldest first: the first receive grants places 0 to 32, and the second 33 to 65.
+  let mut waiting: Vec<_> = (0..2 * GRANTED)
+    .map(|place| {
+      let part = match place {
+        1 => Part::Hook,
+        GRANTED => Part::Pause,
+        place if place > GRANTED => Part::Late,
+        _ => Part::Plain,
+      };
+      (Three::A, plays(part))
+    })
+    .chain([
+      (Three::B, plays(Part::Plain)),
+      (Three::B, plays(Part::SecondOfB)),
+    ])
+    .map(|(lane, waker)| {
+      let mut reserve = tx.reserve(lane);
+      assert!(
+        poll_with(&mut reserve, &waker).is_pending(),
+        "the lane is full"
+      );
+      (waker, reserve)
+    })
+    .collect();
+
+  let (first, second, at_return) = std::thread::scope(|scope| {
+    let second = scope.spawn(|| {
+      let mut batch = Vec::new();
+      waits_for(&relay.go)
+        .then(|| rx.try_recv_many(&mut batch, Quota::up_to(GRANTED).lanes(Three::A..=Three::A)))
+    });
+    let mut batch = Vec::new();
+    let first = rx.try_recv_many(&mut batch, GRANTED + 2);
+    let at_return = (
+      relay.second_of_b.load(Ordering::SeqCst),
+      relay.late.load(Ordering::SeqCst),
+    );
+    relay.release.store(true, Ordering::SeqCst);
+    (first, second.join().unwrap(), at_return)
+  });
+  assert_eq!(
+    first,
+    Ok(GRANTED + 2),
+    "the first receive took B's two items and 33 of A's"
+  );
+  assert_eq!(
+    second,
+    Some(Ok(GRANTED)),
+    "the hook started the second receive, which took A's other items"
+  );
+  let (second_of_b, late) = at_return;
+  assert!(
+    second_of_b,
+    "lane B's granted reserve was not woken by the time the first receive returned"
+  );
+  assert_eq!(
+    late, 0,
+    "the first receive took the wakes that a later pass left owed in lane A, ahead of lane B's grant"
+  );
+  assert_eq!(
+    relay.late.load(Ordering::SeqCst),
+    GRANTED - 1,
+    "a wake that the later pass left owed was delivered by nobody"
+  );
+  for (waker, reserve) in &mut waiting {
+    assert!(
+      matches!(poll_with(reserve, waker), Poll::Ready(Ok(_))),
+      "a reserve in line was not granted"
+    );
+  }
+}

@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index 74d4e14..1a04f6a 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -746,7 +746,7 @@ impl Reserves {
+       &self.line,
+       Some(Event::ReserveLineLock),
+       || grants.sealed().is_some(),
+-      Reach::Seen,
++      Reach::All,
+       each,
+     );
+   }

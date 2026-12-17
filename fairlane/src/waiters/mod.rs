@@ -30,7 +30,7 @@ use crate::{
 const NIL: usize = usize::MAX;
 
 /// How many owed wakers [`dispatch`] takes out under the lock at a time.
-const CHUNK: usize = 32;
+pub(crate) const CHUNK: usize = 32;
 
 /// Where a waiter is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,17 +77,19 @@ enum Slot<X> {
   Taken(Entry<X>),
 }
 
-/// The ends of a list through the places.
+/// The ends of a list through the places, and how many places it holds.
 #[derive(Clone, Copy)]
 struct List {
   head: usize,
   tail: usize,
+  len: usize,
 }
 
 impl List {
   const EMPTY: Self = Self {
     head: NIL,
     tail: NIL,
+    len: 0,
   };
 }
 
@@ -130,6 +132,12 @@ impl<X> Waiters<X> {
   #[inline]
   pub(crate) fn queued(&self) -> usize {
     self.queued
+  }
+
+  /// Places on the owed list: their wakes are owed, and not yet taken out.
+  #[inline]
+  pub(crate) fn owed(&self) -> usize {
+    self.owed.len
   }
 
   /// The places the vector holds room for, taken or not.
@@ -317,6 +325,7 @@ impl<X> Waiters<X> {
         }
       }
       self.owed.tail = line.tail;
+      self.owed.len += line.len;
     }
     self.queued = 0;
   }
@@ -421,7 +430,9 @@ impl<X> Waiters<X> {
       NIL => self.list(which).head = index,
       tail => self.entry_at_mut(tail).next = index,
     }
-    self.list(which).tail = index;
+    let list = self.list(which);
+    list.tail = index;
+    list.len += 1;
   }
 
   /// Takes the place at `index` out of a list.
@@ -438,6 +449,7 @@ impl<X> Waiters<X> {
       NIL => self.list(which).tail = prev,
       next => self.entry_at_mut(next).prev = prev,
     }
+    self.list(which).len -= 1;
     let entry = self.entry_at_mut(index);
     entry.prev = NIL;
     entry.next = NIL;
@@ -475,10 +487,29 @@ impl<X> Waiters<X> {
 }
 
 /// Wakes every waker left owed in `line`, [`CHUNK`] at a time: [`drain_owed`], with `counted` as
-/// there and no stop, each waker woken under `wakes`'s catch. Fairlane allocates nothing here, so
-/// no allocation of its own stands between the notices' state changes and their wakes.
+/// there, no stop and [`Reach::All`], each waker woken under `wakes`'s catch. Fairlane allocates
+/// nothing here, so no allocation of its own stands between the notices' state changes and their
+/// wakes.
 pub(crate) fn dispatch<X>(line: &Mutex<Waiters<X>>, counted: Option<Event>, wakes: &mut Wakes) {
-  drain_owed(line, counted, || false, |waker| wakes.wake(Some(waker)));
+  drain_owed(
+    line,
+    counted,
+    || false,
+    Reach::All,
+    |waker| wakes.wake(Some(waker)),
+  );
+}
+
+/// How many places of a line's owed list one drain takes out at most.
+#[derive(Clone, Copy)]
+pub(crate) enum Reach {
+  /// Every one, to the end of the list, with those that other calls leave owed while the drain
+  /// runs: [`dispatch`]'s, the delivery of a call that closed the line.
+  All,
+  /// Those that the drain's first look finds owed, and no more: a place left owed after that look
+  /// is for the call that left it to take out. So the drain ends however many places other calls
+  /// go on leaving, and a caller that drains so takes out, itself, every place it leaves owed.
+  Seen,
 }
 
 /// Takes out the wakers left owed in `line`, [`CHUNK`] at a time: each chunk is taken out under
@@ -490,6 +521,11 @@ pub(crate) fn dispatch<X>(line: &Mutex<Waiters<X>>, counted: Option<Event>, wake
 /// ends there with nothing more taken, and every waker still owed stays in its place, for another
 /// call to take. [`dispatch`] never stops.
 ///
+/// `reach` bounds the drain. With [`Reach::Seen`], its first look, made under the lock that takes
+/// its first chunk, counts the places owed, and the drain takes no more than that count: each
+/// chunk asks for no more than is left of it. Under either reach, a chunk short of a full one ends
+/// the drain: the list was empty, or the count is spent.
+///
 /// `counted` is the event that each taking of `line`'s lock counts, as every other taking of that
 /// lock does; `None` for a lock that counts none. The last taking counts too, even one that finds
 /// nothing, or that stops.
@@ -497,8 +533,11 @@ pub(crate) fn drain_owed<X>(
   line: &Mutex<Waiters<X>>,
   counted: Option<Event>,
   stop: impl Fn() -> bool,
+  reach: Reach,
   mut each: impl FnMut(Waker),
 ) {
+  // With `Reach::Seen`, what is left of the count that the first look made.
+  let mut left = None;
   loop {
     let mut chunk: [Option<Waker>; CHUNK] = [const { None }; CHUNK];
     if let Some(event) = counted {
@@ -509,13 +548,23 @@ pub(crate) fn drain_owed<X>(
       if stop() {
         return;
       }
-      waiters.take_owed(&mut chunk)
+      let asked = match reach {
+        Reach::All => CHUNK,
+        Reach::Seen => (*left.get_or_insert_with(|| waiters.owed())).min(CHUNK),
+      };
+      waiters.take_owed(&mut chunk[..asked])
     };
     for waker in chunk[..taken].iter_mut().filter_map(Option::take) {
       each(waker);
     }
     if taken < CHUNK {
       return;
+    }
+    if let Some(left) = &mut left {
+      *left -= taken;
+      if *left == 0 {
+        return;
+      }
     }
   }
 }

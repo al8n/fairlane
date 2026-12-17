@@ -375,3 +375,98 @@ fn a_waiter_that_leaves_with_no_wake_owed_frees_its_place() {
   assert_eq!(waiters.slots.len(), 2, "both places were freed");
   let _ = waiters.remove(third);
 }
+
+/// The count of the owed list follows the list: a notice that leaves its wake owed adds its place,
+/// a notice to all and a close add the line, a holder that collects first takes its place off, a
+/// holder that leaves while its wake is owed leaves the place counted, and each waker taken out
+/// takes its place off.
+#[test]
+fn the_owed_count_follows_the_owed_list() {
+  let tasks = Tasks::new(5);
+  let mut waiters = Waiters::new();
+  let mut keys: Vec<Option<Key>> = (0..4)
+    .map(|task| Some(insert(&mut waiters, tasks.waker(task))))
+    .collect();
+  assert_eq!(waiters.owed(), 0);
+  assert!(waiters.notify_oldest_owed());
+  assert_eq!(waiters.owed(), 1, "a notice that leaves its wake owed");
+  let _ = waiters.remove(keys[1].take().unwrap());
+  assert_eq!(waiters.owed(), 1, "a place that leaves the line");
+  waiters.notify_all();
+  assert_eq!(waiters.owed(), 3, "a notice to all");
+  let _ = waiters.remove(keys[0].take().unwrap());
+  assert_eq!(waiters.owed(), 2, "a holder that collects first");
+  assert!(waiters.leave(keys[2].take().unwrap()).is_none());
+  assert_eq!(
+    waiters.owed(),
+    2,
+    "a holder that leaves while its wake is owed"
+  );
+  let mut chunk: [Option<Waker>; 1] = [None];
+  assert_eq!(waiters.take_owed(&mut chunk), 1);
+  assert_eq!(tasks.which(chunk[0].as_ref().unwrap()), 2);
+  assert_eq!(waiters.owed(), 1, "a waker taken out");
+  let fifth = insert(&mut waiters, tasks.waker(4));
+  assert_eq!(
+    waiters.close_all(),
+    1,
+    "the owed notice is a grant to settle"
+  );
+  assert_eq!(waiters.owed(), 2, "a close");
+  assert_eq!(tasks.owed(&mut waiters), [3, 4]);
+  assert_eq!(waiters.owed(), 0);
+  for key in keys.into_iter().flatten().chain([fifth]) {
+    assert!(matches!(waiters.remove(key), (State::Closed, None)));
+  }
+}
+
+/// A drain that reaches what it saw takes the places that its first look found owed, over as many
+/// chunks as they fill, and none left owed after that look: those stay owed, for the call that left
+/// them. Here `each` leaves a chunk more places owed when it is handed the first waker, as a later
+/// pass would; a drain that reaches all takes them too.
+#[test]
+fn a_drain_that_reaches_what_it_saw_takes_no_place_left_owed_after_its_look() {
+  for (reach, reached) in [(Reach::Seen, CHUNK + 1), (Reach::All, 2 * CHUNK + 1)] {
+    let tasks = Tasks::new(2 * CHUNK + 1);
+    let line = Mutex::new(Waiters::new());
+    let mut keys: Vec<Key> = (0..=CHUNK)
+      .map(|task| insert(&mut lock(&line), tasks.waker(task)))
+      .collect();
+    lock(&line).notify_all();
+    let mut woken = Vec::new();
+    drain_owed(
+      &line,
+      None,
+      || false,
+      reach,
+      |waker| {
+        if woken.is_empty() {
+          let mut waiters = lock(&line);
+          for task in CHUNK + 1..2 * CHUNK + 1 {
+            keys.push(insert(&mut waiters, tasks.waker(task)));
+          }
+          waiters.notify_all();
+        }
+        woken.push(tasks.which(&waker));
+      },
+    );
+    assert_eq!(
+      woken,
+      (0..reached).collect::<Vec<_>>(),
+      "the drain took the places owed, oldest first, up to its reach"
+    );
+    let mut waiters = lock(&line);
+    assert_eq!(
+      waiters.owed(),
+      2 * CHUNK + 1 - reached,
+      "the places left owed after the first look stay owed"
+    );
+    assert_eq!(
+      tasks.owed(&mut waiters),
+      (reached..2 * CHUNK + 1).collect::<Vec<_>>()
+    );
+    for key in keys {
+      assert!(matches!(waiters.remove(key), (State::Notified, None)));
+    }
+  }
+}

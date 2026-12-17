@@ -218,3 +218,4 @@ the-door-spins-on-after-a-refusal-by-the-count.patch channel::tests::limit::a_bl
 a-place-alone-in-line-spins-on-its-flag.patch reserves::tests::a_join_says_whether_it_stands_behind_another_place
 a-committed-unit-keeps-its-handle.patch sink::tests::a_lane_sink_moves_no_count_between_items
 a-timed-park-uses-the-time-read-before-its-spin.patch channel::tests::limit::a_deadline_that_passes_in_the_flags_spin_ends_the_wait_blocking
+an-open-dispatch-takes-what-later-passes-add.patch channel::tests::lanes::a_later_pass_in_one_lane_holds_back_no_grant_in_another

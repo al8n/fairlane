@@ -67,7 +67,8 @@
 //! - **Who delivers a wake left owed.** A pass that grants more than one reserve leaves the wake
 //!   of each after the first owed in its place, and a close leaves owed the wake of every place it
 //!   closes. Before the seal the line holds the passes' wakes alone, and a call whose pass left
-//!   some takes out what it finds owed. From the seal on, every wake owed in the line is the
+//!   some takes out what its first look finds owed, and no more: a wake left after that look is
+//!   taken out by the call that left it. From the seal on, every wake owed in the line is the
 //!   sealing call's. No pass grants after the seal and no join puts a place in, so nothing more is
 //!   left owed; and a call that did not seal reads the seal under the lock before each chunk it
 //!   takes, and stops there; nor does a reserve take one out, since it leaves its place once the
@@ -93,7 +94,7 @@ use crate::{
   grants::{Grants, Refusal, SEALED, Sealed, WAITING},
   reentry,
   sync::{AtomicUsize, Mutex, Ordering, lock, pair_fence},
-  waiters::{self, Key, State, Waiters},
+  waiters::{self, Key, Reach, State, Waiters},
   wake::{Spare, Wakes},
 };
 
@@ -729,11 +730,23 @@ impl Reserves {
   /// A seal takes this lock, and leaves its close's wakes owed in that hold. So a chunk taken in an
   /// earlier hold holds none of them, and none is taken in a later one: a call that did not seal
   /// delivers the wakes of grants alone, and the sealing call every wake its close leaves owed.
+  ///
+  /// **It takes out no more wakes than its first look finds owed** ([`Reach::Seen`]). Each wake
+  /// that a pass leaves owed is its caller's to deliver, and that caller comes here after its
+  /// pass: its first look counts the wake, where the wake is still owed then, neither taken out by
+  /// another call nor taken off by its reserve, polled first. So at every instant the wakes owed
+  /// number no more than what the calls under way here may still take, by their counts, and the
+  /// wakes of passes whose callers have not looked yet. A call ends short of its count only where
+  /// it finds none left, or at the seal, which leaves the rest to the sealing call. So every wake
+  /// is taken out, and no call waits on the grants of others: one that took what later passes
+  /// leave could go on taking one lane's wakes for as long as grants go on there, while a reserve
+  /// that it granted in another lane waited for it.
   pub(crate) fn take_granted(&self, grants: &Grants, each: impl FnMut(Waker)) {
     waiters::drain_owed(
       &self.line,
       Some(Event::ReserveLineLock),
       || grants.sealed().is_some(),
+      Reach::Seen,
       each,
     );
   }

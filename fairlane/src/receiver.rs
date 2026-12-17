@@ -822,8 +822,9 @@ impl<'a, T, L: Lane, Y: Policy<L>> Granted<'a, T, L, Y> {
 
   /// Wakes every first waker kept, then dispatches the line of every lane that owes more, up to the
   /// lane's seal, each under one `Wakes`' catch; the first panic is raised last, unless the thread
-  /// is unwinding. Where nothing was kept it returns at once, and makes no `Wakes`: the receive's
-  /// fast path. It keeps nothing after.
+  /// is unwinding. Each lane's dispatch takes out no more wakes than it finds owed at its first
+  /// look, so grants that go on in one lane hold back no other lane's. Where nothing was kept it
+  /// returns at once, and makes no `Wakes`: the receive's fast path. It keeps nothing after.
   pub(crate) fn run(&mut self) {
     if !mem::take(&mut self.kept) {
       return;
