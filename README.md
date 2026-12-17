@@ -408,9 +408,9 @@ an executor of its own, so all of it runs on the thread of the call that set it 
   broadcast, the channel is every subscriber's, and the broadcast with them. A wake should be
   prompt and only schedule its task, as executors expect. A channel, or a broadcast, runs every
   waker outside its locks, once the state changes the wake stands for are made.
-  - Fairlane's own waker, for its blocking calls, is std's `Thread::unpark`. On some targets
-    (Windows 7's keyed events, the pthread parker) an unpark waits for the parked thread to reach
-    its wait.
+  - Fairlane's own waker, for its blocking calls, sets its wait's flag and then calls std's
+    `Thread::unpark`. On some targets (Windows 7's keyed events, the pthread parker) an unpark
+    waits for the parked thread to reach its wait.
   - That thread needs no channel lock to get there, nor a broadcast's lock: every queue guard is
     let go before it parks, and so is a broadcast's lock. So the unpark can delay the wakes after
     it, but never stop them.
@@ -481,6 +481,7 @@ would hide a bug in the executor or the policy.
 
 | Feature | Default | What it adds |
 | --- | --- | --- |
+| `parking_lot` | yes | `parking_lot`'s locks for the crate's own, which are std's without it. On `wasm32-unknown-unknown` the crate takes std's locks whatever this feature reads: `parking_lot` cannot park a thread there without its own `nightly` feature, so a contended lock would abort the process, while std's lock parks through the wasm atomic wait where std is built with atomics, and without atomics that target runs one thread |
 | `derive` | no | `#[derive(Lane)]` and `#[derive(Routed)]`, each re-exported beside its trait. Identifiers beginning with `__fairlane` are reserved for them, and `#[derive(Routed)]` refuses a type parameter named like the message, and a const parameter named like its lane enum. Each reports, in one pass, a refusal for every word it can read; a refused word may hide the checks that depend on it; they read words in their own attributes alone; and an input that syn cannot parse gets syn's own error. They support editions 2018 and later, and stable Rust's syntax. Their code reaches `core` by its absolute path: a crate that renames `core` in its extern prelude, or shadows a built-in attribute they write (`derive`, `inline`, `doc`, `automatically_derived` or a lint level), is outside their contract. Neither overrides a lint, so a crate's `forbid` holds over their code |
 | `serde` | no | `Serialize` and `Deserialize` for `LaneOptions`, `Options` and `PerLane`: a map keyed by each lane's name, every lane required |
 | `either` | no | `Policy` for `either::Either`: one policy of two, chosen at run time |
@@ -488,7 +489,7 @@ would hide a bug in the executor or the policy.
 | `futures-sink` | no | `Sink` for a sender: `Sender::into_sink`, `Sender::into_routed_sink`, and `fairlane::sink`; and for a broadcast: `Broadcast::into_sink`, `Broadcast::into_routed_sink`, and their sinks in `fairlane::broadcast` |
 | `test-util` | no | `ManualClock`, a clock a test sets |
 
-The crate needs the standard library: it parks threads. It needs 64-bit atomics. Rust 1.85 is the
+The crate needs the standard library: it parks threads. It needs 64-bit atomics. Rust 1.95 is the
 MSRV.
 
 ## Verification

@@ -51,6 +51,48 @@ fn a_take_looks_past_a_cache_that_reads_full() {
   );
 }
 
+/// A blocking door whose cache of the limit reads full watches the pop that frees a share of the
+/// lane past the units out: the grant word's `granted`, less the capacity, plus the share, less
+/// one. The share is an eighth of the capacity, and one where that is less. For capacities 1, 8,
+/// 64 and 1024: on a full lane, where the cache's limit is the word's count; and once a receive's
+/// pass has granted a reserve in line, which adds a unit to the word and leaves the cache behind.
+#[test]
+fn the_edge_watches_the_pop_that_frees_a_share() {
+  for (capacity, share) in [(1_u64, 1_u64), (8, 1), (64, 8), (1024, 128)] {
+    let (tx, rx) = bounded::<u64>(cap(capacity as usize)).unwrap();
+    for item in 0..capacity {
+      tx.try_send(Single, item).unwrap();
+    }
+    let state = tx.shared().lane_at(0);
+    assert_eq!(
+      state.edge(),
+      Some(share - 1),
+      "capacity {capacity}: a full lane's door watched another pop than the one that frees a \
+       share"
+    );
+    let (probe, waker) = Probe::new();
+    let mut waiting = tx.reserve(Single);
+    assert!(
+      poll_with(&mut waiting, &waker).is_pending(),
+      "capacity {capacity}: the lane is full"
+    );
+    assert_eq!(
+      rx.try_recv().unwrap().map(|received| received.into_item()),
+      Some(0)
+    );
+    assert!(
+      probe.take(),
+      "capacity {capacity}: the receive's pass granted the reserve"
+    );
+    assert_eq!(
+      state.edge(),
+      Some(share),
+      "capacity {capacity}: a door watched the pop that frees a share past its cache's limit, \
+       which a grant had left behind the word"
+    );
+  }
+}
+
 /// Capacity 1 with one item queued. A and B reserve; a receive grants A; A's future is dropped
 /// before it collects, and its grant passes on to B, the last in line; B collects and sends; a
 /// receive takes that item. The pass on emptied the line, so `WAITING` is clear: a take succeeds.
@@ -150,6 +192,49 @@ fn a_grant_is_a_take() {
     poll_with(&mut waiting, &waker),
     Poll::Ready(Ok(_))
   ));
+}
+
+/// A single receive of a channel of one lane runs the pass that its item's room owes. Capacity 1,
+/// one item queued, and a reserve in line: `try_recv` takes the item, and the reserve is woken and
+/// holds its unit. Then the same through `recv`, polled once by hand.
+#[test]
+fn a_single_receive_of_one_lane_wakes_the_reserve_it_grants() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 1).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut first = tx.reserve(Single);
+  assert!(
+    poll_with(&mut first, &waker).is_pending(),
+    "the lane is full"
+  );
+  assert!(rx.try_recv().unwrap().is_some());
+  assert!(
+    probe.take(),
+    "a single receive ran no pass: the reserve sleeps beside its item's room"
+  );
+  let Poll::Ready(Ok(permit)) = poll_with(&mut first, &waker) else {
+    panic!("the reserve holds its unit");
+  };
+  permit.send(2).unwrap();
+
+  let mut second = tx.reserve(Single);
+  assert!(
+    poll_with(&mut second, &waker).is_pending(),
+    "the lane is full"
+  );
+  let (_, receiving) = Probe::new();
+  assert!(matches!(
+    poll_with(&mut rx.recv(), &receiving),
+    Poll::Ready(Ok(_))
+  ));
+  assert!(
+    probe.take(),
+    "a single receive ran no pass: the reserve sleeps beside its item's room"
+  );
+  assert!(
+    matches!(poll_with(&mut second, &waker), Poll::Ready(Ok(_))),
+    "the reserve holds its unit"
+  );
 }
 
 /// The default policy, three lanes of capacity 1, an item in B and in C. A receive takes B's, and

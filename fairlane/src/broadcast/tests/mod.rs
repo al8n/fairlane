@@ -30,6 +30,8 @@ use crate::{
 
 mod differential;
 mod doors;
+#[cfg(not(loom))]
+mod paused;
 
 fn cap(n: usize) -> NonZeroUsize {
   NonZeroUsize::new(n).unwrap()
@@ -883,6 +885,83 @@ fn a_subscriber_closed_after_the_grant_departs_at_the_commit() {
     1,
     "the fan-out let go of its sender"
   );
+}
+
+/// A commit that finds many subscribers closed records them all in one hold, and grows no queue
+/// in that hold once it has withdrawn the set's version: a push that grew the departures there
+/// could unwind with the version withdrawn. Each subscriber's room was made when it joined. Nine
+/// subscribers of capacity 1 are granted, and then eight of them close: more than a queue that
+/// grew only at its pushes would hold after its first. The commit answers `Ok`, the survivor
+/// holds the item, and each of the eight is named once.
+#[cfg(not(loom))]
+#[test]
+fn a_commit_that_loses_many_subscribers_grows_no_queue_while_the_version_is_withdrawn() {
+  let (broadcast, subs) = fanout::<u32>(&[1; 9]);
+  let permit = broadcast.try_reserve(Single).unwrap();
+  for sub in &subs[1..] {
+    assert!(sub.rx.close());
+  }
+
+  assert_eq!(permit.send(7), Ok(()));
+  assert_eq!(take(&subs[0]), Some(7));
+  assert_eq!(
+    broadcast.grown_while_withdrawn(),
+    0,
+    "every departure's room was reserved before the version was withdrawn"
+  );
+  let mut named = Vec::new();
+  while let Some(id) = broadcast.take_departed() {
+    named.push(id);
+  }
+  assert_eq!(named.len(), 8, "each departure is named once");
+  assert!(
+    subs[1..].iter().all(|sub| named.contains(&sub.id)),
+    "the eight that closed are the ones named"
+  );
+  assert_eq!(broadcast.subscriber_count(), 1);
+}
+
+/// Two commits that both find one subscriber closed record its departure once. Two permits are
+/// granted in two subscribers, and then one of them closes. The first commit records it, and
+/// the second, whose snapshot still holds it, finds it gone already: it records nothing more,
+/// and grows no queue.
+#[cfg(not(loom))]
+#[test]
+fn two_commits_that_meet_one_closed_subscriber_record_it_once() {
+  let (broadcast, subs) = fanout::<u32>(&[2, 2]);
+  let first = broadcast.try_reserve(Single).unwrap();
+  let second = broadcast.try_reserve(Single).unwrap();
+  assert!(subs[1].rx.close());
+
+  assert_eq!(first.send(1), Ok(()));
+  assert_eq!(second.send(2), Ok(()));
+  assert_eq!((take(&subs[0]), take(&subs[0])), (Some(1), Some(2)));
+  assert_eq!(broadcast.take_departed(), Some(subs[1].id));
+  assert_eq!(broadcast.take_departed(), None, "it is recorded once");
+  assert_eq!(broadcast.grown_while_withdrawn(), 0);
+  assert_eq!(broadcast.subscriber_count(), 1);
+}
+
+/// A join that cannot make room for its subscriber's departure changes nothing, and panics only
+/// once the lock is let go: the set stands as it was, the sender given is let go, and a later
+/// join, with room, is a subscriber.
+#[cfg(not(loom))]
+#[test]
+fn a_join_with_no_room_for_its_departure_changes_nothing() {
+  let (broadcast, _subs) = fanout::<u32>(&[1]);
+  let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+  broadcast.refuse_room(true);
+  let joined = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+    broadcast.subscribe(tx.clone())
+  }));
+  assert!(joined.is_err(), "the join panics");
+  assert!(broadcast.lock_is_free(), "the panic left no lock held");
+  assert_eq!(broadcast.subscriber_count(), 1, "nothing was changed");
+  assert_eq!(tx.sender_count(), 1, "the sender it was given was let go");
+
+  broadcast.refuse_room(false);
+  assert!(broadcast.subscribe(tx).is_ok());
+  assert_eq!(broadcast.subscriber_count(), 2);
 }
 
 /// A commit that shuts a subscriber's lane wakes that lane's waiters. A subscriber of one
@@ -2010,4 +2089,80 @@ fn clones_share_the_subscribers() {
   assert_eq!(broadcast.subscriber_count(), 1);
   assert!(broadcast.unsubscribe(id));
   assert_eq!(other.subscriber_count(), 0);
+}
+
+/// A waker that counts its wakes, and those of its clones.
+struct Counts(AtomicUsize);
+
+impl std::task::Wake for Counts {
+  fn wake(self: StdArc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &StdArc<Self>) {
+    self.0.fetch_add(1, SeqCst);
+  }
+}
+
+/// The first wake of a change's dispatch: it puts `count` places, each with a clone of `later`,
+/// in the list of waiting sends, and notifies them as a later change does before its own dispatch.
+struct Hook {
+  broadcast: Broadcast<u32>,
+  later: core::task::Waker,
+  count: usize,
+}
+
+impl std::task::Wake for Hook {
+  fn wake(self: StdArc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &StdArc<Self>) {
+    let wakers = (0..self.count).map(|_| self.later.clone()).collect();
+    self.broadcast.listen_by_hand(wakers);
+    self.broadcast.notify_by_hand();
+  }
+}
+
+/// A change's dispatch takes out no more wakes than its first look finds owed: the notice of a
+/// later change, left between its chunks, stays owed where no other dispatch took any of those
+/// counted, and keeps the first dispatch going no longer.
+///
+/// A full chunk of places waits in the list of waiting sends, the first of them a hook's. A
+/// `subscribe` notifies them all, and its dispatch takes them out in one chunk. The hook, woken
+/// first, puts another chunk of places in the list and notifies them, as a later change does
+/// before its own dispatch. The `subscribe` returns having woken none of those; that later
+/// change's dispatch, made here by hand, then wakes each of them once.
+#[test]
+fn a_changes_dispatch_takes_no_wake_that_a_later_change_left_owed() {
+  let chunk = super::shared::CHUNK;
+  let broadcast = Broadcast::<u32>::new();
+  let early = StdArc::new(Counts(AtomicUsize::new(0)));
+  let later = StdArc::new(Counts(AtomicUsize::new(0)));
+  let hook = core::task::Waker::from(StdArc::new(Hook {
+    broadcast: broadcast.clone(),
+    later: core::task::Waker::from(later.clone()),
+    count: chunk,
+  }));
+  let mut waiting = vec![hook];
+  waiting.extend((1..chunk).map(|_| core::task::Waker::from(early.clone())));
+  broadcast.listen_by_hand(waiting);
+  let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+  broadcast.subscribe(tx).unwrap();
+  let at_return = later.0.load(SeqCst);
+  assert_eq!(
+    early.0.load(SeqCst),
+    chunk - 1,
+    "the change woke every place it notified"
+  );
+  assert_eq!(
+    at_return, 0,
+    "a change's dispatch took the wakes that a later change left owed"
+  );
+  broadcast.dispatch_by_hand();
+  assert_eq!(
+    later.0.load(SeqCst),
+    chunk,
+    "a wake that the later change left owed was delivered by nobody"
+  );
 }

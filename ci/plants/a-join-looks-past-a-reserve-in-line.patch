@@ -1,12 +1,13 @@
 diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
-index 1bb2e51..6dffb4d 100644
+index 8486d05..b08334b 100644
 --- a/fairlane/src/reserves/mod.rs
 +++ b/fairlane/src/reserves/mod.rs
-@@ -243,9 +243,6 @@ impl Reserves {
-       // Older places are queued, and every unit the counts show free is owed a pass by a call
+@@ -302,10 +302,6 @@ impl Reserves {
        // that has not returned, which grants them in line order. A join that granted them would
-       // hold wakers it has nowhere to run: it waits behind them.
+       // hold wakers it has nowhere to run: it waits behind them, and says so. The bit is read from
+       // this look alone, since only the line's holder sets the flag, and this join holds the line.
 -      if word & WAITING != 0 {
+-        wait.stand_behind();
 -        break Poll::Pending;
 -      }
        // The seal read clear in this hold, so the word cannot read sealed here. Where it does all

@@ -1181,9 +1181,30 @@ fn a_send_with_a_deadline_hands_its_item_back_blocking() {
 /// Blocking: a close that comes with the deadline answers the close. At the look after the
 /// wait joined, the test closes the channel, and the deadline passes at the look after that. The
 /// reserve reads `Closed`, and the receive and the batched receive `Ended`, at the poll after the
-/// close, and none looks again.
+/// close, and none looks again. And where the close comes at the very look that finds the deadline
+/// passed, the first look after a park, the wait stops and polls once more, and the reserve still
+/// reads `Closed`.
 #[test]
 fn a_close_that_comes_with_the_deadline_answers_the_close_blocking() {
+  // On a thread of its own, whose wait takes a fresh parker: a stale wake left in a parker of this
+  // thread's pool would cost a poll, and that poll would move the looks.
+  let answered = std::thread::spawn(|| {
+    let tally = Tally::default();
+    let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+    tx.try_send(Single, 0).unwrap();
+    let close = || {
+      tx.close();
+    };
+    let deadline = Scripted::with(&tally, 3, 3, close);
+    tx.reserve_parked(Single, &deadline).err()
+  })
+  .join()
+  .unwrap();
+  assert_eq!(
+    answered,
+    Some(ReserveTimeoutError::Closed),
+    "a close at the look that found the deadline passed, after a park, lost to the deadline"
+  );
   {
     let tally = Tally::default();
     let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
@@ -1463,5 +1484,212 @@ fn a_blocking_receive_waits_out_its_timeout() {
   assert!(
     began.elapsed() >= timeout,
     "the receive answered `Timeout` before its timeout passed"
+  );
+}
+
+/// Waits, for 5 seconds at most, until `holds` answers true; and answers whether it did.
+#[cfg(not(loom))]
+fn waits_until(holds: impl Fn() -> bool) -> bool {
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while !holds() && Instant::now() < deadline {
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  holds()
+}
+
+/// Blocking: a door whose cache of the limit reads full looks at once where a share of its lane is
+/// free. For capacities 1, 8, 64 and 1024: a full lane, then a share of its items received. The
+/// cache still reads full, and the pop that frees that share has finished: a blocking send takes
+/// with the truth at its first turn and commits, and its thread counted no snooze of its door.
+#[cfg(not(loom))]
+#[test]
+fn a_blocking_door_at_a_full_cache_looks_at_once_where_a_share_is_free() {
+  for (capacity, share) in [(1_u32, 1_u32), (8, 1), (64, 8), (1024, 128)] {
+    let (tx, rx) = bounded::<u32>(cap(capacity as usize)).unwrap();
+    for item in 0..capacity {
+      tx.try_send(Single, item).unwrap();
+    }
+    for item in 0..share {
+      assert_eq!(
+        rx.try_recv().unwrap().map(|received| received.into_item()),
+        Some(item)
+      );
+    }
+    let snoozed = crate::channel::snoozes();
+    assert!(
+      tx.send_blocking(Single, capacity).is_ok(),
+      "capacity {capacity}: the blocking send did not commit"
+    );
+    assert_eq!(
+      crate::channel::snoozes() - snoozed,
+      0,
+      "capacity {capacity}: a door at a full cache waited, though a share of its lane was free"
+    );
+  }
+}
+
+/// Blocking: a door at a full lane waits out its bound for a share of the lane, and then joins. A
+/// full lane with nobody in line; a blocking send runs on a second thread, and the test frees no
+/// room until the snapshot reads one sender waiting: the door waited at its full cache for the pop
+/// that frees a share, took with the truth once its bound was spent, was refused by the count, and
+/// joined. A receive then frees a unit, which a pass grants to the send's place, and the send
+/// returns. The send's thread counted snoozes of its door.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_blocking_door_at_a_full_lane_waits_out_its_bound_and_joins() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 0).unwrap();
+  let sender = tx.clone();
+  let sending = std::thread::spawn(move || {
+    let sent = sender.send_blocking(Single, 1).is_ok();
+    (sent, crate::channel::snoozes())
+  });
+  let joined = waits_until(|| tx.snapshot().senders_waiting(Single) == 1);
+  let received = rx.try_recv().unwrap().map(|received| received.into_item());
+  let (sent, snoozes) = sending.join().unwrap();
+  assert!(joined, "the blocking send did not join the line");
+  assert_eq!(received, Some(0));
+  assert!(sent, "the blocking send did not commit");
+  assert!(
+    snoozes > 0,
+    "a door at a full lane joined without waiting for a share of it"
+  );
+}
+
+/// Blocking: a door behind a line spins before it joins, and on its flag before it parks. A full
+/// lane with one reserve in line, polled by hand; a blocking send runs on a second thread. The test
+/// frees no room until the snapshot reads two senders waiting. Then it receives, which grants the
+/// first reserve, and drops that reserve's permit unsent, which grants the send, and the send
+/// returns. The send's thread counted snoozes of its door, and a spin on its flag: its join read
+/// another place before its own.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_blocking_door_behind_a_line_spins_before_it_joins() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 0).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut first = tx.reserve(Single);
+  assert!(
+    poll_with(&mut first, &waker).is_pending(),
+    "the first reserve joins the line"
+  );
+  let sender = tx.clone();
+  let sending = std::thread::spawn(move || {
+    let sent = sender.send_blocking(Single, 1).is_ok();
+    (sent, crate::channel::snoozes(), crate::park::spins())
+  });
+  let both = waits_until(|| tx.snapshot().senders_waiting(Single) == 2);
+  let received = rx.try_recv().unwrap().map(|received| received.into_item());
+  let granted = probe.take();
+  let polled = poll_with(&mut first, &waker);
+  let collected = matches!(polled, Poll::Ready(Ok(_)));
+  // The first reserve's permit, dropped unsent: its unit is granted to the send's place.
+  drop(polled);
+  let (sent, snoozes, spins) = sending.join().unwrap();
+  assert!(
+    both,
+    "the blocking send did not join behind the first reserve"
+  );
+  assert_eq!(received, Some(0));
+  assert!(
+    granted && collected,
+    "the receive did not grant the first reserve"
+  );
+  assert!(sent, "the blocking send did not commit");
+  assert!(
+    snoozes > 0,
+    "a door refused by a reserve in line did not spin"
+  );
+  assert!(
+    spins > 0,
+    "the send did not spin on its flag: its join read no place before its own"
+  );
+}
+
+/// A deadline with an hour left until this thread begins a spin of a wait on its flag, and passed
+/// from then on: the spin outlasts it, however short the spin.
+#[cfg(not(loom))]
+struct PassesInTheSpin {
+  /// The spins on a flag that this thread had made when the deadline was made.
+  spins: usize,
+}
+
+#[cfg(not(loom))]
+impl PassesInTheSpin {
+  /// A deadline for a wait on this thread.
+  fn new() -> Self {
+    Self {
+      spins: crate::park::spins(),
+    }
+  }
+}
+
+#[cfg(not(loom))]
+impl crate::park::Deadline for PassesInTheSpin {
+  fn left(&self) -> Option<Duration> {
+    (crate::park::spins() == self.spins).then_some(Duration::from_secs(3600))
+  }
+}
+
+/// Blocking: a deadline that passes while a wait spins on its flag ends the wait with the
+/// deadline's answer. A full lane with one reserve in line, polled by hand; a timed reserve runs on
+/// a second thread, under a deadline that has an hour left until the reserve's spin on its flag
+/// begins, and has passed from then on. The reserve joins behind the first and spins, and nobody
+/// wakes it: it answers `Timeout`, and never parks. Only then does a unit come back: the first
+/// reserve leaves, and a receive frees its item's room, which no reserve is left in line to take.
+///
+/// The timed reserve's thread is not joined: a wait parked for the time read before its spin would
+/// sleep for the hour. The test waits for its answer under a bound, frees the unit whether or not
+/// the answer came, and waits again: a wait still parked is granted that unit, and answers with it.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_deadline_that_passes_in_the_flags_spin_ends_the_wait_blocking() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 0).unwrap();
+  let (_, waker) = Probe::new();
+  let mut first = tx.reserve(Single);
+  assert!(
+    poll_with(&mut first, &waker).is_pending(),
+    "the first reserve joins the line"
+  );
+  let sender = tx.clone();
+  let (answers, answer) = std::sync::mpsc::channel();
+  std::thread::spawn(move || {
+    let deadline = PassesInTheSpin::new();
+    let reserved = sender.reserve_parked(Single, &deadline).map(drop);
+    let spins = crate::park::spins() - deadline.spins;
+    let _ = answers.send((reserved, spins, crate::park::parks()));
+  });
+  let bound = Duration::from_secs(5);
+  let early = answer.recv_timeout(bound).ok();
+  // A unit back, after the deadline: the first reserve leaves, and the receive frees its item's
+  // room, which a wait still in line is granted.
+  drop(first);
+  let received = rx.try_recv().unwrap().map(|received| received.into_item());
+  let answered = early.or_else(|| answer.recv_timeout(bound).ok());
+  assert_eq!(received, Some(0));
+  let Some((reserved, spins, parks)) = answered else {
+    panic!("the timed reserve did not answer");
+  };
+  assert_eq!(
+    spins, 1,
+    "the wait did not spin on its flag: its join read no place before its own"
+  );
+  assert_eq!(
+    reserved,
+    Err(ReserveTimeoutError::Timeout),
+    "a timed reserve took a unit granted after its deadline passed in its spin"
+  );
+  assert_eq!(
+    parks, 0,
+    "a timed wait parked after its deadline passed in its spin"
+  );
+  assert_eq!(
+    tx.snapshot().remaining(Single),
+    1,
+    "the unit freed after the deadline went to a wait that gave up"
   );
 }

@@ -1,17 +1,17 @@
 diff --git a/fairlane/src/sink/mod.rs b/fairlane/src/sink/mod.rs
-index 5100d4a..0c88887 100644
+index 1d21e42..1de8b28 100644
 --- a/fairlane/src/sink/mod.rs
 +++ b/fairlane/src/sink/mod.rs
-@@ -254,7 +254,13 @@ impl<G: Commit> LaneCore<G> {
-       Held::Ready(unit) => G::send(unit, item).map_err(|item| G::refused(Some(item))),
+@@ -323,7 +323,13 @@ impl<G: Commit> LaneCore<G> {
+       Held::Ready(unit) => commit::<G>(&mut self.spare, unit, item),
        held => {
          self.held = held;
 -        Err(G::not_ready(item))
 +        let Some(target) = &self.target else {
 +          return Err(G::closed(Some(item)));
 +        };
-+        match target.try_take(self.index, self.lane) {
-+          Ok(unit) => G::send(unit, item).map_err(|item| G::refused(Some(item))),
++        match target.try_take(target.handle(), self.index, self.lane) {
++          Ok(unit) => commit::<G>(&mut self.spare, unit, item),
 +          Err(_) => Err(G::not_ready(item)),
 +        }
        }

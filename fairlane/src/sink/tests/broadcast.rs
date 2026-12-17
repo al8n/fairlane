@@ -5,7 +5,10 @@
 //! closed it.
 
 use core::{cell::Cell, panic::AssertUnwindSafe, sync::atomic::Ordering::SeqCst, task::Poll};
-use std::{panic::catch_unwind, sync::Arc};
+use std::{
+  panic::catch_unwind,
+  sync::{Arc, Mutex},
+};
 
 use super::{Stamping, cap, close, flush, ready, send, three};
 use crate::{
@@ -175,6 +178,51 @@ fn a_dropped_lane_sink_gives_back_what_it_holds() {
       "every unit went back"
     );
   }
+}
+
+/// A lane sink that waits holds what it took. Two subscribers of one unit each, in the broadcast's
+/// order: the first empty, the second full. The sink's `poll_ready` waits. A reserve of the first
+/// subscriber's own sender, polled meanwhile, waits in that subscriber's line, and is not granted
+/// its unit while the sink waits. Once the sink is dropped, the unit goes back, to that reserve.
+///
+/// The law sets a hook to poll the reserve first. The walk of a reserve that never waits runs it,
+/// once, right after it takes a unit in a subscriber: the walk of the broadcast's `try_reserve`,
+/// and of each door that tries before it waits. A lane sink's `poll_ready` takes room only through
+/// its wait, which never reaches the hook, and the reserve is then first polled after it. A lane
+/// sink that took room by that walk before its wait would reach the hook between its take in the
+/// first subscriber and its look at the second, with the reserve in line, and would give it the
+/// unit it took. The law holds whichever poll of the reserve comes first.
+#[cfg(not(loom))]
+#[test]
+fn a_lane_sink_that_waits_holds_what_it_took() {
+  let (broadcast, subs) = two_of(|| bounded::<u32>(cap(1)).unwrap());
+  subs[1].tx.try_send(Single, 0).unwrap();
+  let competitor = Arc::new(Mutex::new(subs[0].tx.reserve_owned(Single)));
+  let (competitor_probe, competitor_waker) = Probe::new();
+  let in_hook = competitor.clone();
+  let hook_waker = competitor_waker.clone();
+  broadcast.after_a_take(move || {
+    assert!(
+      poll_with(&mut *in_hook.lock().unwrap(), &hook_waker).is_pending(),
+      "the reserve waits in the first subscriber's line"
+    );
+  });
+  let mut sink = broadcast.clone().into_sink(Single);
+  let (_, waker) = Probe::new();
+  assert!(ready(&mut sink, &waker).is_pending(), "the sink waits");
+  assert!(
+    poll_with(&mut *competitor.lock().unwrap(), &competitor_waker).is_pending(),
+    "the first subscriber's unit is not granted to the reserve while the sink waits"
+  );
+  drop(sink);
+  assert!(
+    competitor_probe.take(),
+    "the sink's unit in the first subscriber went back, to the reserve"
+  );
+  assert!(matches!(
+    poll_with(&mut *competitor.lock().unwrap(), &competitor_waker),
+    Poll::Ready(Ok(_))
+  ));
 }
 
 /// `start_send` with no room held is refused by name: `NotReady`, with the same item, and nothing

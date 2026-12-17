@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/arrivals.rs b/fairlane/src/arrivals.rs
+index 64ac6da..1d932c7 100644
+--- a/fairlane/src/arrivals.rs
++++ b/fairlane/src/arrivals.rs
+@@ -167,7 +167,6 @@ impl Arrivals {
+       let key = line.insert(waker, receive);
+       self.quiet.waiting.fetch_add(1, Ordering::SeqCst);
+       // The place is published before the lock is let go, and before the receive looks again.
+-      self.publish(&line);
+       key
+     };
+     // The pair's point on this side, under loom: after the store, before the look.

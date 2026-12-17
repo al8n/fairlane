@@ -29,7 +29,8 @@ use std::{
 macro_rules! events {
   ($($(#[$doc:meta])* $variant:ident => $name:literal,)+) => {
     /// An event that the channel counts.
-    // The blocking driver is not built on loom, so its two events have no hook there.
+    // The blocking driver and the doors' spins are not built on loom, so their events have no
+    // hook there.
     #[cfg_attr(loom, allow(dead_code))]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Event {
@@ -47,9 +48,9 @@ macro_rules! events {
 }
 
 events! {
-  /// One call of `Grants::try_take`.
+  /// One call of `Grants::try_take`, or of `Grants::try_take_cached`.
   TakeCalls => "take_calls",
-  /// One compare-and-swap in `Grants::try_take` that lost.
+  /// One compare-and-swap in `Grants::try_take`, or in `Grants::try_take_cached`, that lost.
   TakeCasFail => "take_cas_fail",
   /// One load of a lane's `received` by `Grants::try_take`, whose cache of the lane's limit read
   /// full.
@@ -94,7 +95,8 @@ events! {
   ThreadPark => "thread_park",
   /// One wake of the blocking driver's waker.
   UnparkerWake => "unparker_wake",
-  /// One `Arc` allocated for the identity of a receive.
+  /// One identity allocated for a receive that sleeps on several lanes: its thread's pool held
+  /// none, or its thread's storage was gone. A receive of one lane takes none.
   ReceiveArcAlloc => "receive_arc_alloc",
   /// One acquisition of the choice lock by the take of several lanes.
   ChoiceLock => "choice_lock",
@@ -106,6 +108,22 @@ events! {
   StampSome => "stamp_some",
   /// One read of the policy's stamp as `now`, by the take of several lanes.
   RecvNowStamp => "recv_now_stamp",
+  /// One `Wakes` made: the catch under which a call runs the wakers it lets go. A poll or a drop
+  /// that lets no waker go makes none.
+  WakesMade => "wakes_made",
+  /// One parker made for a wait of the blocking driver: its thread's pool held none, or its
+  /// thread's storage was gone.
+  ParkerAlloc => "parker_alloc",
+  /// One snooze of a blocking door's spin, whose take a reserve in line refused.
+  DoorSpin => "door_spin",
+  /// One wait of the blocking driver that its flag ended while it spun, before any park.
+  FlagWake => "flag_wake",
+  /// One snooze of a blocking door whose cache of its lane's limit read full, while the cell of
+  /// the pop that frees a share of the lane had not read freed.
+  EdgeWait => "edge_wait",
+  /// One wait of a blocking door at a full cache that the watched cell ended before its bound,
+  /// after any number of snoozes, none included: the door then took with the truth.
+  EdgeFreed => "edge_freed",
   /// One item popped ahead by the take of several lanes.
   LookaheadPop => "lookahead_pop",
 }

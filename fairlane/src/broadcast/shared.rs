@@ -21,6 +21,12 @@
 //!   send compares it with the address of its own snapshot, which it keeps alive. No other list
 //!   is at that address meanwhile, and a list that was replaced is never installed again. So the
 //!   two are equal only while the send's snapshot is the present list.
+//! - **A change that takes a subscriber out withdraws the version first,** in its hold: zero,
+//!   which is no list's address, stands there from before any word of the change can be read
+//!   without the lock, the departures' count and the marks, until the new list's version is
+//!   installed at the hold's end. So a send that has read a mark, or anything that followed one,
+//!   never reads its snapshot's version again: it goes back for the present set under the lock,
+//!   where the version is never zero.
 //! - **A send's subscribers are the entries of its snapshot:** a list, which it keeps alive. The
 //!   send reserves in them in the list's order, and holds one unit of its lane in each entry
 //!   before its place in the walk, and none elsewhere. So what it holds lies below the channel it
@@ -61,11 +67,16 @@ use crate::{
 };
 
 /// How many owed wakers a change's dispatch takes out under the lock at a time.
-const CHUNK: usize = 32;
+pub(super) const CHUNK: usize = 32;
 
 /// How many slots a send keeps inline for the subscribers before the last one: a send to one
 /// subscriber more than this allocates nothing for them.
 const SLOTS_INLINE: usize = 4;
+
+/// The set's version while a change that takes a subscriber out is under way, inside its hold:
+/// zero, which is no list's address ([`version_of`]), so that no send's snapshot is the present
+/// list then ([`Subscribers::withdraw`]).
+const WITHDRAWN: usize = 0;
 
 /// The name a subscriber has in the broadcast it joined, answered by
 /// [`subscribe`](Broadcast::subscribe). It is opaque, and no two subscriptions of the process
@@ -78,16 +89,10 @@ pub struct SubscriberId(u64);
 pub(super) fn take_id(counter: &core::sync::atomic::AtomicU64) -> Option<SubscriberId> {
   use core::sync::atomic::Ordering::Relaxed;
 
-  // `fetch_update`'s own loop, written out: Rust deprecates `fetch_update` in favour of
-  // `try_update`, which is newer than the crate's MSRV.
-  let mut seen = counter.load(Relaxed);
-  loop {
-    let next = seen.checked_add(1)?;
-    match counter.compare_exchange_weak(seen, next, Relaxed, Relaxed) {
-      Ok(_) => return Some(SubscriberId(seen)),
-      Err(now) => seen = now,
-    }
-  }
+  counter
+    .try_update(Relaxed, Relaxed, |seen| seen.checked_add(1))
+    .ok()
+    .map(SubscriberId)
 }
 
 /// A fresh id. One counter serves every broadcast of the process, so an id of one broadcast is no
@@ -243,13 +248,33 @@ type List<T, L, Y> = Arc<[Entry<T, L, Y>]>;
 struct Shared<T, L: Lane, Y: Policy<L>> {
   /// The fan-out's one lock.
   subscribers: Mutex<Subscribers<T, L, Y>>,
-  /// The set's version: the address of the present list ([`version_of`]). Moved under the lock
-  /// whenever the list is replaced, and read without it.
+  /// The set's version: the address of the present list ([`version_of`]), or [`WITHDRAWN`] inside
+  /// the hold of a change that takes a subscriber out, from before its first word that a send
+  /// reads without the lock to its install ([`Subscribers::withdraw`]). Moved under the lock only,
+  /// and read without it.
   version: AtomicUsize,
-  /// The present subscribers: `subscriber_count`.
-  count: AtomicUsize,
-  /// The departures nobody has taken yet: `take_departed`'s first read. Moved under the lock.
+  /// The departures nobody has taken yet: `take_departed`'s first read, which answers `None` where
+  /// it reads none. Moved under the lock, in the hold that changes the departures, and `SeqCst` at
+  /// every step ([`take_departed`](Broadcast::take_departed)).
   recorded: AtomicUsize,
+  /// The sends' reconciles so far, each counted as it comes to the lock: how a law that holds the
+  /// lock knows that a send it stands beside has gone back for the present set.
+  #[cfg(all(test, not(loom)))]
+  reconciles: AtomicUsize,
+  /// The pushes into the departures that grew the queue while the set's version was withdrawn,
+  /// each counted before it is made: how a law knows that no hold could have unwound there.
+  #[cfg(all(test, not(loom)))]
+  grown_withdrawn: AtomicUsize,
+  /// Set by a law to stand for a queue that cannot grow: a join then finds no room for its
+  /// subscriber's departure.
+  #[cfg(all(test, not(loom)))]
+  no_room: AtomicBool,
+  /// Set by a law to run once, in the walk of a reserve that never waits, right after it takes a
+  /// unit in a subscriber, with no lock held: how a law stands a reserve of that subscriber's own
+  /// channel in its line while the walk holds the unit
+  /// ([`run_after_a_take`](Self::run_after_a_take)).
+  #[cfg(all(test, not(loom)))]
+  after_a_take: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// What the lock guards.
@@ -269,7 +294,8 @@ struct Subscriber<T, L: Lane, Y: Policy<L>> {
   /// The fan-out's one sender of this channel.
   sender: Sender<T, L, Y>,
   /// False while it is a subscriber. Set once, under the lock, in the hold that makes the list
-  /// without it. A commit reads it without the lock, once, beside its push.
+  /// without it, after that hold has withdrawn the set's version ([`Subscribers::withdraw`]). A
+  /// commit reads it without the lock, once, beside its push.
   left: AtomicBool,
 }
 
@@ -288,6 +314,9 @@ impl<T, L: Lane, Y: Policy<L>> Subscriber<T, L, Y> {
 /// list made while the one it replaces was alive, and installs no list a second time. So the
 /// set's version is equal to the address of a list that someone holds only while that list is
 /// the present one, however many changes come between.
+///
+/// It is never zero: it is the address of the list's entries, inside a live allocation, and no
+/// allocation is at address zero. So [`WITHDRAWN`] is no list's version.
 #[inline]
 fn version_of<T, L: Lane, Y: Policy<L>>(list: &List<T, L, Y>) -> usize {
   Arc::as_ptr(list).cast::<()>().addr()
@@ -311,14 +340,19 @@ fn joined<T, L: Lane, Y: Policy<L>>(
 }
 
 /// `list` without the entries that have left, in the order it had: built by leaving them out.
+///
+/// It is built in room the size of `list`, which never grows, so no size that it asks for can
+/// overflow: a change that has withdrawn the set's version builds it before its install, and
+/// must not unwind in between ([`Subscribers::withdraw`]).
 fn remaining<T, L: Lane, Y: Policy<L>>(list: &[Entry<T, L, Y>]) -> List<T, L, Y> {
-  sync::arc_slice(
+  let mut next = Vec::with_capacity(list.len());
+  next.extend(
     list
       .iter()
       .filter(|entry| !entry.left.load(Ordering::SeqCst))
-      .cloned()
-      .collect(),
-  )
+      .cloned(),
+  );
+  sync::arc_slice(next)
 }
 
 impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
@@ -327,7 +361,9 @@ impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
   /// list, for the caller to drop once the lock is let go.
   ///
   /// `next` is a list made in this hold, with the list it replaces still alive: the version moves
-  /// to a value that no send's snapshot has.
+  /// to a value that no send's snapshot has. Where the change takes a subscriber out, this is the
+  /// version's next move after the hold withdrew it ([`withdraw`](Self::withdraw)), so the lock is
+  /// never let go with [`WITHDRAWN`] in place.
   fn install(&mut self, shared: &Shared<T, L, Y>, next: List<T, L, Y>) -> List<T, L, Y> {
     let old = mem::replace(&mut self.list, next);
     shared
@@ -338,23 +374,104 @@ impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
   }
 
   /// Makes the list without the entries that have left, and installs it: the rest of a leave or a
-  /// departure, in the hold of the lock that marked them. Answers the old list.
+  /// departure, in the hold of the lock that withdrew the version and marked them. Answers the old
+  /// list.
   fn shed(&mut self, shared: &Shared<T, L, Y>) -> List<T, L, Y> {
     let next = remaining(&self.list);
     self.install(shared, next)
   }
 
-  /// Records the departure of `entry`, where it has not left yet: its mark, its id among the
-  /// departures, and the two counts. Answers whether THIS call marked it: many sends may find one
-  /// dead subscriber, and its departure is recorded once. The caller sheds it in the same hold.
+  /// Withdraws the set's version: [`WITHDRAWN`] in its place, which is no send's snapshot. Of the
+  /// steps of a change that takes a subscriber out, it is the first that a send can read without
+  /// the lock: before the departures' count, and before any mark. The install, at the end of the
+  /// same hold, is the version's next move. A method of what the lock guards, so that it runs
+  /// under the lock.
+  ///
+  /// - **Why first.** A send trusts its snapshot while the version is its snapshot's, and reads
+  ///   the version with no lock. Were a mark set first, a commit could read it, pass the
+  ///   subscriber over, and answer; and a send whose snapshot held that subscriber could still
+  ///   read its snapshot's version, before the install. It would answer of a subscriber that had
+  ///   left: `Full` of a lane that was filled only after the commit's answer, or a grant in a
+  ///   lane whose room came only from the unit that the commit gave back.
+  /// - **What it buys.** A read of the version that `S`, the one total order of the `SeqCst`
+  ///   operations, places after a read of a mark, or after any step that followed one through
+  ///   steps on any channel, comes after this store, and reads it or a later one: [`WITHDRAWN`],
+  ///   the new list's address, or a later change's. None is the address of a list that a send
+  ///   has held since before the change: a replaced list is never installed again, and no list
+  ///   takes the address of one that is alive. So that send goes back for the present set.
+  /// - **Nothing between it and the install can unwind.** A hold that let the lock go with
+  ///   [`WITHDRAWN`] in place would leave every send going back for the present set for ever. A
+  ///   mark's push never grows the departures: every subscriber's room there was made when it
+  ///   joined ([`room`](Self::room)). The list without them is built in room the size of the
+  ///   present one ([`remaining`]), so no size that it asks for can overflow. An allocation that
+  ///   fails aborts the process: it does not unwind.
+  /// - **No send waits on it for longer than this hold.** A send that reads [`WITHDRAWN`] takes
+  ///   the present set under the lock, which it gets once this hold ends. Every hold that
+  ///   withdraws the version installs a list before it lets the lock go, and runs no user code
+  ///   and waits for nothing in between, so no holder of the lock finds [`WITHDRAWN`] there.
+  #[inline]
+  fn withdraw(&self, shared: &Shared<T, L, Y>) {
+    shared.version.store(WITHDRAWN, Ordering::SeqCst);
+  }
+
+  /// Makes room in the departures for one more subscriber's departure, beside the room of every
+  /// subscriber in the list and of every departure not taken yet. False where it cannot be made,
+  /// and then nothing is changed. A join makes it before it adds its subscriber.
+  ///
+  /// So the queue always has room for the departure of each subscriber in the list: a departure
+  /// moves one from the list to the queue, and a leave or a take only frees room. A hold that
+  /// marks subscribers, after it has withdrawn the set's version, then pushes with no growth, and
+  /// cannot unwind there ([`withdraw`](Self::withdraw)). Each subscriber it marks is in the list,
+  /// since a mark is made once, and one that has left is never marked.
+  fn room(&mut self, shared: &Shared<T, L, Y>) -> bool {
+    #[cfg(all(test, not(loom)))]
+    if shared.no_room.load(Ordering::SeqCst) {
+      return false;
+    }
+    #[cfg(not(all(test, not(loom))))]
+    let _ = shared;
+    self.departed.try_reserve(self.list.len() + 1).is_ok()
+  }
+
+  /// Takes the subscriber `id` out, where it is one: the version withdrawn, and then its mark. The
+  /// caller sheds it in the same hold, which installs the list without it. Answers whether it was
+  /// a subscriber: where it was none, nothing is changed.
+  fn take_out(&self, shared: &Shared<T, L, Y>, id: SubscriberId) -> bool {
+    let Some(entry) = self.list.iter().find(|entry| entry.id == id) else {
+      return false;
+    };
+    self.withdraw(shared);
+    entry.left.store(true, Ordering::SeqCst);
+    true
+  }
+
+  /// Records the departure of `entry`, where it has not left yet: its id among the departures,
+  /// which only the lock reads; the version withdrawn; their count; and its mark. Answers whether
+  /// THIS call marked it: many sends may find one dead subscriber, and its departure is recorded
+  /// once. The caller sheds it in the same hold, which installs the list without it. Its push
+  /// never grows the departures: the subscriber's room was made when it joined
+  /// ([`room`](Self::room)).
   fn mark(&mut self, shared: &Shared<T, L, Y>, entry: &Subscriber<T, L, Y>) -> bool {
     if entry.left.load(Ordering::SeqCst) {
       return false;
     }
-    entry.left.store(true, Ordering::SeqCst);
+    #[cfg(all(test, not(loom)))]
+    if self.departed.len() == self.departed.capacity()
+      && shared.version.load(Ordering::SeqCst) == WITHDRAWN
+    {
+      shared.grown_withdrawn.fetch_add(1, Ordering::SeqCst);
+    }
     self.departed.push_back(entry.id);
-    shared.recorded.fetch_add(1, Ordering::Relaxed);
-    shared.count.fetch_sub(1, Ordering::Relaxed);
+    self.withdraw(shared);
+    // `SeqCst`, as every step of the count, which answers `take_departed`'s `None`. The count
+    // rises before the mark is set, and the caller sheds the subscriber after both, in the same
+    // hold. A send reads the mark beside its push with no lock, so a send that passes this
+    // subscriber over reads a mark that `S` places after the count's rise: the call that follows
+    // its answer reads the departure counted. Set first, the mark could be read while the count
+    // was still zero, and a `take_departed` after that send answer `None`. The lock keeps these
+    // steps one hold, so the departure is still recorded once.
+    shared.recorded.fetch_add(1, Ordering::SeqCst);
+    entry.left.store(true, Ordering::SeqCst);
     true
   }
 }
@@ -370,8 +487,25 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         waiting: Waiters::new(),
       }),
       version,
-      count: AtomicUsize::new(0),
       recorded: AtomicUsize::new(0),
+      #[cfg(all(test, not(loom)))]
+      reconciles: AtomicUsize::new(0),
+      #[cfg(all(test, not(loom)))]
+      grown_withdrawn: AtomicUsize::new(0),
+      #[cfg(all(test, not(loom)))]
+      no_room: AtomicBool::new(false),
+      #[cfg(all(test, not(loom)))]
+      after_a_take: Mutex::new(None),
+    }
+  }
+
+  /// Runs the law's hook of [`after_a_take`](Self::after_a_take), where one is set. It is taken out
+  /// of its place, and that lock let go, before it runs: it runs once, and with no lock held.
+  #[cfg(all(test, not(loom)))]
+  fn run_after_a_take(&self) {
+    let hook = lock(&self.after_a_take).take();
+    if let Some(hook) = hook {
+      hook();
     }
   }
 
@@ -387,16 +521,41 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
 
   /// Wakes the sends that a change of the set notified, [`CHUNK`] at a time: each chunk is taken
   /// out under the lock, into a buffer on the stack, and woken after it.
+  ///
+  /// **It takes out at most as many wakes as its first look finds owed,** under the lock that
+  /// takes its first chunk, so it ends however many changes follow. A wake it takes may be one
+  /// that a later change notified, since another dispatch may have taken some of those it
+  /// counted: any dispatch may deliver any wake owed in the list, after its own change. No wake is
+  /// left owed with no dispatch to deliver it. Every change notifies the sends that wait under its
+  /// lock, and dispatches right after it, so its first look counts each wake of its notice that is
+  /// still owed then, neither taken out by another dispatch nor taken off by its send, polled
+  /// first. So at every instant the wakes owed number no more than what the dispatches under way
+  /// may still take, by their counts, and the wakes of changes that have not looked yet; a
+  /// dispatch ends short of its count only where it finds none left. And no change waits on the
+  /// others: a dispatch with no count could go on for as long as changes came, and sends waited
+  /// again, while its own caller waited for it.
   fn dispatch(&self, wakes: &mut Wakes) {
+    // What is left of the count that the first look made.
+    let mut left = None;
     loop {
       let mut chunk: [Option<Waker>; CHUNK] = [const { None }; CHUNK];
       counters::hit(Event::BroadcastLock);
-      let taken = lock(&self.subscribers).waiting.take_owed(&mut chunk);
+      let taken = {
+        let mut subscribers = lock(&self.subscribers);
+        let asked = (*left.get_or_insert_with(|| subscribers.waiting.owed())).min(CHUNK);
+        subscribers.waiting.take_owed(&mut chunk[..asked])
+      };
       for waker in chunk.iter_mut().take(taken) {
         wakes.wake(waker.take());
       }
       if taken < CHUNK {
         return;
+      }
+      if let Some(left) = &mut left {
+        *left -= taken;
+        if *left == 0 {
+          return;
+        }
       }
     }
   }
@@ -434,6 +593,12 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   ///
   /// - Where the process has given every subscriber id it has, 2^64 − 1 of them: no id is given
   ///   twice. The panic is raised before anything is changed.
+  /// - Where the broadcast cannot make room to record this subscriber's departure, beside the
+  ///   room of every subscriber and of every departure not taken yet with
+  ///   [`take_departed`](Self::take_departed): its queue's size would overflow, or the memory is
+  ///   not there. Nothing of the broadcast is changed. The panic is raised once the lock is let go,
+  ///   and the sender given is let go first: where it was the last sender of its channel, that
+  ///   channel is closed.
   /// - A send that waits is woken right after the lock of the change that takes its waker from
   ///   the list of waiting sends: this call, or a change that overlaps it on another thread.
   ///   Changes coalesce until the send registers again: a send that waits is woken at least once
@@ -452,7 +617,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     // Taken before the lock: where the ids are spent this panics, and no panic is raised under
     // the lock. An id taken for a channel that is then refused is never used.
     let fresh = next_id();
-    let (answer, old) = {
+    let outcome = {
       counters::hit(Event::BroadcastLock);
       let mut subscribers = lock(&shared.subscribers);
       let present = subscribers
@@ -462,7 +627,10 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
         .map(|entry| entry.id);
       match present {
         // A refusal changes nothing. The sender is handed back once the lock is let go.
-        Some(id) => (Err(AlreadySubscribed::new(id, sender)), None),
+        Some(id) => Ok((Err(AlreadySubscribed::new(id, sender)), None)),
+        // No room for its departure: nothing of the broadcast is changed. The sender is given back
+        // to be let go, and the panic waits for the lock to be let go.
+        None if !subscribers.room(shared) => Err(sender),
         None => {
           let entry = Arc::new(Subscriber {
             id: fresh,
@@ -470,9 +638,15 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
             left: AtomicBool::new(false),
           });
           let next = joined(&subscribers.list, entry);
-          shared.count.fetch_add(1, Ordering::Relaxed);
-          (Ok(fresh), Some(subscribers.install(shared, next)))
+          Ok((Ok(fresh), Some(subscribers.install(shared, next))))
         }
+      }
+    };
+    let (answer, old) = match outcome {
+      Ok(outcome) => outcome,
+      Err(sender) => {
+        drop(sender);
+        panic!("a broadcast has no room for one more subscriber's departure");
       }
     };
     if let Some(old) = old {
@@ -529,11 +703,9 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     let old = {
       counters::hit(Event::BroadcastLock);
       let mut subscribers = lock(&shared.subscribers);
-      let Some(entry) = subscribers.list.iter().find(|entry| entry.id == id) else {
+      if !subscribers.take_out(shared, id) {
         return false;
-      };
-      entry.left.store(true, Ordering::SeqCst);
-      shared.count.fetch_sub(1, Ordering::Relaxed);
+      }
       subscribers.shed(shared)
     };
     shared.changed(old);
@@ -543,12 +715,23 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// The present subscribers, read once: true at one instant during the call, and no more.
   #[inline]
   pub fn subscriber_count(&self) -> usize {
-    self.shared.count.load(Ordering::Relaxed)
+    // The list's own length, read under the fan-out's lock. The count is an answer, and the set it
+    // counts is the list, which a change installs, with the version, in one hold of this lock. So
+    // the reading is the list of one hold, and the lock orders it against every change: a change
+    // whose hold came first happens before every later step of this caller's, and its steps come
+    // before each of the caller's later `SeqCst` steps in `S`, the one total order of the `SeqCst`
+    // operations; a change whose hold comes after this one follows every earlier step of the
+    // caller's. A count in an atomic of its own, beside the list, would be ordered by nothing with
+    // `Relaxed` steps; with `SeqCst` ones it would still be a second word, moved in a step of its
+    // own beside the version's, while the list's own length needs no argument that the two agree.
+    // No door reads the count, so its lock costs no send anything.
+    counters::hit(Event::BroadcastLock);
+    lock(&self.shared.subscribers).list.len()
   }
 
   /// Takes the oldest departure that nobody has taken yet: the id of a subscriber that left
-  /// because a send found its channel closed. `None` where there is none, which one relaxed read
-  /// tells: calling it after every send costs nothing.
+  /// because a send found its channel closed. `None` where there is none, which one load tells,
+  /// with no lock: calling it after every send costs that load.
   ///
   /// The subscriber has left by then, as after an [`unsubscribe`](Self::unsubscribe): a departure
   /// takes it out of the present set. A send that began before the departure, and is not granted
@@ -568,13 +751,29 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// subscriber then leaves the broadcast entirely, though its channel is open.
   pub fn take_departed(&self) -> Option<SubscriberId> {
     let shared = &*self.shared;
-    if shared.recorded.load(Ordering::Relaxed) == 0 {
+    // `SeqCst`, as every step of the count: a `None` is an answer, and this load is its step in
+    // `S`, the one total order of the `SeqCst` operations. It reads the count as the last step
+    // before it in `S` left it. A departure is counted in the hold of the lock that marks its
+    // subscriber, before the mark and before that hold installs the list without it; a send that
+    // reads the version withdrawn, earlier in that hold, takes the lock before it answers. So a
+    // send that met the departure answers after the count's rise, and a call that comes after
+    // that answer in `S`, through a step on any channel, reads the count past zero, and takes the
+    // id under the lock, unless another call took it first. A `Relaxed` load could read the count
+    // from before the departure: a reserve could take out its last subscriber, closed, and answer
+    // `NoSubscribers`, its caller then find another channel empty, and a call that sent to that
+    // channel next read no departure.
+    //
+    // The count decides the `None`, rather than the lock, so that a call where nothing is recorded
+    // takes no lock. Where it reads a departure that another call takes first, the `None` is
+    // decided under the lock, by the queue in that hold.
+    if shared.recorded.load(Ordering::SeqCst) == 0 {
       return None;
     }
     counters::hit(Event::BroadcastLock);
     let mut subscribers = lock(&shared.subscribers);
     let id = subscribers.departed.pop_front()?;
-    shared.recorded.fetch_sub(1, Ordering::Relaxed);
+    // `SeqCst`, as every step of the count.
+    shared.recorded.fetch_sub(1, Ordering::SeqCst);
     Some(id)
   }
 
@@ -664,12 +863,127 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     subscribers.waiting.queued() + subscribers.waiting.notified()
   }
 
-  /// Whether the fan-out's lock is free at this instant.
+  /// Whether the fan-out's lock is free at this instant: a lock that a panic poisoned, and that
+  /// nobody holds, reads free.
   pub(crate) fn lock_is_free(&self) -> bool {
-    !matches!(
-      self.shared.subscribers.try_lock(),
-      Err(std::sync::TryLockError::WouldBlock)
-    )
+    sync::try_lock(&self.shared.subscribers).is_some()
+  }
+
+  /// Puts a place for each of `wakers` in the list of waiting sends, as a send that waits puts
+  /// its own, with no send behind it: its key is let go, and the place stays until the fan-out
+  /// goes.
+  pub(crate) fn listen_by_hand(&self, wakers: Vec<Waker>) {
+    counters::hit(Event::BroadcastLock);
+    let mut subscribers = lock(&self.shared.subscribers);
+    for waker in wakers {
+      subscribers.waiting.make_room();
+      subscribers.waiting.insert(waker, ());
+    }
+  }
+
+  /// Notifies every place in line in the list of waiting sends, as a change does, and dispatches
+  /// nothing: a change whose dispatch has not come yet. The wakes stay owed until a dispatch takes
+  /// them out.
+  pub(crate) fn notify_by_hand(&self) {
+    counters::hit(Event::BroadcastLock);
+    lock(&self.shared.subscribers).waiting.notify_all();
+  }
+
+  /// A change's dispatch, by hand: the wakes owed in the list of waiting sends, woken.
+  pub(crate) fn dispatch_by_hand(&self) {
+    let mut wakes = Wakes::new();
+    self.shared.dispatch(&mut wakes);
+    wakes.finish();
+  }
+
+  /// A departure of the subscriber `id`, by hand, paused inside its hold while `during` runs:
+  /// recorded as a send that finds the subscriber's lane closed records it, and `during` run
+  /// before the list without it is installed. The hold then ends as that send's does, and the
+  /// change's step runs after the lock; a panic out of `during` is raised again after both. How a
+  /// test stands a send beside a departure that has not let the lock go. `None`, with nothing
+  /// run, where `id` is no subscriber.
+  #[cfg(not(loom))]
+  pub(crate) fn depart_by_hand<R>(
+    &self,
+    id: SubscriberId,
+    during: impl FnOnce() -> R,
+  ) -> Option<R> {
+    let shared = &*self.shared;
+    counters::hit(Event::BroadcastLock);
+    let mut subscribers = lock(&shared.subscribers);
+    let entry = subscribers
+      .list
+      .iter()
+      .find(|entry| entry.id == id)
+      .cloned()?;
+    subscribers.mark(shared, &entry);
+    let during = std::panic::catch_unwind(core::panic::AssertUnwindSafe(during));
+    let answer = self.end_by_hand(subscribers, during);
+    // The entry, after the lock.
+    drop(entry);
+    Some(answer)
+  }
+
+  /// An `unsubscribe` of `id`, by hand, paused inside its hold while `during` runs: the subscriber
+  /// taken out as `unsubscribe` takes it, and `during` run before the list without it is
+  /// installed. The rest is [`depart_by_hand`](Self::depart_by_hand)'s.
+  #[cfg(not(loom))]
+  pub(crate) fn unsubscribe_by_hand<R>(
+    &self,
+    id: SubscriberId,
+    during: impl FnOnce() -> R,
+  ) -> Option<R> {
+    let shared = &*self.shared;
+    counters::hit(Event::BroadcastLock);
+    let subscribers = lock(&shared.subscribers);
+    if !subscribers.take_out(shared, id) {
+      return None;
+    }
+    let during = std::panic::catch_unwind(core::panic::AssertUnwindSafe(during));
+    Some(self.end_by_hand(subscribers, during))
+  }
+
+  /// The end of a change by hand, whose hold is `subscribers`: the list without the subscribers
+  /// that left, installed in that hold; the change's step, after the lock; and then what ran
+  /// inside the hold, answered, or its panic raised again.
+  #[cfg(not(loom))]
+  fn end_by_hand<R>(
+    &self,
+    mut subscribers: sync::MutexGuard<'_, Subscribers<T, L, Y>>,
+    during: std::thread::Result<R>,
+  ) -> R {
+    let old = subscribers.shed(&self.shared);
+    drop(subscribers);
+    self.shared.changed(old);
+    match during {
+      Ok(answer) => answer,
+      Err(panic) => std::panic::resume_unwind(panic),
+    }
+  }
+
+  /// The sends' reconciles so far, each counted as it comes to the fan-out's lock.
+  #[cfg(not(loom))]
+  pub(crate) fn reconciles(&self) -> usize {
+    self.shared.reconciles.load(Ordering::SeqCst)
+  }
+
+  /// The pushes into the departures that grew the queue while the set's version was withdrawn.
+  #[cfg(not(loom))]
+  pub(crate) fn grown_while_withdrawn(&self) -> usize {
+    self.shared.grown_withdrawn.load(Ordering::SeqCst)
+  }
+
+  /// Stands for a departures queue that cannot grow, or lets it grow again.
+  #[cfg(not(loom))]
+  pub(crate) fn refuse_room(&self, refused: bool) {
+    self.shared.no_room.store(refused, Ordering::SeqCst);
+  }
+
+  /// Sets `hook` to run once, in this broadcast's next walk of a reserve that never waits, right
+  /// after that walk takes a unit in a subscriber, with no lock held.
+  #[cfg(all(not(loom), feature = "futures-sink"))]
+  pub(crate) fn after_a_take(&self, hook: impl FnOnce() + Send + 'static) {
+    *lock(&self.shared.after_a_take) = Some(Box::new(hook));
   }
 }
 
@@ -763,7 +1077,9 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
     }
   }
 
-  /// Whether the send's snapshot is the list of `version`: false too where it has not begun.
+  /// Whether the send's snapshot is the list of `version`: false too where it has not begun, and
+  /// where `version` is [`WITHDRAWN`], which is no list's. A send that finds it false takes the
+  /// present set under the lock, where the version is a list's.
   #[inline]
   fn taken_at(&self, version: usize) -> bool {
     matches!(&self.snapshot, Some(list) if version_of(list) == version)
@@ -837,7 +1153,10 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
   /// **`Full` is answered only of a channel that was a subscriber when it was read full.** The
   /// lane is read after the version, with no lock: a channel can leave the set in between, and
   /// be filled only then. So the version is read again after the lane, and where it has moved,
-  /// the send takes the new set and walks again.
+  /// the send takes the new set and walks again. A change that takes the channel out withdraws
+  /// the version before its mark can be read ([`Subscribers::withdraw`]): a lane read full after
+  /// anything that the mark let happen, such as a fill that came after a commit passed the
+  /// channel over and answered, is followed by a read of the version that finds it moved.
   fn try_now(&mut self) -> Result<(), TryReserveError> {
     'walk: loop {
       if !self.taken_at(self.shared.version.load(Ordering::SeqCst)) {
@@ -862,6 +1181,9 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
           }
           Err(error::TryReserveError::Closed) => break true,
         }
+        // Only a take comes here, counted in the record already.
+        #[cfg(all(test, not(loom)))]
+        self.shared.run_after_a_take();
       };
       if closed {
         self.reconcile(true);
@@ -873,8 +1195,9 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
 
   /// The grant: the poll's last read of the version. Where it is still the snapshot's, the send's
   /// subscribers are fixed, and the record is a permit: a subscriber that joins later is not one
-  /// of them. A send in the list of waiting sends leaves the list in the hold of the lock that
-  /// reads the version.
+  /// of them, and none of them has left, since a change that takes one out withdraws the version
+  /// before its mark can be read ([`Subscribers::withdraw`]). A send in the list of waiting sends
+  /// leaves the list in the hold of the lock that reads the version.
   fn granted(&mut self) -> bool {
     let Some(list) = &self.snapshot else {
       return false;
@@ -978,6 +1301,8 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
     // one, with the list made without the subscriber; and the present list, whose address is
     // the version in this hold.
     let (present, stored, replaced) = {
+      #[cfg(all(test, not(loom)))]
+      shared.reconciles.fetch_add(1, Ordering::SeqCst);
       counters::hit(Event::BroadcastLock);
       let mut subscribers = lock(&shared.subscribers);
       let stored = match self.listed.take() {

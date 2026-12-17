@@ -1,0 +1,21 @@
+diff --git a/fairlane/src/park/mod.rs b/fairlane/src/park/mod.rs
+index 726aebb..b653da4 100644
+--- a/fairlane/src/park/mod.rs
++++ b/fairlane/src/park/mod.rs
+@@ -266,16 +266,6 @@ mod std_driver {
+       };
+       if spins(future.as_ref().get_ref()) {
+         spin_on(&parker.woken);
+-        // The spin took time, and the time read before it is stale: parked for that, the wait
+-        // could stay in its line past its deadline, and take a grant made after it. So the time
+-        // left is read again. Where the deadline has passed, nothing parks: the future is polled
+-        // once more, and the look after that poll answers `None`.
+-        if let Some((deadline, _)) = timed {
+-          match deadline.left() {
+-            Some(now) => timed = Some((deadline, now)),
+-            None => continue,
+-          }
+-        }
+       }
+       // `SeqCst`, as the wake's store. A wake stored before this swap is taken by it, and the
+       // future is polled again with no park; one stored after it unparks the park below.

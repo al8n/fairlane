@@ -33,9 +33,10 @@
 //!   frees each cell as it reads it. `published` reads the same cells and claims nothing: a hint
 //!   of how many positions a run would take.
 //! - **Orderings.** Every modification of the head and of the tail is a `SeqCst` read-modify-write,
-//!   and every head or tail read that decides "empty" is a `SeqCst` load, head first. So each such
-//!   load reads the last modification before it in the single total order `S`, and the two loads
-//!   of one decision sit in `S` in program order.
+//!   and every head or tail read that decides an answer is a `SeqCst` load: the two of "empty" and
+//!   of "ended", head first, and the one of a push's refusal. So each such load reads the last
+//!   modification before it in the single total order `S`, and the two loads of one decision sit
+//!   in `S` in program order.
 //!
 //!   Head never passes tail at any point of `S`. A pop moves the head past `h` only after it read
 //!   cell `h` published, with `Acquire`, and the push of `h` moved the tail above `h` before the
@@ -55,6 +56,12 @@
 //!   7; a pop moves head to 6; A reads head 6 and answers empty over a ring that held {5}, then
 //!   {5, 6}, then {6}). Neither loom 0.7 nor miri can show that reordering: neither lets a load
 //!   read a write that comes later in its interleaving.
+//!
+//!   A push's first load of the tail, and the tail that its failed compare-and-swap answers, are
+//!   `Relaxed` too, and decide nothing: each names the position to claim, and a stale one costs one
+//!   failed compare-and-swap. Where either reads the tail past `LAST`, the push loads the tail
+//!   again, `SeqCst`, and refuses on what that load reads ([`Ring::push`]). A `Relaxed` read could
+//!   return a mark that `S` places after the caller's own later steps, on this lane or on another.
 //! - **The close** sets the mark with one `fetch_or`. A push's compare-and-swap expects an unmarked
 //!   tail, so no push is committed after the mark; one that loses to it gets its item back. The
 //!   mark is its lane's one close instant, and it asks for proof that the lane's room is sealed
@@ -215,21 +222,26 @@ impl<T, S: Copy> Ring<T, S> {
   /// A ring closed before the push began never calls it: the mark is read first, and a close that
   /// happens before the push is seen by that read, by coherence.
   ///
+  /// A refusal is answered by a `SeqCst` load of the tail, which [`refuse`](Self::refuse) makes.
+  ///
   /// The caller holds room for the item. Without it the push would still be sound, since a ring has
   /// at least two cells, and would wait for a pop to free its cell.
   pub(crate) fn push(&self, item: T, stamp: impl FnOnce() -> S) -> Result<u64, Refused<T>> {
+    // `Relaxed`, as the tail that a failed compare-and-swap below answers: neither decides a
+    // refusal. Each names the position to claim; a tail past `LAST` leads to the refusal, which
+    // loads the tail again before it answers.
     let mut tail = self.tail.load(Ordering::Relaxed);
     // One comparison covers both refusals: a marked tail is above every position.
     if tail > LAST {
-      return Err(Self::refuse(item, tail));
+      return Err(self.refuse(item));
     }
     let stamp = self.stamps.is_some().then(stamp);
     let position = loop {
       if tail > LAST {
-        return Err(Self::refuse(item, tail));
+        return Err(self.refuse(item));
       }
-      // `SeqCst`: a receiver going to sleep counts itself before it reads the tail, and this push
-      // reads that count after it moves the tail. One of the two sees the other.
+      // `SeqCst` on success: a receiver going to sleep counts itself before it reads the tail, and
+      // this push reads that count after it moves the tail. One of the two sees the other.
       match self
         .tail
         .compare_exchange_weak(tail, tail + 1, Ordering::SeqCst, Ordering::Relaxed)
@@ -277,16 +289,38 @@ impl<T, S: Copy> Ring<T, S> {
   /// Whether a push now would take a stamp: the ring keeps stamps, and its positions are open. A
   /// push that comes after an answer of `false` calls no `stamp`: the mark is permanent, and the
   /// push's own read of the tail sees at least as far as this one.
+  ///
+  /// A hint, `Relaxed` as the push's first load: it decides whether a commit reads a stamp, and no
+  /// answer. A refusal is the push's, on its own `SeqCst` load ([`refuse`](Self::refuse)).
   #[inline]
   pub(crate) fn takes_stamp(&self) -> bool {
     self.stamps.is_some() && self.tail.load(Ordering::Relaxed) <= LAST
   }
 
-  /// Why a push that read `tail` claims nothing. A tail at `LAST + 1`, marked or not, has spent
-  /// every position. The push sets no mark: it holds no proof that the lane's room is sealed, so
-  /// its lane closes for it, and every later push finds the positions spent as this one did.
+  /// Why a push that read the tail past `LAST` claims nothing: the answer of one `SeqCst` load of
+  /// the tail, made here. A tail at `LAST + 1`, marked or not, has spent every position. The push
+  /// sets no mark: it holds no proof that the lane's room is sealed, so its lane closes for it, and
+  /// every later push finds the positions spent as this one did.
+  ///
+  /// - **The load is the refusal's step in `S`,** the one total order of the `SeqCst` operations.
+  ///   Every step of the tail is a `SeqCst` read-modify-write, so the step that wrote what the load
+  ///   reads, the mark or the push of the last position, comes before it in `S`; and the load comes
+  ///   before every `SeqCst` step that the caller makes after the refusal, on this lane and on any
+  ///   other. The push's own reads are `Relaxed`, and could return a mark that `S` places after the
+  ///   caller's later steps. With two permits out on a lane that a close marks, one send could then
+  ///   answer "closed" and find a second lane empty, while the other permit's caller had sent to
+  ///   the second lane, and only then committed its permit's item, before the mark.
+  /// - **It answers the refusal that the push's read found.** A later load of the tail returns no
+  ///   older value, and past `LAST` the tail's positions no longer move: no push claims one there,
+  ///   and the mark is all that is ever added.
+  /// - **Only a refusal pays for the load,** rather than every read of the push. The reads on the
+  ///   way to a commit decide no answer: a commit is its compare-and-swap, a `SeqCst`
+  ///   read-modify-write, which reads the tail's last value, and a stale read before it costs one
+  ///   failed compare-and-swap. So the push keeps its `Relaxed` load, and the refusal, which is
+  ///   cold, makes its own.
   #[cold]
-  fn refuse(item: T, tail: u64) -> Refused<T> {
+  fn refuse(&self, item: T) -> Refused<T> {
+    let tail = self.tail.load(Ordering::SeqCst);
     if tail & !MARK > LAST {
       Refused::Exhausted(item)
     } else {
@@ -537,11 +571,15 @@ impl<T, S: Copy> Ring<T, S> {
 
   /// Closed and empty. Once true it stays true: no push is committed after the mark.
   ///
-  /// The head read may be `Relaxed`: once the mark is set the tail no longer moves, and head never
-  /// passes it, so a head read newer than the tail read only confirms the end.
+  /// Both reads are `SeqCst`, head first, as `is_empty`'s. An answer of "ended" is a step in `S`,
+  /// the one total order of the `SeqCst` operations, so a receive that answers it is ordered
+  /// against every other `SeqCst` step, on this lane and on any other. A `Relaxed` head read could
+  /// see a pop that `S` places after the receive's own later steps: the receive would answer
+  /// "ended" for a lane whose last item another call took only after it sent to a lane that the
+  /// same receive then reads empty.
   #[inline]
   pub(crate) fn is_ended(&self) -> bool {
-    let head = self.head.load(Ordering::Relaxed);
+    let head = self.head.load(Ordering::SeqCst);
     let tail = self.tail.load(Ordering::SeqCst);
     tail & MARK != 0 && head >= tail & !MARK
   }
@@ -558,6 +596,22 @@ impl<T, S: Copy> Ring<T, S> {
   #[inline]
   pub(crate) fn received(&self) -> u64 {
     self.head.load(Ordering::SeqCst)
+  }
+
+  /// Whether the pop of `position` has finished: one load of the sequence of its cell, and whether
+  /// it reads `position` plus the ring's cells, or more. The pop of `position` stores that value
+  /// once it has read the cell, after its compare-and-swap moved the head past `position`.
+  ///
+  /// A hint, on which no decision rests. A cell's sequence only rises, so a position a lap or more
+  /// behind reads true, and one not yet committed, or committed and not yet popped, reads false.
+  #[inline]
+  pub(crate) fn freed(&self, position: u64) -> bool {
+    let cell = &self.cells[(position & self.mask) as usize];
+    // `Acquire`, against the `Release` of that pop's store, or of a later store into the cell,
+    // each of which acquired the one before it. Where it reads one, the pop's move of the head
+    // happens before this thread's next steps, so a `SeqCst` load of the head after this one reads
+    // the head past `position`.
+    cell.sequence.load(Ordering::Acquire) > position + self.mask
   }
 
   /// Moves an empty, unshared ring's positions on to `start`, as if `start` items had passed:

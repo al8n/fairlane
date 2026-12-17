@@ -1,15 +1,33 @@
-//! The atomics and cells the crate's concurrent code uses: std's, or loom's under `cfg(loom)`.
-//! Everything that loom must see goes through here.
+//! The atomics, cells and locks the crate's concurrent code uses: std's, or loom's under
+//! `cfg(loom)`, and the locks `parking_lot`'s where its feature is on. Everything that loom must see
+//! goes through here.
+//!
+//! **The lock is chosen once, here,** and no call site names its type or its error: each takes it
+//! through `lock`, and a test door through `try_lock`.
+//!
+//! - Under `cfg(loom)`, loom's.
+//! - With the `parking_lot` feature, `parking_lot`'s, on every target but `wasm32-unknown-unknown`.
+//! - Else std's, tried under a backoff before it is taken.
+//!
+//! **On `wasm32-unknown-unknown` the lock is std's, whatever the feature reads.** `parking_lot`
+//! cannot park a thread there without its own `nightly` feature, and a contended lock would abort
+//! the process. std's lock parks there through the wasm atomic wait, where std is built with
+//! atomics; and without atomics that target runs one thread. The crate's manifest keeps
+//! `parking_lot` out of that target's build, by the same condition.
+//!
+//! **No behaviour differs between the locks.** Every critical section of the crate leaves its state
+//! whole before it can panic, so the state behind a lock that a panic poisoned is sound: std's
+//! poison is read through, and `parking_lot`'s lock has none.
 
 #[cfg(not(loom))]
 pub(crate) use std::sync::{
-  Arc, Mutex, MutexGuard, Weak,
+  Arc, Weak,
   atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 #[cfg(loom)]
 pub(crate) use loom::sync::{
-  Arc, Mutex, MutexGuard,
+  Arc,
   atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -73,22 +91,96 @@ mod weak {
   }
 }
 
-/// Locks `mutex`, reading through a poison: every critical section of the crate leaves its state
-/// whole before it can panic, so the state behind a poisoned lock is sound.
-#[inline]
-pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-  mutex
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
+// The one choice of the lock: the first arm whose condition holds. It names the target that never
+// takes `parking_lot`'s lock once, for both arms; the law after it names that target again, to
+// check the choice.
+cfg_select! {
+  loom => {
+    pub(crate) use loom::sync::{Mutex, MutexGuard};
+
+    /// Locks `mutex`, reading through a poison, as std's lock is read.
+    #[inline]
+    pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+      mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Locks `mutex` where it is free, reading through a poison: `None` only where it is held.
+    #[cfg(test)]
+    pub(crate) fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+      match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+      }
+    }
+  }
+  all(feature = "parking_lot", not(all(target_family = "wasm", target_os = "unknown"))) => {
+    pub(crate) use parking_lot::{Mutex, MutexGuard};
+
+    /// Locks `mutex`. `parking_lot`'s lock spins a little before it parks, and has no poison.
+    #[inline]
+    pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+      mutex.lock()
+    }
+
+    /// Locks `mutex` where it is free: `None` only where it is held.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+      mutex.try_lock()
+    }
+  }
+  _ => {
+    pub(crate) use std::sync::{Mutex, MutexGuard};
+
+    /// Locks `mutex`: tried under a backoff until the backoff is completed, and only then taken.
+    /// A poison is read through, at both.
+    ///
+    /// std's contended path enters the kernel, with two system calls on macOS, where a `try_lock`
+    /// never does. No critical section of the crate runs user code or waits for anyone, so a
+    /// holder is often gone within the backoff.
+    #[inline]
+    pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+      let backoff = crossbeam_utils::Backoff::new();
+      while !backoff.is_completed() {
+        if let Some(guard) = try_lock(mutex) {
+          return guard;
+        }
+        backoff.snooze();
+      }
+      mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Locks `mutex` where it is free, reading through a poison: `None` only where it is held.
+    #[inline]
+    pub(crate) fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+      match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+      }
+    }
+  }
 }
+
+// On `wasm32-unknown-unknown` the lock is std's whatever the feature reads. This compiles only
+// where the choice above names std's `Mutex` on that target, and the cross build of the target
+// checks it.
+#[cfg(all(target_family = "wasm", target_os = "unknown", not(loom)))]
+const _: fn(Mutex<()>) -> std::sync::Mutex<()> = core::convert::identity;
 
 /// The store-buffering pairs of a wait, and nothing else. There are three such pairs.
 ///
-/// - **A receive that waits.** A receiver going to sleep counts itself on a lane (a
-///   read-modify-write of the lane's count) and then reads the lane's tail. A commit moves the tail
-///   (a read-modify-write) and then reads the count. A chain (a receive that took items and left
-///   some) reads the count at the same point as a commit, after it took an item that a commit
-///   published, so it observes every receiver that the commit observed.
+/// - **A receive that waits.** A receive going to sleep publishes its place in the lane's count of
+///   places queued (a store, under the arrivals line's lock) and then reads the lane's tail. A
+///   commit moves the tail (a read-modify-write) and then reads that count. A chain (a receive that
+///   took items and left some) reads the count at the same point as a commit, after it took an
+///   item that a commit published, so it observes every receive that the commit observed; and so
+///   does a notice passed on by a receive that leaves.
 /// - **A reserve that waits,** in two pairs. A reserve joining its lane's line counts its place (a
 ///   read-modify-write of `in_line`) and then reads the lane's grant word and its `received`. A
 ///   receive moves `received` (a read-modify-write of the head, or a store of `taken`) and then
@@ -99,12 +191,12 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// reserve's two, no reserve begins to wait beside a unit that no call in progress still owes it.
 ///
 /// - **In production** this rests on `SeqCst` accesses on both sides: every modification of a
-///   count, of a tail, of a head, of `taken` and of a grant word is `SeqCst`, and both reads are
-///   `SeqCst` loads. Rust's atomics follow C++20's model, whose [atomics.order] puts every
-///   `SeqCst` operation in one total order `S` consistent with each thread's program order, and
-///   lets a `SeqCst` load of an object whose modifications are all `SeqCst` read only the last of
-///   them before it in `S`. Of the two reads, the later in `S` follows the other side's write in
-///   `S`, and so reads it.
+///   count, a store or a read-modify-write, of a tail, of a head, of `taken` and of a grant word is
+///   `SeqCst`, and both reads are `SeqCst` loads. Rust's atomics follow C++20's model, whose
+///   [atomics.order] puts every `SeqCst` operation in one total order `S` consistent with each
+///   thread's program order, and lets a `SeqCst` load of an object whose modifications are all
+///   `SeqCst` read only the last of them before it in `S`. Of the two reads, the later in `S`
+///   follows the other side's write in `S`, and so reads it.
 /// - **Under loom** this function is `fence(SeqCst)` at exactly each pair's two points: on each
 ///   side, after that side's write and before its read. loom 0.7 models `SeqCst` accesses as
 ///   `AcqRel` (its README, "Unsupported features"), under which both reads may miss, a false
@@ -215,3 +307,6 @@ impl Spin {
     }
   }
 }
+
+#[cfg(all(test, not(loom)))]
+mod tests;

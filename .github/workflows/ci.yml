@@ -163,8 +163,8 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack
-      # Every set of at most two features: of the six beside `loom`, 22 sets where the powerset has
-      # 64. The step below runs them all together.
+      # Every set of at most two features: of the seven beside `loom`, 29 sets where the powerset
+      # has 128. The step below runs them all together.
       - name: cargo hack test --feature-powerset --depth 2
         run: cargo hack test --workspace --feature-powerset --depth 2 --exclude-features loom --keep-going
       # The profile users ship. `debug_assertions` and overflow checks are what separate the two
@@ -205,7 +205,7 @@ jobs:
       # so that dependency choice does not rest on the floor's own cargo and picks releases the
       # floor can build, dev-dependencies included. Edition 2024 resolves that way by default
       # (resolver 3); the variable keeps it true if the crate goes back to edition 2021. The
-      # lockfile it writes is version 4 for this floor, which cargo 1.85 reads.
+      # lockfile it writes is version 4 for this floor, which cargo 1.95 reads.
       - name: Resolve dependencies for the declared MSRV
         env:
           CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
@@ -310,6 +310,18 @@ jobs:
             ${{ runner.os }}-cross-${{ matrix.target }}-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
+      # `parking_lot_core` imports its Windows functions as `raw-dylib`, and on the windows-gnu
+      # targets rustc makes their import libraries with MinGW's `dlltool`, which the runner lacks.
+      - name: Install MinGW's binutils for ${{ matrix.target }}
+        if: endsWith(matrix.target, '-windows-gnu')
+        run: |
+          case "${{ matrix.target }}" in
+            x86_64-*) package=binutils-mingw-w64-x86-64 ;;
+            i686-*) package=binutils-mingw-w64-i686 ;;
+            *) echo "::error::no MinGW binutils are named for ${{ matrix.target }}"; exit 1 ;;
+          esac
+          sudo apt-get update
+          sudo apt-get install -y "$package"
       # Every target here has 64-bit atomics, which the crate requires.
       - name: cargo build --all-features --target ${{ matrix.target }}
         run: |

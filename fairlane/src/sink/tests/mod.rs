@@ -489,3 +489,65 @@ fn a_sink_names_no_raw_door_of_the_channel() {
     assert!(!source.contains(word), "`sink.rs` names `{word}`");
   }
 }
+
+/// A lane sink moves no count of its channel between items. After the sink's first item, the
+/// channel's strong count reads the same after `poll_ready`, after `start_send`, and across three
+/// more items; and the same once the sink has waited on a full lane and been granted: a unit takes
+/// the sink's spare handle, a grant moves the wait's into its unit, and a commit hands it back.
+/// `poll_close` lets go of the spare handle with the sender.
+#[cfg(not(loom))]
+#[test]
+fn a_lane_sink_moves_no_count_between_items() {
+  let (tx, rx) = bounded::<u32>(cap(4)).unwrap();
+  let mut sink = tx.clone().into_sink(Single);
+  let (probe, waker) = Probe::new();
+  assert!(matches!(ready(&mut sink, &waker), Poll::Ready(Ok(()))));
+  assert!(send(&mut sink, 0).is_ok());
+  let count = tx.strong_count();
+  for item in 1..4 {
+    assert!(matches!(ready(&mut sink, &waker), Poll::Ready(Ok(()))));
+    assert_eq!(
+      tx.strong_count(),
+      count,
+      "`poll_ready` moved the channel's count"
+    );
+    assert!(send(&mut sink, item).is_ok());
+    assert_eq!(
+      tx.strong_count(),
+      count,
+      "`start_send` moved the channel's count"
+    );
+  }
+  assert!(
+    ready(&mut sink, &waker).is_pending(),
+    "the sink waits on the full lane"
+  );
+  assert_eq!(
+    tx.strong_count(),
+    count,
+    "the wait moved the channel's count"
+  );
+  assert_eq!(
+    rx.try_recv().unwrap().map(|received| received.into_item()),
+    Some(0)
+  );
+  assert!(probe.take(), "the receive granted the sink");
+  assert!(matches!(ready(&mut sink, &waker), Poll::Ready(Ok(()))));
+  assert_eq!(
+    tx.strong_count(),
+    count,
+    "the grant moved the channel's count"
+  );
+  assert!(send(&mut sink, 4).is_ok());
+  assert_eq!(
+    tx.strong_count(),
+    count,
+    "the commit after the grant moved the channel's count"
+  );
+  assert!(matches!(close(&mut sink, &waker), Poll::Ready(Ok(()))));
+  assert_eq!(
+    tx.strong_count(),
+    count - 2,
+    "`poll_close` kept a handle on the channel alive"
+  );
+}

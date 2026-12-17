@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/park/mod.rs b/fairlane/src/park/mod.rs
+index 2628c75..de857ff 100644
+--- a/fairlane/src/park/mod.rs
++++ b/fairlane/src/park/mod.rs
+@@ -176,7 +176,6 @@ mod std_driver {
+         if let Ok(mut pool) = pool.try_borrow_mut()
+           && let Some(slot) = pool.iter_mut().find(|slot| slot.is_none())
+         {
+-          *slot = Some(parker);
+         }
+       });
+     }

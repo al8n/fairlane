@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index 8486d05..18239c8 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -334,6 +334,7 @@ impl Reserves {
+       // No room: `WAITING`, set only on the word this look read. Where the word moved since, the
+       // look runs again, at the word and at `received`.
+       if grants.wait(word) {
++        wait.stand_behind();
+         break Poll::Pending;
+       }
+     };

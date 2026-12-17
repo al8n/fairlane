@@ -767,3 +767,320 @@ fn woken_receives_polled_promptly_serve_every_item() {
   let lanes = [ab[0].lane(), bc[0].lane(), c[0].lane()];
   assert_eq!(lanes, [Three::A, Three::B, Three::C]);
 }
+
+/// An identity goes back to its thread's pool: on a thread of its own, whose pool starts empty, a
+/// receive of three lanes sleeps and leaves three times, and one identity is allocated.
+#[cfg(not(loom))]
+#[test]
+fn an_identity_goes_back_to_its_threads_pool() {
+  use crate::arrivals::pool;
+
+  let allocated = std::thread::spawn(|| {
+    let (_tx, rx) = channel_with::<u32, Three, _>(three(1, false), Strict).unwrap();
+    let (_, waker) = Probe::new();
+    for _ in 0..3 {
+      let mut recv = rx.recv();
+      assert!(poll_with(&mut recv, &waker).is_pending());
+      drop(recv);
+    }
+    pool::allocated()
+  })
+  .join()
+  .unwrap();
+  assert_eq!(
+    allocated, 1,
+    "each sleep allocated an identity: none went back to its thread's pool"
+  );
+}
+
+/// The pool keeps eight identities and drops the rest: on a thread of its own, nine receives of
+/// three lanes sleep at once, then leave. Nine identities were allocated, and the pool keeps eight:
+/// the ninth was dropped.
+#[cfg(not(loom))]
+#[test]
+fn the_pool_keeps_eight_identities_and_drops_the_rest() {
+  use crate::arrivals::pool;
+
+  let (allocated, kept) = std::thread::spawn(|| {
+    let (_tx, rx) = channel_with::<u32, Three, _>(three(1, false), Strict).unwrap();
+    let (_, waker) = Probe::new();
+    let mut receives: Vec<_> = (0..9).map(|_| rx.recv()).collect();
+    for recv in &mut receives {
+      assert!(poll_with(recv, &waker).is_pending());
+    }
+    drop(receives);
+    (pool::allocated(), pool::kept())
+  })
+  .join()
+  .unwrap();
+  assert_eq!(
+    allocated, 9,
+    "nine receives that sleep at once hold nine identities"
+  );
+  assert_eq!(
+    kept,
+    pool::KEPT,
+    "the pool keeps eight identities, and no more"
+  );
+}
+
+/// An identity that a place still holds is not pooled. On a thread of its own, a receive of lanes
+/// A and B joins; lane A's own close notifies its places and delivers nothing; the receive leaves,
+/// and leaves its place in A, with the wake owed in it, for a delivery. That place holds a clone of
+/// the identity, so the identity does not go back to the pool, and the receive's next sleep
+/// allocates a fresh one.
+#[cfg(not(loom))]
+#[test]
+fn an_identity_that_a_place_still_holds_is_not_pooled() {
+  use crate::arrivals::pool;
+
+  let allocated = std::thread::spawn(|| {
+    let (tx, rx) = channel_with::<u32, Three, _>(three(1, false), Strict).unwrap();
+    let (_, waker) = Probe::new();
+    let a_and_b = || Quota::up_to(1).lanes(Three::A..=Three::B);
+    let mut batch = Vec::new();
+    let mut recv = rx.recv_many(&mut batch, a_and_b());
+    assert!(poll_with(&mut recv, &waker).is_pending());
+    tx.shared().lane_at(0).arrivals.close();
+    drop(recv);
+    let mut recv = rx.recv_many(&mut batch, a_and_b());
+    assert!(poll_with(&mut recv, &waker).is_pending());
+    drop(recv);
+    pool::allocated()
+  })
+  .join()
+  .unwrap();
+  assert_eq!(
+    allocated, 2,
+    "an identity that a place still held went back to its thread's pool"
+  );
+}
+
+/// A receive inside a thread-local's destructor uses no pool where its thread's storage is gone:
+/// it takes a fresh identity, and drops it at its leave. A thread-local's destructor makes a
+/// receive of lanes A and B sleep and leave, and the thread ends cleanly.
+#[test]
+fn a_receive_inside_a_thread_locals_destructor_uses_no_pool() {
+  type Rx = Receiver<u32, Three, Strict>;
+
+  /// Makes a receive of lanes A and B sleep and leave when it is dropped, and records whether it
+  /// slept.
+  struct SleepsAtExit(Option<(Rx, StdArc<AtomicBool>)>);
+
+  impl Drop for SleepsAtExit {
+    fn drop(&mut self) {
+      if let Some((rx, slept)) = self.0.take() {
+        let mut batch = Vec::new();
+        let mut recv = rx.recv_many(&mut batch, Quota::up_to(1).lanes(Three::A..=Three::B));
+        let polled = poll_with(&mut recv, core::task::Waker::noop());
+        slept.store(polled.is_pending(), Ordering::SeqCst);
+      }
+    }
+  }
+
+  std::thread_local! {
+    static AT_EXIT: core::cell::RefCell<SleepsAtExit> =
+      const { core::cell::RefCell::new(SleepsAtExit(None)) };
+  }
+
+  let (_tx, rx) = channel_with::<u32, Three, _>(three(1, false), Strict).unwrap();
+  let slept = StdArc::new(AtomicBool::new(false));
+  let at_exit = (rx.clone(), slept.clone());
+  std::thread::spawn(move || AT_EXIT.with(|cell| cell.borrow_mut().0 = Some(at_exit)))
+    .join()
+    .expect("the thread ends cleanly");
+  assert!(
+    slept.load(Ordering::SeqCst),
+    "the receive in the destructor did not sleep"
+  );
+}
+
+/// What the wakers of the reserves in the law of a lane granted again share with the test.
+#[derive(Default)]
+struct Relay {
+  /// Set by the hook: the second receive may take its items.
+  go: AtomicBool,
+  /// Set by the waker of the second receive's first grant: that receive's pass has run.
+  passed: AtomicBool,
+  /// Set by the test: that waker may return, and the second receive go on to its dispatch.
+  release: AtomicBool,
+  /// Lane B's second reserve was woken.
+  second_of_b: AtomicBool,
+  /// Wakes of the reserves whose wakes the second receive's pass left owed.
+  late: AtomicUsize,
+}
+
+/// A reserve's part in the law of a lane granted again.
+#[derive(Clone, Copy)]
+enum Part {
+  /// Nothing, when woken.
+  Plain,
+  /// The first wake of the first receive's dispatch: it starts the second receive, and returns
+  /// once that receive's pass has run, or after 5 seconds.
+  Hook,
+  /// The second receive's first grant: it says that the pass has run, and returns once the test
+  /// lets it go, or after 5 seconds.
+  Pause,
+  /// A grant of the second receive whose wake its pass left owed.
+  Late,
+  /// Lane B's second reserve, whose wake the first receive's pass left owed.
+  SecondOfB,
+}
+
+/// A reserve's waker, which plays the reserve's part over the relay.
+struct Plays {
+  part: Part,
+  relay: StdArc<Relay>,
+}
+
+impl std::task::Wake for Plays {
+  fn wake(self: StdArc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &StdArc<Self>) {
+    let relay = &self.relay;
+    match self.part {
+      Part::Plain => {}
+      Part::Hook => {
+        relay.go.store(true, Ordering::SeqCst);
+        waits_for(&relay.passed);
+      }
+      Part::Pause => {
+        relay.passed.store(true, Ordering::SeqCst);
+        waits_for(&relay.release);
+      }
+      Part::Late => {
+        relay.late.fetch_add(1, Ordering::SeqCst);
+      }
+      Part::SecondOfB => relay.second_of_b.store(true, Ordering::SeqCst),
+    }
+  }
+}
+
+/// Waits, for 5 seconds at most, until `flag` is set; and answers whether it was.
+fn waits_for(flag: &AtomicBool) -> bool {
+  use std::time::{Duration, Instant};
+
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while !flag.load(Ordering::SeqCst) && Instant::now() < deadline {
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  flag.load(Ordering::SeqCst)
+}
+
+/// A receive's dispatch of a lane's owed wakes ends at the count it found owed: wakes that a later
+/// pass leaves owed in that lane stay owed here, where no other call took any of those counted, and
+/// hold back no grant that the receive made in another lane.
+///
+/// Lanes A and B are full, A of 66 items and B of two, with 66 reserves in A's line and two in
+/// B's. A first receive takes B's two items, by the policy, and 33 of A's: its passes grant 33
+/// reserves of A and both of B, and leave the wakes of 32 of A's owed, a full chunk, and one of
+/// B's. It dispatches A's line first. The first wake it delivers there is a hook's, which has a
+/// second receive, on a thread of its own, take A's other 33 items: that receive's pass grants the
+/// other 33 reserves of A, and leaves 32 more wakes owed in A's line, and the receive then pauses in
+/// the waker of its first grant, before its own dispatch. The first receive takes no more of A's
+/// line than it found owed there, and wakes B's second reserve before it returns. The test then
+/// lets the second receive go on, and it delivers the wakes that its own pass left.
+///
+/// On real threads, under bounds: the hook waits 5 seconds at most for the second receive's pass,
+/// and the paused waker as long for the test.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_later_pass_in_one_lane_holds_back_no_grant_in_another() {
+  // The reserves that one pass grants: the first, whose waker the pass takes out, and a full chunk
+  // of owed wakes after it.
+  const GRANTED: usize = crate::waiters::CHUNK + 1;
+
+  let options = Options::from_fn(|lane| {
+    LaneOptions::new(cap(match lane {
+      Three::A => 2 * GRANTED,
+      Three::B => 2,
+      Three::C => 1,
+    }))
+  });
+  let (tx, rx) = channel_with::<u32, Three, _>(options, Peeks).unwrap();
+  for item in 0..2 * GRANTED {
+    tx.try_send(Three::A, item as u32).unwrap();
+  }
+  for item in 0..2 {
+    tx.try_send(Three::B, item).unwrap();
+  }
+  let relay = StdArc::new(Relay::default());
+  let plays = |part| {
+    core::task::Waker::from(StdArc::new(Plays {
+      part,
+      relay: relay.clone(),
+    }))
+  };
+  // A's line, oldest first: the first receive grants places 0 to 32, and the second 33 to 65.
+  let mut waiting: Vec<_> = (0..2 * GRANTED)
+    .map(|place| {
+      let part = match place {
+        1 => Part::Hook,
+        GRANTED => Part::Pause,
+        place if place > GRANTED => Part::Late,
+        _ => Part::Plain,
+      };
+      (Three::A, plays(part))
+    })
+    .chain([
+      (Three::B, plays(Part::Plain)),
+      (Three::B, plays(Part::SecondOfB)),
+    ])
+    .map(|(lane, waker)| {
+      let mut reserve = tx.reserve(lane);
+      assert!(
+        poll_with(&mut reserve, &waker).is_pending(),
+        "the lane is full"
+      );
+      (waker, reserve)
+    })
+    .collect();
+
+  let (first, second, at_return) = std::thread::scope(|scope| {
+    let second = scope.spawn(|| {
+      let mut batch = Vec::new();
+      waits_for(&relay.go)
+        .then(|| rx.try_recv_many(&mut batch, Quota::up_to(GRANTED).lanes(Three::A..=Three::A)))
+    });
+    let mut batch = Vec::new();
+    let first = rx.try_recv_many(&mut batch, GRANTED + 2);
+    let at_return = (
+      relay.second_of_b.load(Ordering::SeqCst),
+      relay.late.load(Ordering::SeqCst),
+    );
+    relay.release.store(true, Ordering::SeqCst);
+    (first, second.join().unwrap(), at_return)
+  });
+  assert_eq!(
+    first,
+    Ok(GRANTED + 2),
+    "the first receive took B's two items and 33 of A's"
+  );
+  assert_eq!(
+    second,
+    Some(Ok(GRANTED)),
+    "the hook started the second receive, which took A's other items"
+  );
+  let (second_of_b, late) = at_return;
+  assert!(
+    second_of_b,
+    "lane B's granted reserve was not woken by the time the first receive returned"
+  );
+  assert_eq!(
+    late, 0,
+    "the first receive took the wakes that a later pass left owed in lane A, ahead of lane B's grant"
+  );
+  assert_eq!(
+    relay.late.load(Ordering::SeqCst),
+    GRANTED - 1,
+    "a wake that the later pass left owed was delivered by nobody"
+  );
+  for (waker, reserve) in &mut waiting {
+    assert!(
+      matches!(poll_with(reserve, waker), Poll::Ready(Ok(_))),
+      "a reserve in line was not granted"
+    );
+  }
+}

@@ -242,6 +242,28 @@ fn a_waker_may_drop_a_reserve_of_its_own_lane() {
   assert_eq!(tx.snapshot().senders_waiting(Single), 0);
 }
 
+/// A join says whether its place stands behind another. On a full lane, a first reserve polled by
+/// hand joins alone: its join set `WAITING` itself. A second joins behind it: its join's look read
+/// the flag set.
+#[test]
+fn a_join_says_whether_it_stands_behind_another_place() {
+  let (tx, _rx) = channel_of_one();
+  let _held = tx.try_reserve(Single).unwrap();
+  let (_, waker) = Probe::new();
+  let mut first = tx.reserve(Single);
+  let mut second = tx.reserve(Single);
+  assert!(poll_with(&mut first, &waker).is_pending());
+  assert!(poll_with(&mut second, &waker).is_pending());
+  assert!(
+    !first.behind(),
+    "a join that set the flag itself read a place before its own"
+  );
+  assert!(
+    second.behind(),
+    "a join that read the flag set read no place before its own"
+  );
+}
+
 /// A reserve whose join does not end in line. A sealed room makes no place: the join reads the
 /// seal, and answers its proof. A unit that came back is granted to the joiner's own place, the
 /// only one queued, and collected in that same hold: afterwards nobody is queued, and nobody is

@@ -7,6 +7,8 @@
 //! leaves the line it waits in as a dropped reserve does, and the room it was granted, whose drop
 //! gives it back as a dropped permit does. A sink has no `Drop` of its own, and leaves no line and
 //! gives back no room by code of its own: whatever its paths do, each value's drop runs once.
+//! Beside them it keeps one spare handle on its target, which the next of them takes, so that its
+//! items clone no handle.
 
 use core::{
   fmt, mem,
@@ -17,12 +19,14 @@ use core::{
 use futures_sink::Sink;
 
 use crate::{
+  channel::Shared,
   error::{Closed, SendError, TryReserveError},
   lane::{Lane, Single},
   permit::Unit,
   policy::{DefaultPolicy, Policy},
   routed::Routed,
   sender::{OwnedWait, Sender},
+  sync::Arc,
 };
 
 /// Where a sink reserves room and sends: a channel's sender, or a broadcast. The seam has no leave
@@ -31,6 +35,11 @@ use crate::{
 pub(crate) trait Target {
   type Item;
   type Lane: Lane;
+  /// What a wait and a unit hold of their target: for a sender, the `Arc` of the channel's shared
+  /// state, which counts as no sender. A grant moves the wait's into its unit, and a commit hands
+  /// the unit's back, so that one handle goes round a sink's items and moves no count of the
+  /// target's.
+  type Handle;
   /// A wait for room in one lane: dropped, it leaves the line it waits in, passing on a grant.
   type Wait;
   /// Room in one lane: dropped, it gives the room back.
@@ -40,12 +49,32 @@ pub(crate) trait Target {
 
   /// The index of `lane`, read once.
   fn resolve(&self, lane: Self::Lane) -> usize;
-  /// A wait for room in the lane at `index`. It joins no line until it is polled.
-  fn wait(&self, index: usize, lane: Self::Lane) -> Self::Wait;
-  /// Polls a wait: the room once it is granted, or the target's refusal.
+  /// A fresh handle on the target, for a sink that holds none.
+  fn handle(&self) -> Self::Handle;
+  /// A wait for room in the lane at `index`, holding `handle`. It joins no line until it is polled.
+  fn wait(&self, handle: Self::Handle, index: usize, lane: Self::Lane) -> Self::Wait;
+  /// Polls a wait: the room once it is granted, which takes the wait's handle, or the target's
+  /// refusal.
   fn poll(wait: &mut Self::Wait, cx: &mut Context<'_>) -> Poll<Result<Self::Unit, Refused>>;
-  /// Room now, or why not. It joins no line.
-  fn try_take(&self, index: usize, lane: Self::Lane) -> Result<Self::Unit, Untaken>;
+  /// Room now, holding `handle`; or why not, with `handle` back. It joins no line: a routed sink's
+  /// `start_send`, which cannot wait, takes room so. A take that walks several queues, and finds a
+  /// later one full, gives back what it took in the earlier ones, as a failed try does.
+  fn try_take(
+    &self,
+    handle: Self::Handle,
+    index: usize,
+    lane: Self::Lane,
+  ) -> Result<Self::Unit, (Untaken, Self::Handle)>;
+  /// Room now, holding `handle`; or why not, with `handle` back: the take a lane sink makes before
+  /// a wait, which it makes only where this answers `Full`. It joins no line, and gives nothing
+  /// back: where it answers `Full` it has taken nothing. A target whose take walks several queues
+  /// answers `Full` at once, and takes room only through its wait.
+  fn try_take_before_wait(
+    &self,
+    handle: Self::Handle,
+    index: usize,
+    lane: Self::Lane,
+  ) -> Result<Self::Unit, (Untaken, Self::Handle)>;
   /// The sink's error where the target refused, with the item where there was one.
   fn refused(item: Option<Self::Item>) -> Self::Error;
   /// The sink's error where `start_send` came before `poll_ready` had answered ready.
@@ -58,8 +87,9 @@ pub(crate) trait Target {
 /// broadcast commits only an item it can copy.
 pub(crate) trait Commit: Target {
   /// Commits `item` through `unit`, which the commit owns from then on. The item comes back where
-  /// the target refused it.
-  fn send(unit: Self::Unit, item: Self::Item) -> Result<(), Self::Item>;
+  /// the target refused it. Beside the verdict comes the unit's handle, for the sink's next item;
+  /// where the commit unwinds, the handle goes with the unwind.
+  fn send(unit: Self::Unit, item: Self::Item) -> (Result<(), Self::Item>, Option<Self::Handle>);
 }
 
 /// A target refused room: a channel's lane is closed, or a broadcast has no subscriber.
@@ -67,15 +97,30 @@ pub(crate) struct Refused;
 
 /// Why a target answered no room now.
 pub(crate) enum Untaken {
-  /// The lane has no room now, or an earlier reserve waits for it.
+  /// The lane has no room now, or an earlier reserve waits for it; or, from a take before a wait,
+  /// the target takes room only through its wait.
   Full,
   /// The target refused, as [`Refused`] says.
   Refused,
 }
 
+/// Commits `item` through `unit`, as [`Commit::send`] does, and keeps the handle it hands back in
+/// `spare`, for the sink's next item. Where the commit unwinds, the handle goes with the unwind,
+/// and the sink's next item takes a fresh one.
+fn commit<G: Commit>(
+  spare: &mut Option<G::Handle>,
+  unit: G::Unit,
+  item: G::Item,
+) -> Result<(), G::Error> {
+  let (sent, handle) = G::send(unit, item);
+  *spare = handle;
+  sent.map_err(|item| G::refused(Some(item)))
+}
+
 impl<T, L: Lane, Y: Policy<L>> Target for Sender<T, L, Y> {
   type Item = T;
   type Lane = L;
+  type Handle = Arc<Shared<T, L, Y>>;
   type Wait = OwnedWait<T, L, Y>;
   type Unit = Unit<T, L, Y>;
   type Error = SinkError<T>;
@@ -86,8 +131,13 @@ impl<T, L: Lane, Y: Policy<L>> Target for Sender<T, L, Y> {
   }
 
   #[inline]
-  fn wait(&self, index: usize, lane: L) -> OwnedWait<T, L, Y> {
-    OwnedWait::new(self, index, lane)
+  fn handle(&self) -> Arc<Shared<T, L, Y>> {
+    self.shared_arc().clone()
+  }
+
+  #[inline]
+  fn wait(&self, handle: Arc<Shared<T, L, Y>>, index: usize, lane: L) -> OwnedWait<T, L, Y> {
+    OwnedWait::new(handle, index, lane)
   }
 
   #[inline]
@@ -101,11 +151,30 @@ impl<T, L: Lane, Y: Policy<L>> Target for Sender<T, L, Y> {
   }
 
   #[inline]
-  fn try_take(&self, index: usize, lane: L) -> Result<Unit<T, L, Y>, Untaken> {
-    Unit::try_take(self, index, lane).map_err(|refused| match refused {
-      TryReserveError::Full => Untaken::Full,
-      TryReserveError::Closed => Untaken::Refused,
+  fn try_take(
+    &self,
+    handle: Arc<Shared<T, L, Y>>,
+    index: usize,
+    lane: L,
+  ) -> Result<Unit<T, L, Y>, (Untaken, Arc<Shared<T, L, Y>>)> {
+    Unit::try_take(handle, index, lane).map_err(|(refused, handle)| {
+      let untaken = match refused {
+        TryReserveError::Full => Untaken::Full,
+        TryReserveError::Closed => Untaken::Refused,
+      };
+      (untaken, handle)
     })
+  }
+
+  /// The channel's own take: one lane's, which answers `Full` having taken nothing.
+  #[inline]
+  fn try_take_before_wait(
+    &self,
+    handle: Arc<Shared<T, L, Y>>,
+    index: usize,
+    lane: L,
+  ) -> Result<Unit<T, L, Y>, (Untaken, Arc<Shared<T, L, Y>>)> {
+    self.try_take(handle, index, lane)
   }
 
   /// A channel refuses where the lane is closed.
@@ -127,8 +196,9 @@ impl<T, L: Lane, Y: Policy<L>> Target for Sender<T, L, Y> {
 
 impl<T, L: Lane, Y: Policy<L>> Commit for Sender<T, L, Y> {
   #[inline]
-  fn send(unit: Unit<T, L, Y>, item: T) -> Result<(), T> {
-    unit.send(item).map_err(SendError::into_inner)
+  fn send(unit: Unit<T, L, Y>, item: T) -> (Result<(), T>, Option<Arc<Shared<T, L, Y>>>) {
+    let (sent, handle) = unit.send(item);
+    (sent.map_err(SendError::into_inner), handle)
   }
 }
 
@@ -185,9 +255,13 @@ enum Held<W, U> {
 
 /// A lane sink, written once over its target.
 struct LaneCore<G: Target> {
-  /// Declared before the target: a sink has no `Drop` of its own, so its fields drop in order, the
-  /// wait or the room first, then the target's handle.
+  /// Declared before the handles: a sink has no `Drop` of its own, so its fields drop in order, the
+  /// wait or the room first, then the spare handle and the target.
   held: Held<G::Wait, G::Unit>,
+  /// The handle that the sink's next wait or unit takes: handed back by its last commit, and kept
+  /// where a take is refused. `None` before the first item, after a commit that unwound, and once
+  /// `poll_close` has let it go.
+  spare: Option<G::Handle>,
   /// `None` once `poll_close` has let it go.
   target: Option<G>,
   /// The lane's index, resolved once.
@@ -200,6 +274,7 @@ impl<G: Target> LaneCore<G> {
     let index = target.resolve(lane);
     Self {
       held: Held::Nothing,
+      spare: None,
       target: Some(target),
       index,
       lane,
@@ -218,7 +293,25 @@ impl<G: Target> LaneCore<G> {
     // so that the sink holds nothing.
     let mut wait = match mem::replace(&mut self.held, Held::Nothing) {
       Held::Waiting(wait) => wait,
-      Held::Nothing | Held::Ready(_) => target.wait(self.index, self.lane),
+      Held::Nothing | Held::Ready(_) => {
+        // Room now first, by the take before a wait, with the spare handle. A wait is made only
+        // where that take answers `Full`, having taken nothing, as it does where a reserve waits
+        // in line: so the sink passes nobody. A target whose take walks several queues takes
+        // room only through its wait: such a take, finding a later queue full, would give back
+        // what it took in an earlier one, to a reserve in that one's line.
+        let handle = self.spare.take().unwrap_or_else(|| target.handle());
+        match target.try_take_before_wait(handle, self.index, self.lane) {
+          Ok(unit) => {
+            self.held = Held::Ready(unit);
+            return Poll::Ready(Ok(()));
+          }
+          Err((Untaken::Refused, handle)) => {
+            self.spare = Some(handle);
+            return Poll::Ready(Err(G::refused(None)));
+          }
+          Err((Untaken::Full, handle)) => target.wait(handle, self.index, self.lane),
+        }
+      }
     };
     match G::poll(&mut wait, cx) {
       Poll::Pending => {
@@ -235,9 +328,11 @@ impl<G: Target> LaneCore<G> {
 
   fn poll_close(&mut self) -> Poll<Result<(), G::Error>> {
     // What the sink holds first: room gives itself back, and a wait leaves its line and passes on
-    // a grant it was given. Then the target's handle: a sender, whose drop closes the channel only
-    // where it was the last, or a broadcast, which lets go of its subscribers only with its last.
+    // a grant it was given. Then the spare handle, and the target's: a sender, whose drop closes
+    // the channel only where it was the last, or a broadcast, which lets go of its subscribers only
+    // with its last. A closed sink keeps no handle on its target alive.
     self.held = Held::Nothing;
+    self.spare = None;
     self.target = None;
     Poll::Ready(Ok(()))
   }
@@ -251,7 +346,7 @@ impl<G: Commit> LaneCore<G> {
     // The room is out of the state before the commit runs: from then on it is the commit's, which
     // gives it back itself where it refuses, or where the caller's code unwinds in it.
     match mem::replace(&mut self.held, Held::Nothing) {
-      Held::Ready(unit) => G::send(unit, item).map_err(|item| G::refused(Some(item))),
+      Held::Ready(unit) => commit::<G>(&mut self.spare, unit, item),
       held => {
         self.held = held;
         Err(G::not_ready(item))
@@ -274,6 +369,8 @@ struct RoutedCore<G: Target> {
   wait: Option<G::Wait>,
   /// The message whose lane had no room.
   held: Option<Message<G::Item, G::Lane>>,
+  /// The handle that the sink's next wait or unit takes, as a lane sink's.
+  spare: Option<G::Handle>,
   /// `None` once `poll_close` has let it go.
   target: Option<G>,
 }
@@ -283,6 +380,7 @@ impl<G: Target> RoutedCore<G> {
     Self {
       wait: None,
       held: None,
+      spare: None,
       target: Some(target),
     }
   }
@@ -308,9 +406,11 @@ where
     }
     let lane = <G::Item as Routed>::lane(&msg);
     let index = target.resolve(lane);
-    match target.try_take(index, lane) {
-      Ok(unit) => G::send(unit, msg).map_err(|msg| G::refused(Some(msg))),
-      Err(Untaken::Full) => {
+    let handle = self.spare.take().unwrap_or_else(|| target.handle());
+    match target.try_take(handle, index, lane) {
+      Ok(unit) => commit::<G>(&mut self.spare, unit, msg),
+      Err((Untaken::Full, handle)) => {
+        self.spare = Some(handle);
         self.held = Some(Message {
           item: msg,
           index,
@@ -318,7 +418,10 @@ where
         });
         Ok(())
       }
-      Err(Untaken::Refused) => Err(G::refused(Some(msg))),
+      Err((Untaken::Refused, handle)) => {
+        self.spare = Some(handle);
+        Err(G::refused(Some(msg)))
+      }
     }
   }
 
@@ -329,7 +432,10 @@ where
     // As a lane sink's: the wait is out of the state while it is polled.
     let mut wait = match self.wait.take() {
       Some(wait) => wait,
-      None => target.wait(held.index, held.lane),
+      None => {
+        let handle = self.spare.take().unwrap_or_else(|| target.handle());
+        target.wait(handle, held.index, held.lane)
+      }
     };
     let verdict = match G::poll(&mut wait, cx) {
       Poll::Pending => {
@@ -344,18 +450,19 @@ where
       return Poll::Ready(Ok(()));
     };
     Poll::Ready(match verdict {
-      Ok(unit) => G::send(unit, item).map_err(|item| G::refused(Some(item))),
+      Ok(unit) => commit::<G>(&mut self.spare, unit, item),
       Err(Refused) => Err(G::refused(Some(item))),
     })
   }
 
   fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), G::Error>> {
     // What the sink holds first: the message is committed, as `poll_flush` commits it. Then the
-    // target's handle, as a lane sink lets go of it.
+    // spare handle and the target's, as a lane sink lets go of them.
     let flushed = match self.poll_flush(cx) {
       Poll::Pending => return Poll::Pending,
       Poll::Ready(flushed) => flushed,
     };
+    self.spare = None;
     self.target = None;
     Poll::Ready(flushed)
   }

@@ -1,11 +1,11 @@
 diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
-index f905dd3..b030901 100644
+index 6979b78..3c1f127 100644
 --- a/fairlane/src/sender.rs
 +++ b/fairlane/src/sender.rs
-@@ -461,7 +461,7 @@ impl<T, L: Lane, Y: Policy<L>> WeakSender<T, L, Y> {
-   /// ```
-   pub fn upgrade(&self) -> Option<Sender<T, L, Y>> {
-     let shared = self.shared.upgrade()?;
+@@ -1142,7 +1142,7 @@ impl<T, L: Lane, Y: Policy<L>> WeakSender<T, L, Y> {
+       core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+       return None;
+     };
 -    shared.try_add_sender().then(|| Sender::new(shared))
 +    (shared.sender_count() != 0).then(|| Sender::new(shared))
    }

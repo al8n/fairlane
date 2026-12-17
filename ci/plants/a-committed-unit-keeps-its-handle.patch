@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/permit.rs b/fairlane/src/permit.rs
+index 9abff67..663ea6e 100644
+--- a/fairlane/src/permit.rs
++++ b/fairlane/src/permit.rs
+@@ -355,7 +355,7 @@ impl<T, L: Lane, Y: Policy<L>> Unit<T, L, Y> {
+     match self.shared.take() {
+       Some(shared) => {
+         let sent = Permit::new(&shared, self.index, self.lane).send(item);
+-        (sent, Some(shared))
++        (sent, None)
+       }
+       None => (Err(SendError(item)), None),
+     }

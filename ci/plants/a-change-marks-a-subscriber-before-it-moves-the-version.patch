@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index f80e455..c14d0a5 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -405,7 +405,6 @@ impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
+   ///   and waits for nothing in between, so no holder of the lock finds [`WITHDRAWN`] there.
+   #[inline]
+   fn withdraw(&self, shared: &Shared<T, L, Y>) {
+-    shared.version.store(WITHDRAWN, Ordering::SeqCst);
+   }
+ 
+   /// Makes room in the departures for one more subscriber's departure, beside the room of every

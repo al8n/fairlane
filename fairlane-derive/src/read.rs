@@ -479,13 +479,13 @@ pub(crate) fn variants<'a>(
   let mut lanes: Vec<LaneVariant<'a>> = Vec::with_capacity(variants.len());
   for variant in variants {
     if let Some(lane) = self::variant(variant, derive, errors) {
-      if let Some(express) = lane.express {
-        if lanes.iter().any(|earlier| earlier.express.is_none()) {
-          errors.push(syn::Error::new(
-            express,
-            "an express lane must come before every lane that is not express",
-          ));
-        }
+      if let Some(express) = lane.express
+        && lanes.iter().any(|earlier| earlier.express.is_none())
+      {
+        errors.push(syn::Error::new(
+          express,
+          "an express lane must come before every lane that is not express",
+        ));
       }
       if let Some(earlier) = lanes.iter().find(|earlier| earlier.name == lane.name) {
         errors.push(syn::Error::new(

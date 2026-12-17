@@ -1,0 +1,15 @@
+diff --git a/fairlane/src/sink/broadcast.rs b/fairlane/src/sink/broadcast.rs
+index ea0e3d7..48476e3 100644
+--- a/fairlane/src/sink/broadcast.rs
++++ b/fairlane/src/sink/broadcast.rs
+@@ -71,8 +71,8 @@ impl<T, L: Lane, Y: Policy<L>> Target for Broadcast<T, L, Y> {
+   /// what it took while it waits. A broadcast with no subscriber is refused by that poll, as
+   /// [`Refused`].
+   #[inline]
+-  fn try_take_before_wait(&self, (): (), _: usize, _: L) -> Result<Permit<T, L, Y>, (Untaken, ())> {
+-    Err((Untaken::Full, ()))
++  fn try_take_before_wait(&self, (): (), index: usize, lane: L) -> Result<Permit<T, L, Y>, (Untaken, ())> {
++    self.try_take((), index, lane)
+   }
+ 
+   /// A broadcast refuses where it has no subscriber, and not for good: until the sink is closed, a

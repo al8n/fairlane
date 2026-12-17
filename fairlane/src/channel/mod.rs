@@ -14,7 +14,7 @@ use crate::{
   choice::{Choice, table},
   counters::{self, Event},
   error::{Closed, TryReserveError},
-  grants::{Grants, Refusal, Sealed, WAITING, granted},
+  grants::{Cached, Grants, Refusal, Sealed, WAITING, granted},
   lane::{Lane, PerLane, Single, index_of, lane_at, lane_count},
   options::{LaneOptions, Malformed, Options},
   policy::{DefaultPolicy, Policy},
@@ -160,9 +160,26 @@ pub(crate) fn bounded_from<T>(
 /// **A lane's room is `granted − received`,** and each half lives on the side that moves it: the
 /// grant word on the sending side, and the ring's head, or `taken`, on the receiving side
 /// ([`received`](Self::received)). A send takes a unit from the word and pushes; a receive gives
-/// its room back by taking its item, and writes nothing the sending side writes. Each group of
-/// what moves together sits on a cache line of its own: the grant word with its cache, the ring's
-/// head and its tail, `taken`, the reserve line's counts, and the reserve line itself.
+/// its room back by taking its item, and writes nothing the sending side writes.
+///
+/// **Each group of what moves together sits on cache lines of its own,** ten for a lane, so that
+/// no write of one group moves another's line:
+///
+/// - the room's: the grant word and its cache of the lane's limit, written by the senders, and by
+///   the reserve line's holder for a grant, a flag or the seal;
+/// - the ring's three: its head, written by the receivers; its tail, by the senders; and its fixed
+///   fields, by nobody;
+/// - `taken`, written on a lane that looks ahead by the choice lock's holder and by the last
+///   receiver's drain;
+/// - the reserve line's counts, written by the line's slow paths: a receive loads them at each
+///   take;
+/// - the reserve line, its lock and its waiters, written under its lock;
+/// - the arrivals line's counts, of its places queued and of its receives, written by the line's
+///   slow paths: a commit loads the first at each item;
+/// - the arrivals line, its lock and its waiters, written under its lock;
+/// - the fixed fields, the capacity, the lookahead flag and the share, written by nobody once the
+///   lane is built: a take that refreshes its cache of the limit reads the flag, and a blocking
+///   door at a full cache reads the capacity and the share.
 pub(crate) struct LaneState<T, S> {
   pub(crate) ring: Ring<T, S>,
   /// The grant word and its cache of the lane's limit: the senders write it, and the reserve
@@ -170,15 +187,25 @@ pub(crate) struct LaneState<T, S> {
   grants: CachePadded<Grants>,
   reserves: Reserves,
   pub(crate) arrivals: Arrivals,
+  /// On a lane with a lookahead, every item taken out: the lane's `received`, stored by the holder
+  /// of the choice lock and by the last receiver's drain, `SeqCst`. On a lane without one, that is
+  /// the ring's head.
+  pub(crate) taken: CachePadded<AtomicU64>,
+  /// What the lane's construction fixed, on a line that no door writes.
+  pub(crate) fixed: CachePadded<Fixed>,
+}
+
+/// A lane's fields that nothing writes once the lane is built.
+pub(crate) struct Fixed {
+  /// The units of room the lane holds.
   pub(crate) capacity: usize,
   /// Whether the receiving side pops this lane's oldest item ahead, to read its stamp: a lane
   /// that is not express, of a channel of two lanes or more, under a policy whose stamp is not
   /// zero-sized.
   pub(crate) lookahead: bool,
-  /// On a lane with a lookahead, every item taken out: the lane's `received`, stored by the holder
-  /// of the choice lock and by the last receiver's drain, `SeqCst`. On a lane without one, that is
-  /// the ring's head.
-  pub(crate) taken: CachePadded<AtomicU64>,
+  /// The units that a blocking door at a full cache waits to see freed before it takes with the
+  /// truth: an eighth of the capacity, and one where that is less.
+  pub(crate) share: usize,
 }
 
 impl<T, S> LaneState<T, S> {
@@ -228,7 +255,7 @@ impl<T, S: Copy> LaneState<T, S> {
   /// the head and nothing else: the item keeps its room until it is taken.
   #[inline]
   pub(crate) fn received(&self) -> u64 {
-    if self.lookahead {
+    if self.fixed.lookahead {
       self.taken.load(Ordering::SeqCst)
     } else {
       self.ring.received()
@@ -305,7 +332,109 @@ impl<T, S: Copy> LaneState<T, S> {
   /// One unit of room now, or why not. A refusal by a reserve in line and one by the count both
   /// answer `Full`.
   pub(crate) fn try_reserve(&self) -> Result<(), TryReserveError> {
-    match self.try_take() {
+    self.reserved(self.try_take())
+  }
+
+  /// [`try_reserve`](Self::try_reserve), for a blocking door that parks where it is refused. The
+  /// take is made again, under one bounded backoff, while a reserve in line refuses it, and while
+  /// its cache of the lane's limit reads full and the pop that frees a share of the lane has not
+  /// finished.
+  ///
+  /// - **Behind a line,** a refusal by `WAITING` reads the grant word alone, so the spin reads no
+  ///   line of the receiving side.
+  /// - **At a full cache,** the door loads no `received`, the receiving side's line, while it
+  ///   waits. It watches one cell of the ring, that of the pop that frees a share of the lane past
+  ///   the units out ([`watched`](Self::watched)). A pop stores its cell's next sequence once it
+  ///   has moved the head past it, so the door learns that a share is free from a cell that the
+  ///   receiving side writes once on that lap. Once the cell reads freed, or the backoff
+  ///   completes, it takes with the truth, as `try_reserve` does.
+  /// - **The take with the truth is the door's last,** and its answer, whatever it is, is the
+  ///   door's. It is the only take that refuses by the count, and a turn after it would load
+  ///   `received` again, and so at every turn. A seal ends the door too, and so does the backoff's
+  ///   end behind a line.
+  /// - **It holds nothing:** no unit and no place, and a send's item is not moved while it waits.
+  ///   It passes no reserve in line, since every take is refused while one waits.
+  /// - **The cell decides nothing:** no refusal, grant or wake rests on it. One that reads freed
+  ///   early costs a take with the truth, which may refuse; one that reads freed late costs the
+  ///   rest of the bound. On a lane that looks ahead the head runs ahead of `received` by the item
+  ///   that the choice holds ahead, one at most, so the cell can read freed one item early.
+  #[cfg(not(loom))]
+  pub(crate) fn reserve_behind_a_line(&self) -> Result<(), TryReserveError> {
+    let backoff = crossbeam_utils::Backoff::new();
+    loop {
+      match self.grants.try_take_cached() {
+        Ok(()) => return Ok(()),
+        Err(Cached::Refused(Refusal::Waiting)) if !backoff.is_completed() => {
+          counters::hit(Event::DoorSpin);
+          #[cfg(test)]
+          let _ = SNOOZES.try_with(|snoozes| snoozes.set(snoozes.get() + 1));
+          backoff.snooze();
+        }
+        Err(Cached::Refused(refusal)) => return self.reserved(Err(refusal)),
+        Err(Cached::Full { granted }) => {
+          // The bound: once the backoff is spent, the truth, and its answer.
+          if backoff.is_completed() {
+            return self.reserved(self.try_take());
+          }
+          if self.ring.freed(self.watched(granted)) {
+            counters::hit(Event::EdgeFreed);
+            return self.reserved(self.try_take());
+          }
+          counters::hit(Event::EdgeWait);
+          #[cfg(test)]
+          let _ = SNOOZES.try_with(|snoozes| snoozes.set(snoozes.get() + 1));
+          backoff.snooze();
+        }
+      }
+    }
+  }
+
+  /// The position whose pop frees a share of the lane past `granted` units out: the cell that a
+  /// blocking door at a full cache watches. `granted` is the count of the word that the door's take
+  /// compared with the cache, and found full beside it.
+  ///
+  /// The lane holds `granted − received` units, so a share of its room is free once `received`
+  /// reaches `granted − capacity + share`: once the pop of the position just below that has moved
+  /// the head past it.
+  ///
+  /// - **The word's count, not the cache's limit.** A grant by a pass adds a unit to the word and
+  ///   leaves the cache where it was, so a position made from the cache's limit can name a pop
+  ///   that finished long ago. A sender that parked and was granted would read that pop freed at
+  ///   its next send, take with the truth, be refused, and park again: on a lane of one unit, at
+  ///   every unit. Where the cache's limit is the word's count, the two positions are one.
+  /// - **It is never below zero:** the take answers a full cache only where `granted` is at least
+  ///   the cache's limit, and every value of the cache is some `received` plus the capacity.
+  /// - **It is at most a share of pops past the head:** each step that raises `granted` keeps it
+  ///   at most `received + capacity`, and `received` never goes back. Where some of the units out
+  ///   are not items yet, the watched pop waits for their sends too, and the door may wait out its
+  ///   bound.
+  #[inline]
+  fn watched(&self, granted: u64) -> u64 {
+    granted - self.fixed.capacity as u64 + (self.fixed.share as u64 - 1)
+  }
+
+  /// The position that this lane's blocking door would watch now: its take on the cache alone,
+  /// and where that reads full, the position it watches. `None` where the take answers anything
+  /// else. A law asks it of a full lane: elsewhere the take can succeed, and its unit is then out.
+  #[cfg(test)]
+  pub(crate) fn edge(&self) -> Option<u64> {
+    match self.grants.try_take_cached() {
+      Err(Cached::Full { granted }) => Some(self.watched(granted)),
+      _ => None,
+    }
+  }
+
+  /// Under loom a door does not spin: it takes once, as [`try_reserve`](Self::try_reserve) does.
+  #[cfg(loom)]
+  pub(crate) fn reserve_behind_a_line(&self) -> Result<(), TryReserveError> {
+    self.try_reserve()
+  }
+
+  /// A take's answer as the doors give it. A refusal by a reserve in line and one by the count
+  /// both answer `Full`; a seal answers `Closed` through the lane, which marks its ring first.
+  #[inline]
+  fn reserved(&self, taken: Result<(), Refusal>) -> Result<(), TryReserveError> {
+    match taken {
       Ok(()) => Ok(()),
       Err(Refusal::Waiting | Refusal::Full) => Err(TryReserveError::Full),
       Err(Refusal::Sealed) => {
@@ -505,9 +634,12 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         grants: CachePadded::new(Grants::new(capacity(index))),
         reserves: Reserves::new(),
         arrivals: Arrivals::new(),
-        capacity: capacity(index),
-        lookahead: stamped(index) && size_of::<Y::Stamp>() != 0,
         taken: CachePadded::new(AtomicU64::new(0)),
+        fixed: CachePadded::new(Fixed {
+          capacity: capacity(index),
+          lookahead: stamped(index) && size_of::<Y::Stamp>() != 0,
+          share: (capacity(index) / 8).max(1),
+        }),
       });
     }
     let names = table(count, lane_at::<L>).ok_or(Malformed::Capacity(0))?;
@@ -831,7 +963,11 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// futures notified, each wake left owed in its waiter's place.
   fn finish(&self) {
     // `Release`, after every mark: a thread that reads the flag set (`Acquire`) sees every lane
-    // closed, so a send it makes afterwards reads its lane's mark.
+    // closed, so a send it makes afterwards reads its lane's mark. And the flag's answer is
+    // ordered as the marks' is. Before this store, this thread made or read every lane's mark in a
+    // `SeqCst` step, or read the flag set by a thread that did. So each such step strongly
+    // happens before every `SeqCst` step that a reader of the flag makes after its load, and
+    // comes before it in `S`, the one total order of the `SeqCst` operations.
     self.closed.store(true, Ordering::Release);
     lock(&self.closers).notify_all();
   }
@@ -857,6 +993,11 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// taken back, so reading them one after another is sound: all read marked are all marked at
   /// the last read, and one read unmarked was open then. They are read from the last lane back: a
   /// close marks it last, so an open channel costs one read.
+  ///
+  /// The flag's load is `Acquire`, and the marks' are `SeqCst`. Either way, the marks that an
+  /// answer of closed rests on come, in `S`, before every `SeqCst` step that the caller makes after
+  /// it, on this channel and on any other: the flag is stored only after a `SeqCst` step that made
+  /// or read each mark ([`finish`](Self::finish)).
   #[inline]
   pub(crate) fn is_closed(&self) -> bool {
     self.closed.load(Ordering::Acquire)
@@ -881,7 +1022,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     if key.is_none() && self.is_closed() {
       return Poll::Ready(());
     }
-    let mut wakes = Wakes::new();
+    // The waker the place held, or the one a new waker replaced: dropped after the lock.
+    let mut spare: Option<Waker> = None;
     let mut fresh: Option<Waker> = None;
     let polled = loop {
       {
@@ -906,9 +1048,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
             State::Queued if !closed && closers.will_wake(place, waker) => break Poll::Pending,
             State::Queued if !closed => {
               if let Some(new) = fresh.take() {
-                let replaced = closers.set_waker(place, new);
-                drop(closers);
-                wakes.discard(replaced);
+                spare = closers.set_waker(place, new);
                 break Poll::Pending;
               }
             }
@@ -916,9 +1056,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
             // notify it: closed, and owed no wake. The place goes, with the waker it held.
             State::Queued => {
               let place = key.take().expect("the future is in line");
-              let (_, stored) = closers.remove(place);
-              drop(closers);
-              wakes.discard(stored);
+              spare = closers.remove(place).1;
               break Poll::Ready(());
             }
             // Notified by a close, which left its wake owed in the place: the place stays, with
@@ -933,8 +1071,14 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       // A clone is user code: it is made with the lock let go, and the line read again after it.
       fresh = Some(waker.clone());
     };
-    wakes.discard(fresh);
-    wakes.finish();
+    // The lock is let go. A `Wakes` only where the poll lets a waker go: the one its place held,
+    // the one a new waker replaced, or a clone it made and did not store.
+    if spare.is_some() || fresh.is_some() {
+      let mut wakes = Wakes::new();
+      wakes.discard(spare);
+      wakes.discard(fresh);
+      wakes.finish();
+    }
     polled
   }
 
@@ -952,9 +1096,12 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
           State::Notified | State::Closed => None,
         }
       };
-      let mut wakes = Wakes::new();
-      wakes.discard(stored);
-      wakes.finish();
+      // A `Wakes` only where the place held a waker.
+      if stored.is_some() {
+        let mut wakes = Wakes::new();
+        wakes.discard(stored);
+        wakes.finish();
+      }
     }
   }
 
@@ -971,19 +1118,17 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       // Each derived from two readings, `received` first, so that a difference is never below
       // what it was at the later reading; clamped to what the lane can hold, with no arithmetic
       // that can wrap or panic. A word that a defect drove below zero reads as a full lane.
+      let capacity = state.fixed.capacity;
       let queued = usize::try_from(committed.saturating_sub(received))
         .unwrap_or(usize::MAX)
-        .min(state.capacity);
+        .min(capacity);
       let held = usize::try_from(granted(word).saturating_sub(received))
         .unwrap_or(usize::MAX)
-        .min(state.capacity);
-      let remaining = state.capacity - held;
+        .min(capacity);
+      let remaining = capacity - held;
       Reading {
         queued,
-        reserved: state
-          .capacity
-          .saturating_sub(remaining)
-          .saturating_sub(queued),
+        reserved: capacity.saturating_sub(remaining).saturating_sub(queued),
         remaining,
         senders_waiting: state.reserves.parked(),
         receivers_waiting: state.arrivals.waiting(),
@@ -994,26 +1139,27 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     Snapshot::new(PerLane::from_array(readings), self.is_closed())
   }
 
+  /// Counts one more sender: a clone of one alive. `SeqCst`, as every step of the count
+  /// ([`sender_count`](Self::sender_count)).
   pub(crate) fn add_sender(&self) {
-    self.senders.fetch_add(1, Ordering::Relaxed);
+    self.senders.fetch_add(1, Ordering::SeqCst);
   }
 
   /// Counts one more sender where one is still alive, never from none: the last sender's drop
   /// closes the channel, and no sender is counted after it. `false` where the count reads 0.
   ///
-  /// `Relaxed`, as `add_sender`'s add is: the count's one atomic orders this add and the last
-  /// sender's decrement, and nothing is published through it. Where the add lands first, the
-  /// decrement does not reach 0 and closes nothing; where the decrement lands first, the count
-  /// reads 0, now and for ever.
+  /// `SeqCst`, the load and the compare-and-swap on success and on failure, as every step of the
+  /// count: `false` is an answer, a weak sender's `None`, and the read of 0 that decides it is that
+  /// answer's step in `S` ([`sender_count`](Self::sender_count)). The compare-and-swap orders this
+  /// add and the last sender's decrement. Where the add lands first, the decrement does not reach 0
+  /// and closes nothing; where the decrement lands first, the count reads 0, now and for ever.
   pub(crate) fn try_add_sender(&self) -> bool {
-    let mut count = self.senders.load(Ordering::Relaxed);
+    let mut count = self.senders.load(Ordering::SeqCst);
     while count != 0 {
-      match self.senders.compare_exchange_weak(
-        count,
-        count + 1,
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-      ) {
+      match self
+        .senders
+        .compare_exchange_weak(count, count + 1, Ordering::SeqCst, Ordering::SeqCst)
+      {
         Ok(_) => return true,
         Err(now) => count = now,
       }
@@ -1022,26 +1168,42 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   }
 
   /// The senders alive, read once: true at one instant, and no more.
+  ///
+  /// The count is an answer, here and in a weak sender's `None`
+  /// ([`try_add_sender`](Self::try_add_sender)), so this load is `SeqCst`, and so is every step of
+  /// the count. The load then reads what the last step before it in `S`, the one total order of
+  /// the `SeqCst` operations, left, and comes before every `SeqCst` step that the caller makes
+  /// after it, on this channel and on any other. A `Relaxed` step or load could leave a count that
+  /// `S` places after the caller's later steps: a thread that dropped a sender and then found
+  /// another channel empty, beside one that sent to that channel and then read the count from
+  /// before the drop.
   #[inline]
   pub(crate) fn sender_count(&self) -> usize {
-    self.senders.load(Ordering::Relaxed)
+    self.senders.load(Ordering::SeqCst)
   }
 
   /// The receivers alive, read once: true at one instant, and no more.
+  ///
+  /// `SeqCst`, and so is every step of the count, for the reason the senders' count is
+  /// ([`sender_count`](Self::sender_count)): the count is an answer, and this load is its step in
+  /// `S`.
   #[inline]
   pub(crate) fn receiver_count(&self) -> usize {
-    self.receivers.load(Ordering::Relaxed)
+    self.receivers.load(Ordering::SeqCst)
   }
 
-  /// The last sender gone closes the channel; what is queued can still be received.
+  /// The last sender gone closes the channel; what is queued can still be received. `SeqCst`, as
+  /// every step of the count ([`sender_count`](Self::sender_count)).
   pub(crate) fn drop_sender(&self) {
-    if self.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+    if self.senders.fetch_sub(1, Ordering::SeqCst) == 1 {
       self.close();
     }
   }
 
+  /// Counts one more receiver: a clone of one alive. `SeqCst`, as every step of the count
+  /// ([`receiver_count`](Self::receiver_count)).
   pub(crate) fn add_receiver(&self) {
-    self.receivers.fetch_add(1, Ordering::Relaxed);
+    self.receivers.fetch_add(1, Ordering::SeqCst);
   }
 
   /// The last receiver gone closes the channel and lets go of every queued item, as a `Vec` drops
@@ -1060,7 +1222,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// once every item is dropped, and a later one is dropped at once; where the thread is unwinding
   /// already, the first is disposed of too ([`Wakes::finish`]).
   pub(crate) fn drop_receiver(&self) {
-    if self.receivers.fetch_sub(1, Ordering::AcqRel) != 1 {
+    // `SeqCst`, as every step of the count (see `receiver_count`).
+    if self.receivers.fetch_sub(1, Ordering::SeqCst) != 1 {
       return;
     }
     let (_, sealed) = self.shut();
@@ -1119,7 +1282,7 @@ impl<T, L: Lane, Y: Policy<L>> Leftovers<'_, T, L, Y> {
     }
     while let Some(state) = shared.lanes.get(self.ring) {
       if let Some(popped) = state.ring.pop() {
-        if state.lookahead {
+        if state.fixed.lookahead {
           // `SeqCst`, as every store of `taken`.
           state.taken.store(popped.ordinal + 1, Ordering::SeqCst);
         }
@@ -1144,6 +1307,18 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Drain<'_, T, L, Y> {
       drop(item);
     }
   }
+}
+
+#[cfg(all(test, not(loom)))]
+std::thread_local! {
+  /// The snoozes of the doors' spins on this thread. A `const` count with no destructor.
+  static SNOOZES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// The snoozes of the doors' spins on this thread so far: how a law tells whether a door spun.
+#[cfg(all(test, not(loom)))]
+pub(crate) fn snoozes() -> usize {
+  SNOOZES.try_with(core::cell::Cell::get).unwrap_or(0)
 }
 
 #[cfg(test)]

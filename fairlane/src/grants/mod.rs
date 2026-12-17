@@ -24,7 +24,9 @@
 //! a cached limit was made from comes before each compare-and-swap that spends it, in the one total
 //! order of the `SeqCst` operations. Where the cache reads full, the take loads `received` once
 //! and compares again, with the truth: a refusal by the count is made only on a limit loaded after
-//! the word it compares.
+//! the word it compares. A blocking door's take can stop at the full cache instead, with no load
+//! of `received` ([`Grants::try_take_cached`]): it refuses nothing by the count then, and the door
+//! takes with the truth before it answers that the lane is full.
 //!
 //! **A unit back with no item,** a permit dropped unsent, a guard's unwind or a fan-out's
 //! give-back, is one `fetch_sub`, which reads both flags in the same step, and answers them. Where
@@ -85,6 +87,16 @@ pub(crate) enum Refusal {
   Waiting,
   /// Every unit of the lane's room is out.
   Full,
+}
+
+/// Why a take that loads no `received` took nothing ([`Grants::try_take_cached`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cached {
+  /// A refusal by a flag, as [`Grants::try_take`] answers it.
+  Refused(Refusal),
+  /// The cache of the lane's limit reads full beside the word the take compared, which counts
+  /// `granted` units out. It is no refusal by the count: the lane may have room all the same.
+  Full { granted: u64 },
 }
 
 /// The units a word counts as taken out.
@@ -283,6 +295,54 @@ impl Grants {
           fresh = true;
         }
         Err(refusal) => return Err(refusal),
+      }
+    }
+  }
+
+  /// [`try_take`](Self::try_take) on the cache of the limit alone, with no load of `received`: the
+  /// take of a blocking door, which waits at a full cache before it looks at the truth.
+  ///
+  /// It reads the word's flags first, and answers a refusal by one as `try_take` does. Then it
+  /// compares the word with the cache. Where the cache leaves room it takes, with `try_take`'s
+  /// loads and its compare-and-swap, so under `try_take`'s bound. Where the cache reads full it
+  /// answers [`Cached::Full`], with the `granted` of the word it compared, and refuses nothing by
+  /// the count: the cache may be stale, and its caller takes with the truth before it answers that
+  /// the lane is full.
+  ///
+  /// The counters see it as a take: its call, and each compare-and-swap it loses.
+  pub(crate) fn try_take_cached(&self) -> Result<(), Cached> {
+    counters::hit(Event::TakeCalls);
+    // `SeqCst`, and the flags read first, as by `try_take`: a refusal by one reads this word alone.
+    let mut word = self.word.load(Ordering::SeqCst);
+    if let Some(refusal) = flagged(word) {
+      return Err(Cached::Refused(refusal));
+    }
+    // `Acquire`, as `try_take`'s load of the cache, for its bound: the `SeqCst` load of `received`
+    // that the value was made from precedes, in `S`, each compare-and-swap that spends it.
+    let limit = self.limit.load(Ordering::Acquire);
+    loop {
+      match take(word, limit) {
+        Ok(next) => {
+          // `SeqCst` on success and on failure, as `try_take`'s.
+          match self
+            .word
+            .compare_exchange_weak(word, next, Ordering::SeqCst, Ordering::SeqCst)
+          {
+            Ok(_) => return Ok(()),
+            Err(seen) => {
+              counters::hit(Event::TakeCasFail);
+              word = seen;
+            }
+          }
+        }
+        // The count of the word compared: read `SeqCst`, by the load above or by the lost
+        // compare-and-swap that answered it. Nothing is decided on it here.
+        Err(Refusal::Full) => {
+          return Err(Cached::Full {
+            granted: granted(word),
+          });
+        }
+        Err(refusal) => return Err(Cached::Refused(refusal)),
       }
     }
   }

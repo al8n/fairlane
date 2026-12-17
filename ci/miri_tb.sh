@@ -43,4 +43,8 @@ export MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-disable-isolation -Zmiri-symbo
 # unit test. Suites that only repeat the sequential laws over many random seeds carry
 # `#[cfg_attr(miri, ignore)]`: interpreting them re-proves what one seed proves. The derive and the
 # bench member hold no `unsafe`.
+#
+# `--all-features` builds the lock that users get, `parking_lot`'s. A report from inside
+# `parking_lot` is a finding about that lock: report it with its text, and do not work around it,
+# as by a run with the feature off.
 cargo miri test -p fairlane --lib --target "$TARGET" --all-features

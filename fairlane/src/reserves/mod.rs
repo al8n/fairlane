@@ -67,11 +67,14 @@
 //! - **Who delivers a wake left owed.** A pass that grants more than one reserve leaves the wake
 //!   of each after the first owed in its place, and a close leaves owed the wake of every place it
 //!   closes. Before the seal the line holds the passes' wakes alone, and a call whose pass left
-//!   some takes out what it finds owed. From the seal on, every wake owed in the line is the
-//!   sealing call's. No pass grants after the seal and no join puts a place in, so nothing more is
-//!   left owed; and a call that did not seal reads the seal under the lock before each chunk it
-//!   takes, and stops there; nor does a reserve take one out, since it leaves its place once the
-//!   place is closed. So no call but the sealing one delivers a wake owed at the seal, and it
+//!   some takes out at most what its first look finds owed, so it ends. A wake it takes may be one
+//!   that a later pass left, since another call may have taken some of those it counted: any call
+//!   may deliver any wake owed in the line, and none is left owed with no call to deliver it. From
+//!   the seal on, every wake owed in the line is the sealing call's. No pass grants after the seal
+//!   and no join puts a place in, so nothing more is left owed; and a call that did not seal reads
+//!   the seal under the lock before each chunk it takes, and stops there; nor does a reserve take
+//!   one out, since it leaves its place once the place is closed. So no call but the sealing one
+//!   delivers a wake owed at the seal, and it
 //!   delivers each before it returns; a chunk that another call took out before the seal holds
 //!   none of the close's, which the seal leaves owed in its own hold of the lock.
 //! - **No user code runs while a place or a grant has no owner.** A reserve's [`Key`] stays in its
@@ -93,7 +96,7 @@ use crate::{
   grants::{Grants, Refusal, SEALED, Sealed, WAITING},
   reentry,
   sync::{AtomicUsize, Mutex, Ordering, lock, pair_fence},
-  waiters::{self, Key, State, Waiters},
+  waiters::{self, Key, Reach, State, Waiters},
   wake::{Spare, Wakes},
 };
 
@@ -101,8 +104,30 @@ use crate::{
 pub(crate) enum Wait {
   Start,
   /// In the line, or granted or closed and not yet told.
-  Waiting(Key),
+  Waiting {
+    key: Key,
+    /// Whether its join's look read other places queued before it, `WAITING` set already. The
+    /// bit is written at the join, and never again. A join that set the flag itself stands alone,
+    /// and so does one whose look stopped at a sealed word.
+    behind: bool,
+  },
   Done,
+}
+
+impl Wait {
+  /// Whether the reserve's place stands behind another, as its join read: false in no line.
+  #[inline]
+  pub(crate) fn behind(&self) -> bool {
+    matches!(self, Self::Waiting { behind: true, .. })
+  }
+
+  /// Marks the reserve's place as one that stands behind another.
+  #[inline]
+  fn stand_behind(&mut self) {
+    if let Self::Waiting { behind, .. } = self {
+      *behind = true;
+    }
+  }
 }
 
 /// What a reserve that left its line leaves its caller to run. None of it ran in the leave: a
@@ -220,7 +245,7 @@ impl Reserves {
           self.begin(grants, received, wait, waker.clone(), spare)
         }
       },
-      Wait::Waiting(_) => self.again(grants, wait, waker, spare, channel),
+      Wait::Waiting { .. } => self.again(grants, wait, waker, spare, channel),
       // Polled after it resolved: the future's contract leaves this open, and it never wakes.
       Wait::Done => Poll::Pending,
     }
@@ -256,7 +281,10 @@ impl Reserves {
     // The place goes in, room first, and its key into the future at once, before anything that
     // follows.
     line.make_room();
-    *wait = Wait::Waiting(line.insert(fresh, ()));
+    *wait = Wait::Waiting {
+      key: line.insert(fresh, ()),
+      behind: false,
+    };
     // `SeqCst`: this side of two pairs. This join counts its place, then looks; a receive moves
     // `received`, then loads this count; a unit given back with no item moves the word, then loads
     // this count where its step read neither flag. The later of the two loads in the one total
@@ -275,8 +303,10 @@ impl Reserves {
       let word = grants.load();
       // Older places are queued, and every unit the counts show free is owed a pass by a call
       // that has not returned, which grants them in line order. A join that granted them would
-      // hold wakers it has nowhere to run: it waits behind them.
+      // hold wakers it has nowhere to run: it waits behind them, and says so. The bit is read from
+      // this look alone, since only the line's holder sets the flag, and this join holds the line.
       if word & WAITING != 0 {
+        wait.stand_behind();
         break Poll::Pending;
       }
       // The seal read clear in this hold, so the word cannot read sealed here. Where it does all
@@ -295,7 +325,7 @@ impl Reserves {
         };
         // The place is collected in this same hold: its grant took out its own waker, and the
         // remove answers none.
-        let Wait::Waiting(key) = mem::replace(wait, Wait::Done) else {
+        let Wait::Waiting { key, .. } = mem::replace(wait, Wait::Done) else {
           unreachable!("the place went in above");
         };
         let (_, stored) = line.remove(key);
@@ -340,7 +370,7 @@ impl Reserves {
       {
         counters::hit(Event::ReserveLineLock);
         let mut line = lock(&self.line);
-        let Wait::Waiting(key) = &*wait else {
+        let Wait::Waiting { key, .. } = &*wait else {
           self.check(&line);
           return Poll::Pending;
         };
@@ -366,7 +396,7 @@ impl Reserves {
             }
           }
           State::Notified => {
-            let Wait::Waiting(key) = mem::replace(wait, Wait::Done) else {
+            let Wait::Waiting { key, .. } = mem::replace(wait, Wait::Done) else {
               unreachable!("the reserve is in the line");
             };
             let (_, stored) = line.remove(key);
@@ -405,7 +435,7 @@ impl Reserves {
   /// where its place is closed, whether it read the room sealed or found the place closed under
   /// the lock. A closed place stays, with the wake owed in it, for the sealing call.
   pub(crate) fn leave(&self, grants: &Grants, wait: &mut Wait) -> Left {
-    if !matches!(wait, Wait::Waiting(_)) {
+    if !matches!(wait, Wait::Waiting { .. }) {
       return Left::nothing();
     }
     // The seal first: where it reads set, the close has settled what this place held.
@@ -415,7 +445,7 @@ impl Reserves {
     let (stored, granted) = {
       counters::hit(Event::ReserveLineLock);
       let mut line = lock(&self.line);
-      let Wait::Waiting(key) = mem::replace(wait, Wait::Done) else {
+      let Wait::Waiting { key, .. } = mem::replace(wait, Wait::Done) else {
         unreachable!("the reserve is in the line");
       };
       self.quiet.parked.fetch_sub(1, Ordering::SeqCst);
@@ -455,7 +485,7 @@ impl Reserves {
   /// this line's lock, which that closer may still hold.
   fn sealed_in_line(&self, grants: &Grants, wait: &mut Wait) -> Option<Sealed> {
     debug_assert!(
-      matches!(wait, Wait::Waiting(_)),
+      matches!(wait, Wait::Waiting { .. }),
       "the reserve is in the line"
     );
     let sealed = grants.sealed()?;
@@ -702,11 +732,25 @@ impl Reserves {
   /// A seal takes this lock, and leaves its close's wakes owed in that hold. So a chunk taken in an
   /// earlier hold holds none of them, and none is taken in a later one: a call that did not seal
   /// delivers the wakes of grants alone, and the sealing call every wake its close leaves owed.
+  ///
+  /// **It takes out at most as many wakes as its first look finds owed** ([`Reach::Seen`]), so it
+  /// ends. A wake it takes may be one that a later pass left, since another call may have taken
+  /// some of those it counted: any call may deliver any wake owed in the line, after its own pass.
+  /// No wake is left owed with no call to deliver it. The caller of a pass comes here after its
+  /// pass, and its first look counts each wake of that pass, where the wake is still owed then,
+  /// neither taken out by another call nor taken off by its reserve, polled first. So at every
+  /// instant the wakes owed number no more than what the calls under way here may still take, by
+  /// their counts, and the wakes of passes whose callers have not looked yet. A call ends short of
+  /// its count only where it finds none left, or at the seal, which leaves the rest to the sealing
+  /// call. And no call waits on the grants of others: one with no count could go on taking one
+  /// lane's wakes for as long as grants go on there, while a reserve that it granted in another
+  /// lane waited for it.
   pub(crate) fn take_granted(&self, grants: &Grants, each: impl FnMut(Waker)) {
     waiters::drain_owed(
       &self.line,
       Some(Event::ReserveLineLock),
       || grants.sealed().is_some(),
+      Reach::Seen,
       each,
     );
   }
@@ -728,6 +772,22 @@ impl Reserves {
   pub(crate) fn hold(&self) -> crate::sync::MutexGuard<'_, Waiters> {
     counters::hit(Event::ReserveLineLock);
     lock(&self.line)
+  }
+
+  /// The address and the length of each of its two groups, the line and its counts, for the law
+  /// that no two groups of a lane's state share a cache line.
+  #[cfg(test)]
+  pub(crate) fn spans(&self) -> [(usize, usize); 2] {
+    [
+      (
+        core::ptr::from_ref(&self.line).addr(),
+        size_of_val(&self.line),
+      ),
+      (
+        core::ptr::from_ref(&self.quiet).addr(),
+        size_of_val(&self.quiet),
+      ),
+    ]
   }
 }
 

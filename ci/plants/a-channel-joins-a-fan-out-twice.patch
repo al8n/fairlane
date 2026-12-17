@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index e6ac80c..dfc2ebe 100644
+index f80e455..cc41853 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -455,11 +455,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
-     let (answer, old) = {
+@@ -600,11 +600,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+     let outcome = {
        counters::hit(Event::BroadcastLock);
        let mut subscribers = lock(&shared.subscribers);
 -      let present = subscribers
@@ -14,4 +14,4 @@ index e6ac80c..dfc2ebe 100644
 +      let present: Option<SubscriberId> = None;
        match present {
          // A refusal changes nothing. The sender is handed back once the lock is let go.
-         Some(id) => (Err(AlreadySubscribed::new(id, sender)), None),
+         Some(id) => Ok((Err(AlreadySubscribed::new(id, sender)), None)),
