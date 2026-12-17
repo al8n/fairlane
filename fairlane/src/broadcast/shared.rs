@@ -240,8 +240,6 @@ struct Shared<T, L: Lane, Y: Policy<L>> {
   /// The set's version: the address of the present list ([`version_of`]). Moved under the lock
   /// whenever the list is replaced, and read without it.
   version: AtomicUsize,
-  /// The present subscribers: `subscriber_count`.
-  count: AtomicUsize,
   /// The departures nobody has taken yet: `take_departed`'s first read, which answers `None` where
   /// it reads none. Moved under the lock, in the hold that changes the departures, and `SeqCst` at
   /// every step ([`take_departed`](Broadcast::take_departed)).
@@ -341,7 +339,7 @@ impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
   }
 
   /// Records the departure of `entry`, where it has not left yet: its mark, its id among the
-  /// departures, and the two counts. Answers whether THIS call marked it: many sends may find one
+  /// departures, and their count. Answers whether THIS call marked it: many sends may find one
   /// dead subscriber, and its departure is recorded once. The caller sheds it in the same hold.
   fn mark(&mut self, shared: &Shared<T, L, Y>, entry: &Subscriber<T, L, Y>) -> bool {
     if entry.left.load(Ordering::SeqCst) {
@@ -353,7 +351,6 @@ impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
     // sheds the subscriber after this, in the same hold: the count rises in `S` before the set's
     // version moves.
     shared.recorded.fetch_add(1, Ordering::SeqCst);
-    shared.count.fetch_sub(1, Ordering::Relaxed);
     true
   }
 }
@@ -369,7 +366,6 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         waiting: Waiters::new(),
       }),
       version,
-      count: AtomicUsize::new(0),
       recorded: AtomicUsize::new(0),
     }
   }
@@ -494,7 +490,6 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
             left: AtomicBool::new(false),
           });
           let next = joined(&subscribers.list, entry);
-          shared.count.fetch_add(1, Ordering::Relaxed);
           (Ok(fresh), Some(subscribers.install(shared, next)))
         }
       }
@@ -557,7 +552,6 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
         return false;
       };
       entry.left.store(true, Ordering::SeqCst);
-      shared.count.fetch_sub(1, Ordering::Relaxed);
       subscribers.shed(shared)
     };
     shared.changed(old);
@@ -567,7 +561,18 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// The present subscribers, read once: true at one instant during the call, and no more.
   #[inline]
   pub fn subscriber_count(&self) -> usize {
-    self.shared.count.load(Ordering::Relaxed)
+    // The list's own length, read under the fan-out's lock. The count is an answer, and the set it
+    // counts is the list, which a change installs, with the version, in one hold of this lock. So
+    // the reading is the list of one hold, and the lock orders it against every change: a change
+    // whose hold came first happens before every later step of this caller's, and its steps come
+    // before each of the caller's later `SeqCst` steps in `S`, the one total order of the `SeqCst`
+    // operations; a change whose hold comes after this one follows every earlier step of the
+    // caller's. A count in an atomic of its own, beside the list, would be ordered by nothing with
+    // `Relaxed` steps; with `SeqCst` ones it would still be a second word, moved in a step of its
+    // own beside the version's, while the list's own length needs no argument that the two agree.
+    // No door reads the count, so its lock costs no send anything.
+    counters::hit(Event::BroadcastLock);
+    lock(&self.shared.subscribers).list.len()
   }
 
   /// Takes the oldest departure that nobody has taken yet: the id of a subscriber that left
