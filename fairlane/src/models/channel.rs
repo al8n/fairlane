@@ -1385,6 +1385,10 @@ fn mr7_a_join_behind_a_line_grants_nobody() {
 /// which they keep. A taker that read the flag set has seen the pop, so its load of `received`
 /// reads 1, and its limit is 2: it takes where the word still reads one unit out, and is refused
 /// only where the other taker's unit is in the word.
+///
+/// A take holds a handle on the channel, which a refusal hands back. Each taker's is made before
+/// any thread runs, and a refused one goes back to the main thread, so that a taker's steps are
+/// its read of the flag and its take.
 #[test]
 fn mr3_two_takers_and_a_popper_through_a_stale_limit() {
   use crate::permit::Unit;
@@ -1393,6 +1397,7 @@ fn mr3_two_takers_and_a_popper_through_a_stale_limit() {
     let (tx, rx) = channel(1);
     tx.try_send(Single, 0).unwrap();
     let popped = Arc::new(AtomicBool::new(false));
+    let handles = (tx.shared_arc().clone(), tx.shared_arc().clone());
     let popper = {
       let popped = popped.clone();
       thread::spawn(move || {
@@ -1402,25 +1407,25 @@ fn mr3_two_takers_and_a_popper_through_a_stale_limit() {
         rx
       })
     };
-    let taker = |tx: Sender<u8>, popped: Arc<AtomicBool>| {
+    let taker = |tx: Sender<u8>, handle, popped: Arc<AtomicBool>| {
       thread::spawn(move || {
         let saw = popped.load(SeqCst);
-        let unit = Unit::try_take(&tx, 0, Single).ok();
+        let unit = Unit::try_take(handle, 0, Single);
         (saw, unit, tx)
       })
     };
-    let first = taker(tx.clone(), popped.clone());
-    let second = taker(tx.clone(), popped);
+    let first = taker(tx.clone(), handles.0, popped.clone());
+    let second = taker(tx.clone(), handles.1, popped);
     let rx = popper.join().unwrap();
     let (first_saw, first_unit, first_tx) = first.join().unwrap();
     let (second_saw, second_unit, second_tx) = second.join().unwrap();
     assert!(
-      first_unit.is_none() || second_unit.is_none(),
+      first_unit.is_err() || second_unit.is_err(),
       "a lane of capacity 1 held two units"
     );
     if first_saw || second_saw {
       assert!(
-        first_unit.is_some() || second_unit.is_some(),
+        first_unit.is_ok() || second_unit.is_ok(),
         "`Full` was answered of a lane that had room throughout the call"
       );
     }
