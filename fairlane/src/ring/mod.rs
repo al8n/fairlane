@@ -537,11 +537,15 @@ impl<T, S: Copy> Ring<T, S> {
 
   /// Closed and empty. Once true it stays true: no push is committed after the mark.
   ///
-  /// The head read may be `Relaxed`: once the mark is set the tail no longer moves, and head never
-  /// passes it, so a head read newer than the tail read only confirms the end.
+  /// Both reads are `SeqCst`, head first, as `is_empty`'s. An answer of "ended" is a step in `S`,
+  /// the one total order of the `SeqCst` operations, so a receive that answers it is ordered
+  /// against every other `SeqCst` step, on this lane and on any other. A `Relaxed` head read could
+  /// see a pop that `S` places after the receive's own later steps: the receive would answer
+  /// "ended" for a lane whose last item another call took only after it sent to a lane that the
+  /// same receive then reads empty.
   #[inline]
   pub(crate) fn is_ended(&self) -> bool {
-    let head = self.head.load(Ordering::Relaxed);
+    let head = self.head.load(Ordering::SeqCst);
     let tail = self.tail.load(Ordering::SeqCst);
     tail & MARK != 0 && head >= tail & !MARK
   }
