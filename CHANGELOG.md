@@ -16,6 +16,9 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - `Snapshot::remaining` is derived from two readings, where 0.1 read one word: while a reserve
   waits, it can show free units for an instant. Before the call that gave them back returns, they
   go to the waiting reserves, oldest first, and what is left once none waits is free.
+- The MSRV is 1.95, where 0.1 took 1.85.
+- A new feature, `parking_lot`, on by default: the crate's locks are `parking_lot`'s, and std's
+  without it. On `wasm32-unknown-unknown` they are std's whatever it reads.
 
 ## 0.1.1 (2026-12-04)
 

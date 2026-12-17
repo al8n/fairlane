@@ -1,15 +1,33 @@
-//! The atomics and cells the crate's concurrent code uses: std's, or loom's under `cfg(loom)`.
-//! Everything that loom must see goes through here.
+//! The atomics, cells and locks the crate's concurrent code uses: std's, or loom's under
+//! `cfg(loom)`, and the locks `parking_lot`'s where its feature is on. Everything that loom must see
+//! goes through here.
+//!
+//! **The lock is chosen once, here,** and no call site names its type or its error: each takes it
+//! through `lock`, and a test door through `try_lock`.
+//!
+//! - Under `cfg(loom)`, loom's.
+//! - With the `parking_lot` feature, `parking_lot`'s, on every target but `wasm32-unknown-unknown`.
+//! - Else std's, tried under a backoff before it is taken.
+//!
+//! **On `wasm32-unknown-unknown` the lock is std's, whatever the feature reads.** `parking_lot`
+//! cannot park a thread there without its own `nightly` feature, and a contended lock would abort
+//! the process. std's lock parks there through the wasm atomic wait, where std is built with
+//! atomics; and without atomics that target runs one thread. The crate's manifest keeps
+//! `parking_lot` out of that target's build, by the same condition.
+//!
+//! **No behaviour differs between the locks.** Every critical section of the crate leaves its state
+//! whole before it can panic, so the state behind a lock that a panic poisoned is sound: std's
+//! poison is read through, and `parking_lot`'s lock has none.
 
 #[cfg(not(loom))]
 pub(crate) use std::sync::{
-  Arc, Mutex, MutexGuard, Weak,
+  Arc, Weak,
   atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 #[cfg(loom)]
 pub(crate) use loom::sync::{
-  Arc, Mutex, MutexGuard,
+  Arc,
   atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -73,14 +91,87 @@ mod weak {
   }
 }
 
-/// Locks `mutex`, reading through a poison: every critical section of the crate leaves its state
-/// whole before it can panic, so the state behind a poisoned lock is sound.
-#[inline]
-pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-  mutex
-    .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
+// The one choice of the lock: the first arm whose condition holds. It names the target that never
+// takes `parking_lot`'s lock once, for both arms; the law after it names that target again, to
+// check the choice.
+cfg_select! {
+  loom => {
+    pub(crate) use loom::sync::{Mutex, MutexGuard};
+
+    /// Locks `mutex`, reading through a poison, as std's lock is read.
+    #[inline]
+    pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+      mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Locks `mutex` where it is free, reading through a poison: `None` only where it is held.
+    #[cfg(test)]
+    pub(crate) fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+      match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+      }
+    }
+  }
+  all(feature = "parking_lot", not(all(target_family = "wasm", target_os = "unknown"))) => {
+    pub(crate) use parking_lot::{Mutex, MutexGuard};
+
+    /// Locks `mutex`. `parking_lot`'s lock spins a little before it parks, and has no poison.
+    #[inline]
+    pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+      mutex.lock()
+    }
+
+    /// Locks `mutex` where it is free: `None` only where it is held.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+      mutex.try_lock()
+    }
+  }
+  _ => {
+    pub(crate) use std::sync::{Mutex, MutexGuard};
+
+    /// Locks `mutex`: tried under a backoff until the backoff is completed, and only then taken.
+    /// A poison is read through, at both.
+    ///
+    /// std's contended path enters the kernel, with two system calls on macOS, where a `try_lock`
+    /// never does. No critical section of the crate runs user code or waits for anyone, so a
+    /// holder is often gone within the backoff.
+    #[inline]
+    pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+      let backoff = crossbeam_utils::Backoff::new();
+      while !backoff.is_completed() {
+        if let Some(guard) = try_lock(mutex) {
+          return guard;
+        }
+        backoff.snooze();
+      }
+      mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Locks `mutex` where it is free, reading through a poison: `None` only where it is held.
+    #[inline]
+    pub(crate) fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+      match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+      }
+    }
+  }
 }
+
+// On `wasm32-unknown-unknown` the lock is std's whatever the feature reads. This compiles only
+// where the choice above names std's `Mutex` on that target, and the cross build of the target
+// checks it.
+#[cfg(all(target_family = "wasm", target_os = "unknown", not(loom)))]
+const _: fn(Mutex<()>) -> std::sync::Mutex<()> = core::convert::identity;
 
 /// The store-buffering pairs of a wait, and nothing else. There are three such pairs.
 ///
@@ -216,3 +307,6 @@ impl Spin {
     }
   }
 }
+
+#[cfg(all(test, not(loom)))]
+mod tests;

@@ -393,10 +393,10 @@ pub(crate) mod pool {
     };
     *only.held.get_mut() = FREE;
     let _ = POOL.try_with(move |pool| {
-      if let Ok(mut pool) = pool.try_borrow_mut() {
-        if let Some(slot) = pool.iter_mut().find(|slot| slot.is_none()) {
-          *slot = Some(receive);
-        }
+      if let Ok(mut pool) = pool.try_borrow_mut()
+        && let Some(slot) = pool.iter_mut().find(|slot| slot.is_none())
+      {
+        *slot = Some(receive);
       }
     });
   }

@@ -287,10 +287,10 @@ impl<X> Waiters<X> {
   pub(crate) fn close_all(&mut self) -> usize {
     let notified = self.notified;
     for slot in &mut self.slots {
-      if let Slot::Taken(entry) = slot {
-        if entry.state == State::Notified {
-          entry.state = State::Closed;
-        }
+      if let Slot::Taken(entry) = slot
+        && entry.state == State::Notified
+      {
+        entry.state = State::Closed;
       }
     }
     self.notified = 0;
