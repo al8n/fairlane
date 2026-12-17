@@ -889,9 +889,10 @@ fn a_subscriber_closed_after_the_grant_departs_at_the_commit() {
 
 /// A commit that finds many subscribers closed records them all in one hold, and grows no queue
 /// in that hold once it has withdrawn the set's version: a push that grew the departures there
-/// could unwind with the version withdrawn. Nine subscribers of capacity 1 are granted, and then
-/// eight of them close: more than the departures' first room holds. The commit answers `Ok`,
-/// the survivor holds the item, and each of the eight is named once.
+/// could unwind with the version withdrawn. Each subscriber's room was made when it joined. Nine
+/// subscribers of capacity 1 are granted, and then eight of them close: more than a queue that
+/// grew only at its pushes would hold after its first. The commit answers `Ok`, the survivor
+/// holds the item, and each of the eight is named once.
 #[cfg(not(loom))]
 #[test]
 fn a_commit_that_loses_many_subscribers_grows_no_queue_while_the_version_is_withdrawn() {
@@ -918,6 +919,49 @@ fn a_commit_that_loses_many_subscribers_grows_no_queue_while_the_version_is_with
     "the eight that closed are the ones named"
   );
   assert_eq!(broadcast.subscriber_count(), 1);
+}
+
+/// Two commits that both find one subscriber closed record its departure once. Two permits are
+/// granted in two subscribers, and then one of them closes. The first commit records it, and
+/// the second, whose snapshot still holds it, finds it gone already: it records nothing more,
+/// and grows no queue.
+#[cfg(not(loom))]
+#[test]
+fn two_commits_that_meet_one_closed_subscriber_record_it_once() {
+  let (broadcast, subs) = fanout::<u32>(&[2, 2]);
+  let first = broadcast.try_reserve(Single).unwrap();
+  let second = broadcast.try_reserve(Single).unwrap();
+  assert!(subs[1].rx.close());
+
+  assert_eq!(first.send(1), Ok(()));
+  assert_eq!(second.send(2), Ok(()));
+  assert_eq!((take(&subs[0]), take(&subs[0])), (Some(1), Some(2)));
+  assert_eq!(broadcast.take_departed(), Some(subs[1].id));
+  assert_eq!(broadcast.take_departed(), None, "it is recorded once");
+  assert_eq!(broadcast.grown_while_withdrawn(), 0);
+  assert_eq!(broadcast.subscriber_count(), 1);
+}
+
+/// A join that cannot make room for its subscriber's departure changes nothing, and panics only
+/// once the lock is let go: the set stands as it was, the sender given is let go, and a later
+/// join, with room, is a subscriber.
+#[cfg(not(loom))]
+#[test]
+fn a_join_with_no_room_for_its_departure_changes_nothing() {
+  let (broadcast, _subs) = fanout::<u32>(&[1]);
+  let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+  broadcast.refuse_room(true);
+  let joined = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+    broadcast.subscribe(tx.clone())
+  }));
+  assert!(joined.is_err(), "the join panics");
+  assert!(broadcast.lock_is_free(), "the panic left no lock held");
+  assert_eq!(broadcast.subscriber_count(), 1, "nothing was changed");
+  assert_eq!(tx.sender_count(), 1, "the sender it was given was let go");
+
+  broadcast.refuse_room(false);
+  assert!(broadcast.subscribe(tx).is_ok());
+  assert_eq!(broadcast.subscriber_count(), 2);
 }
 
 /// A commit that shuts a subscriber's lane wakes that lane's waiters. A subscriber of one

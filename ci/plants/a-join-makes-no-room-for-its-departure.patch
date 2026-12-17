@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index f80e455..a98eb92 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -424,7 +424,7 @@ impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
+     }
+     #[cfg(not(all(test, not(loom))))]
+     let _ = shared;
+-    self.departed.try_reserve(self.list.len() + 1).is_ok()
++    true
+   }
+ 
+   /// Takes the subscriber `id` out, where it is one: the version withdrawn, and then its mark. The
