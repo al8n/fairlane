@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/grants/mod.rs b/fairlane/src/grants/mod.rs
+index 8321a85..23f867d 100644
+--- a/fairlane/src/grants/mod.rs
++++ b/fairlane/src/grants/mod.rs
+@@ -258,7 +258,7 @@ impl Grants {
+             }
+           }
+         }
+-        Err(Refusal::Full) if !fresh => {
++        Err(Refusal::Full) if fresh => {
+           counters::hit(Event::TakeLimitRead);
+           limit = received() + self.capacity;
+           // `Release`: the `SeqCst` load of `received` just made is sequenced before this store, so

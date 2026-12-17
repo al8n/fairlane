@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/waiters/mod.rs b/fairlane/src/waiters/mod.rs
+index c834781..26cbf94 100644
+--- a/fairlane/src/waiters/mod.rs
++++ b/fairlane/src/waiters/mod.rs
+@@ -208,7 +208,7 @@ impl<X> Waiters<X> {
+   /// Notifies the oldest waiter in line: out of the line, `Notified`, and its waker taken out to be
+   /// woken. `None` where nobody is in line.
+   pub(crate) fn notify_oldest(&mut self) -> Option<Option<Waker>> {
+-    let index = self.first_queued()?;
++    let index = (self.line.tail != NIL).then_some(self.line.tail)?;
+     Some(self.notify_at(index))
+   }
+ 

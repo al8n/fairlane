@@ -1,0 +1,16 @@
+diff --git a/fairlane/src/ring/mod.rs b/fairlane/src/ring/mod.rs
+index 447aef2..10d0358 100644
+--- a/fairlane/src/ring/mod.rs
++++ b/fairlane/src/ring/mod.rs
+@@ -600,9 +600,9 @@ impl<T, S: Copy> Iterator for Run<'_, T, S> {
+     if self.next == self.end {
+       return None;
+     }
+-    let position = self.next;
++    let position = self.end - 1;
+     // Past `position` before its read, so that no path reads it twice.
+-    self.next = position + 1;
++    self.end = position;
+     let ring = self.ring;
+     // SAFETY: the run's claim, a compare-and-swap of the head from its first position to `end`,
+     // moved the head over `position`, so the run owns it: until the claim succeeded the head read

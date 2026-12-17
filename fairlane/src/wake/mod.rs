@@ -105,15 +105,15 @@ pub(crate) fn wake(waker: Option<Waker>) {
   }
 }
 
-/// How many wakers [`Staged`] keeps without allocating: a single receive grants room to one
-/// reserve at most, and a batch that grants room to no more than this many allocates nothing.
+/// How many wakers [`Staged`] keeps without allocating: a call that grants room to no more than
+/// this many reserves allocates nothing.
 const STAGED_INLINE: usize = 8;
 
-/// The wakers of the reserves a receive grants room to, kept until the receive has taken every
-/// item, given back every unit, left its lines and chained, and woken then: by
-/// [`wake`](Self::wake), or, where it is dropped first, as on an unwind, by its drop.
+/// The wakers of the reserves a call grants room to, kept until the call has made every change of
+/// its own state, and woken then: by [`wake`](Self::wake), or, where it is dropped first, as on an
+/// unwind, by its drop. A fan-out's send keeps those of its give-backs in one.
 ///
-/// Only a waker that exists is kept: a unit given back to nobody keeps nothing, so a batch that
+/// Only a waker that exists is kept: a unit given back to nobody keeps nothing, so a call that
 /// grants room to nobody allocates nothing. The first wakers are inline; the rest go into a `Vec`,
 /// as std grows it.
 pub(crate) struct Staged {

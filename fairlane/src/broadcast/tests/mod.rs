@@ -896,9 +896,12 @@ fn a_commit_that_shuts_a_lane_wakes_its_waiters() {
   use crate::ring::LAST;
 
   let broadcast = Broadcast::<u32>::new();
-  let spent = join(&broadcast, 2);
+  let spent = {
+    let (tx, rx) = crate::channel::bounded_from::<u32>(cap(2), LAST + 1).unwrap();
+    let id = broadcast.subscribe(tx.clone()).unwrap();
+    Sub { id, tx, rx }
+  };
   let other = join(&broadcast, 1);
-  spent.tx.shared().lane_at(0).ring.skip_to(LAST + 1);
 
   let plain = spent.tx.try_reserve(Single).unwrap();
   let permit = broadcast.try_reserve(Single).unwrap();

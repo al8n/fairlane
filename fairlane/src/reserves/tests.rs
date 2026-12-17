@@ -7,11 +7,11 @@ use std::{
 use crate::{
   Closed, Receiver, Sender, Single, TryReserveError,
   channel::bounded,
-  remaining::{Remaining, closed},
+  grants::{Grants, granted},
   reserves::{Reserves, Wait},
   sync::lock,
   testing::{Faults, Probe, poll_with},
-  wake::Spare,
+  wake::{Spare, Wakes},
 };
 
 fn channel_of_one() -> (Sender<u32>, Receiver<u32>) {
@@ -242,28 +242,45 @@ fn a_waker_may_drop_a_reserve_of_its_own_lane() {
   assert_eq!(tx.snapshot().senders_waiting(Single), 0);
 }
 
+/// A reserve whose join does not end in line. A sealed room makes no place: the join reads the
+/// seal, and answers its proof. A unit that came back is granted to the joiner's own place, the
+/// only one queued, and collected in that same hold: afterwards nobody is queued, and nobody is
+/// counted as waiting.
 #[test]
-fn a_reserve_that_does_not_join_the_line_makes_no_room_in_it() {
+fn a_reserve_that_does_not_wait_leaves_the_line_as_it_was() {
   let reserves = Reserves::new();
   let (_, waker) = Probe::new();
-  let shut = Remaining::new(0);
-  shut.update(|current| closed(current, 0));
-  let came_back = Remaining::new(1);
-  for (remaining, granted) in [(&shut, false), (&came_back, true)] {
-    let mut wait = Wait::Start;
-    let mut spare = Spare::new();
-    let verdict = reserves.begin(remaining, &mut wait, waker.clone(), &mut spare);
-    assert!(
-      matches!(verdict, Poll::Ready(answer) if answer.is_ok() == granted),
-      "a sealed room answers with its proof, and a unit that came back is taken"
-    );
-    assert!(matches!(wait, Wait::Done));
-  }
+  let shut = Grants::new(0);
+  let _sealed = shut.seal(0);
+  let mut wait = Wait::Start;
+  let mut spare = Spare::new();
+  let verdict = reserves.begin(&shut, || 0, &mut wait, waker.clone(), &mut spare);
+  assert!(
+    matches!(verdict, Poll::Ready(Err(_))),
+    "a sealed room answers with its proof"
+  );
+  assert!(matches!(wait, Wait::Done));
   assert_eq!(
     lock(&reserves.line).room(),
     0,
-    "no place was made for either"
+    "a sealed room makes no place"
   );
+
+  let came_back = Grants::new(1);
+  let mut wait = Wait::Start;
+  let mut spare = Spare::new();
+  let verdict = reserves.begin(&came_back, || 0, &mut wait, waker.clone(), &mut spare);
+  assert!(
+    matches!(verdict, Poll::Ready(Ok(()))),
+    "a unit that came back is the joiner's"
+  );
+  assert!(matches!(wait, Wait::Done));
+  assert_eq!(
+    lock(&reserves.line).queued(),
+    0,
+    "the joiner's place was granted and collected in one hold"
+  );
+  assert_eq!(reserves.parked(), 0, "nobody is counted as waiting");
 }
 
 /// A reserve that found no room, and goes to join the line, reads the seal first. Beside a closer
@@ -278,8 +295,8 @@ fn a_reserve_about_to_join_reads_the_seal_before_the_lock() {
   };
 
   let reserves = Reserves::new();
-  let remaining = Remaining::new(0);
-  let _sealed = reserves.close(&remaining);
+  let grants = Grants::new(0);
+  let _sealed = reserves.close(&grants);
   let (_, waker) = Probe::new();
   let (told, waited) = thread::scope(|scope| {
     // This thread is the closer: its seal is set, and it has not let the line's lock go.
@@ -287,7 +304,7 @@ fn a_reserve_about_to_join_reads_the_seal_before_the_lock() {
     let running = scope.spawn(|| {
       let mut wait = Wait::Start;
       let mut spare = Spare::new();
-      let verdict = reserves.begin(&remaining, &mut wait, waker.clone(), &mut spare);
+      let verdict = reserves.begin(&grants, || 0, &mut wait, waker.clone(), &mut spare);
       matches!(verdict, Poll::Ready(Err(_))) && matches!(wait, Wait::Done)
     });
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -304,4 +321,159 @@ fn a_reserve_about_to_join_reads_the_seal_before_the_lock() {
     "a reserve about to join waited for the line's lock"
   );
   assert!(told, "it answered the seal's proof, and its wait is over");
+}
+
+/// A reserve dropped beside a close, which read the seal before the seal and takes the line's lock
+/// after it. It finds its place closed, and leaves the place, with the wake that the close left
+/// owed in it, to the call that sealed: that call's dispatch runs the wake. The read before the
+/// seal is stood for by a room that no close has sealed: the word as that read found it. A loom
+/// model cannot judge this drop by what it leaves: one made before the seal leaves with its place
+/// and its waker, and is owed no wake.
+#[test]
+fn a_dropped_reserve_that_finds_its_place_closed_leaves_its_wake_owed() {
+  let reserves = Reserves::new();
+  let room = Grants::new(0);
+  let (probe, waker) = Probe::new();
+  let mut wait = Wait::Start;
+  let mut spare = Spare::new();
+  assert!(
+    reserves
+      .begin(&room, || 0, &mut wait, waker.clone(), &mut spare)
+      .is_pending(),
+    "a lane with no room puts the reserve in line"
+  );
+  let (_, mine) = reserves.close(&room);
+  assert!(mine, "this close sealed the room");
+
+  let read_before_the_seal = Grants::new(0);
+  let left = reserves.leave(&read_before_the_seal, &mut wait);
+  assert!(matches!(wait, Wait::Done), "the reserve's wait is over");
+  assert_eq!(reserves.parked(), 0, "the reserve is counted out once");
+  assert!(left.granted.is_none(), "a closed place passes on no grant");
+  let mut wakes = Wakes::new();
+  left.run(&mut wakes);
+  reserves.dispatch(&mut wakes);
+  wakes.finish();
+  assert!(
+    probe.take(),
+    "a close's wake was dropped by the reserve it was owed to"
+  );
+}
+
+/// A unit given back with no item, as a permit dropped unsent gives it, after a close has sealed
+/// the room, beside the closer that sealed it, paused inside the line's lock: every place closed
+/// and the seal set, and `in_line` not yet stored at zero, so it still reads the place that close
+/// closed. The give-back's own step reads the seal, and it returns with no pass, with no load of
+/// `in_line` and no lock. On real threads, under a timeout.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_give_back_on_a_sealed_word_waits_for_no_closer() {
+  use std::{
+    thread,
+    time::{Duration, Instant},
+  };
+
+  let reserves = Reserves::new();
+  let grants = Grants::new(1);
+  assert_eq!(grants.try_take(|| 0), Ok(()), "the permit's unit");
+  let (_, waker) = Probe::new();
+  let mut wait = Wait::Start;
+  let mut spare = Spare::new();
+  assert!(
+    reserves
+      .begin(&grants, || 0, &mut wait, waker.clone(), &mut spare)
+      .is_pending(),
+    "a lane with no room puts the reserve in line"
+  );
+  let (pass, waited) = thread::scope(|scope| {
+    // This thread is the closer, paused inside the line's lock: every place closed and the seal
+    // set, and the count of places queued not yet stored.
+    let mut held = lock(&reserves.line);
+    let settled = held.close_all();
+    let _sealed = grants.seal(settled);
+    assert_eq!(
+      reserves.quiet.in_line.load(SeqCst),
+      1,
+      "the count still reads the place the close closed"
+    );
+    let running = scope.spawn(|| reserves.release(&grants, || 0));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !running.is_finished() && Instant::now() < deadline {
+      thread::sleep(Duration::from_millis(1));
+    }
+    let waited = !running.is_finished();
+    // The closer's last step, and the lock let go, so that a give-back that did wait can end, and
+    // the scope can join it.
+    reserves.quiet.in_line.store(0, SeqCst);
+    drop(held);
+    (running.join().unwrap(), waited)
+  });
+  assert!(
+    !waited,
+    "a permit dropped on a sealed word waited for the line's lock"
+  );
+  assert!(
+    pass.first.is_none() && !pass.more,
+    "a give-back on a sealed word granted"
+  );
+  assert_eq!(granted(grants.load()), 0, "the unit went back");
+}
+
+/// A receive's half of the room, once it has taken the lane's one item, after a close has sealed
+/// the room, beside the closer that sealed it, paused inside the line's lock: every place closed
+/// and the seal set, and `in_line` not yet stored at zero, so it still reads the place that close
+/// closed. The receive's load of `in_line` reads that place, and its load of the word reads the
+/// seal: it returns with no pass and no lock. On real threads, under a timeout.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_receive_on_a_sealed_word_waits_for_no_closer() {
+  use std::{
+    thread,
+    time::{Duration, Instant},
+  };
+
+  let reserves = Reserves::new();
+  let grants = Grants::new(1);
+  assert_eq!(grants.try_take(|| 0), Ok(()), "the item's unit");
+  let (_, waker) = Probe::new();
+  let mut wait = Wait::Start;
+  let mut spare = Spare::new();
+  assert!(
+    reserves
+      .begin(&grants, || 0, &mut wait, waker.clone(), &mut spare)
+      .is_pending(),
+    "a lane with no room puts the reserve in line"
+  );
+  let (pass, waited) = thread::scope(|scope| {
+    // This thread is the closer, paused inside the line's lock: every place closed and the seal
+    // set, and the count of places queued not yet stored.
+    let mut held = lock(&reserves.line);
+    let settled = held.close_all();
+    let _sealed = grants.seal(settled);
+    assert_eq!(
+      reserves.quiet.in_line.load(SeqCst),
+      1,
+      "the count still reads the place the close closed"
+    );
+    // The receive took the item: the lane's `received` reads 1.
+    let running = scope.spawn(|| reserves.after_receive(&grants, || 1));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !running.is_finished() && Instant::now() < deadline {
+      thread::sleep(Duration::from_millis(1));
+    }
+    let waited = !running.is_finished();
+    // The closer's last step, and the lock let go, so that a receive that did wait can end, and
+    // the scope can join it.
+    reserves.quiet.in_line.store(0, SeqCst);
+    drop(held);
+    (running.join().unwrap(), waited)
+  });
+  assert!(
+    !waited,
+    "a receive on a sealed word waited for the line's lock"
+  );
+  assert!(
+    pass.first.is_none() && !pass.more,
+    "a receive's pass on a sealed word granted"
+  );
 }

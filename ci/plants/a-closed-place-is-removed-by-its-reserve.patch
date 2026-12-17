@@ -1,0 +1,25 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index d28d2ac..dd47014 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -374,7 +374,10 @@ impl Reserves {
+           // does where the seal reads set: both are the sealing call's, which runs that wake
+           // before it returns.
+           State::Closed => {
+-            *wait = Wait::Done;
++            let Wait::Waiting(key) = mem::replace(wait, Wait::Done) else {
++              unreachable!("the reserve is in the line");
++            };
++            spare.keep(line.remove(key).1);
+             self.quiet.parked.fetch_sub(1, Ordering::SeqCst);
+             spare.keep(fresh);
+             let sealed = self.seal(&mut line, grants).0;
+@@ -430,7 +433,7 @@ impl Reserves {
+         // Closed by the close that sealed the room, after this call read the seal clear. The
+         // place stays, with the wake that close left owed in it, as it does where the seal reads
+         // set: both are the sealing call's, which runs that wake before it returns.
+-        State::Closed => (None, None),
++        State::Closed => (line.remove(key).1, None),
+       };
+       self.check(&line);
+       (stored, granted)

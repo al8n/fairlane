@@ -1,11 +1,11 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..e05ab47 100644
+index e6ac80c..17555c9 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -891,10 +891,10 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
-     };
+@@ -923,10 +923,10 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      let sleeps = loop {
        {
+         counters::hit(Event::BroadcastLock);
 -        let mut subscribers = lock(&shared.subscribers);
          if shared.version.load(Ordering::SeqCst) != version {
            break false;

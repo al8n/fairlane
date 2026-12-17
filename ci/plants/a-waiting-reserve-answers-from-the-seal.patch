@@ -1,11 +1,11 @@
 diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
-index 07a800f..65c9e40 100644
+index 13b5aa1..3884663 100644
 --- a/fairlane/src/channel/mod.rs
 +++ b/fairlane/src/channel/mod.rs
-@@ -186,7 +186,7 @@ impl<T, S: Copy> LaneState<T, S> {
-     self
-       .reserves
-       .poll(&self.remaining, wait, waker, spare, channel)
+@@ -316,7 +316,7 @@ impl<T, S: Copy> LaneState<T, S> {
+         spare,
+         channel,
+       )
 -      .map_err(|sealed| self.closed(sealed))
 +      .map_err(|_sealed| Closed::new())
    }

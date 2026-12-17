@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index 1bb2e51..027d576 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -531,9 +531,6 @@ impl Reserves {
+         None
+       }
+       queued => {
+-        if queued == 1 {
+-          grants.clear_waiting();
+-        }
+         let waker = line.notify_oldest().flatten();
+         // `SeqCst`: the lock orders it, and `SeqCst` is the simplest.
+         self.quiet.in_line.fetch_sub(1, Ordering::SeqCst);

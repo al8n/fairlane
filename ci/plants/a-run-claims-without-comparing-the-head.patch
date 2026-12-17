@@ -1,0 +1,16 @@
+diff --git a/fairlane/src/ring/mod.rs b/fairlane/src/ring/mod.rs
+index 447aef2..1950591 100644
+--- a/fairlane/src/ring/mod.rs
++++ b/fairlane/src/ring/mod.rs
+@@ -457,10 +457,7 @@ impl<T, S: Copy> Ring<T, S> {
+       // not the scan: a cell that the scan read published may since have been claimed by another
+       // pop, which then moved the head, and this compare-and-swap fails. On failure the head it
+       // read is checked by the next claim.
+-      match self
+-        .head
+-        .compare_exchange(head, end, Ordering::SeqCst, Ordering::SeqCst)
+-      {
++      match Ok::<u64, u64>(self.head.swap(end, Ordering::SeqCst)) {
+         Ok(_) => {
+           counters::hit(Event::RunClaims);
+           return Some(Run {

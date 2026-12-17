@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/waiters/mod.rs b/fairlane/src/waiters/mod.rs
+index 895c4aa..cacd6cc 100644
+--- a/fairlane/src/waiters/mod.rs
++++ b/fairlane/src/waiters/mod.rs
+@@ -332,9 +332,6 @@ impl<X> Waiters<X> {
+       let entry = self.entry_at_mut(index);
+       entry.owed = false;
+       out[taken] = entry.waker.take();
+-      if entry.left {
+-        drop(self.free(index));
+-      }
+       taken += 1;
+     }
+     taken

@@ -1,13 +1,13 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..c0100f7 100644
+index e6ac80c..38e687a 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -437,7 +437,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+@@ -451,7 +451,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
      let shared = &*self.shared;
      // Taken before the lock: where the ids are spent this panics, and no panic is raised under
      // the lock. An id taken for a channel that is then refused is never used.
 -    let fresh = next_id();
 +    let fresh = SubscriberId(shared.count.load(Ordering::Relaxed) as u64);
      let (answer, old) = {
+       counters::hit(Event::BroadcastLock);
        let mut subscribers = lock(&shared.subscribers);
-       let present = subscribers

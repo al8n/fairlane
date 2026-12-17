@@ -1,13 +1,15 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 2e44cfe..26794ea 100644
+index e6ac80c..aea8d38 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -517,14 +517,15 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+@@ -526,15 +526,17 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
    /// taken out.
    pub fn unsubscribe(&self, id: SubscriberId) -> bool {
      let shared = &*self.shared;
++    counters::hit(Event::BroadcastLock);
 +    let stale = lock(&shared.subscribers).list.clone();
      let old = {
+-      counters::hit(Event::BroadcastLock);
 -      let mut subscribers = lock(&shared.subscribers);
 -      let Some(entry) = subscribers.list.iter().find(|entry| entry.id == id) else {
 +      let Some(entry) = stale.iter().find(|entry| entry.id == id) else {
@@ -17,6 +19,7 @@ index 2e44cfe..26794ea 100644
        shared.count.fetch_sub(1, Ordering::Relaxed);
 -      subscribers.shed(shared)
 +      let next = remaining(&stale);
++      counters::hit(Event::BroadcastLock);
 +      lock(&shared.subscribers).install(shared, next)
      };
      shared.changed(old);

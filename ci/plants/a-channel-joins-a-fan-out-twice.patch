@@ -1,10 +1,10 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..30cc3e6 100644
+index e6ac80c..dfc2ebe 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -440,11 +440,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
-     let fresh = next_id();
+@@ -455,11 +455,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
      let (answer, old) = {
+       counters::hit(Event::BroadcastLock);
        let mut subscribers = lock(&shared.subscribers);
 -      let present = subscribers
 -        .list

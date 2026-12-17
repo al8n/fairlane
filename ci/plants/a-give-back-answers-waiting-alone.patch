@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/grants/mod.rs b/fairlane/src/grants/mod.rs
+index 743d755..28762b5 100644
+--- a/fairlane/src/grants/mod.rs
++++ b/fairlane/src/grants/mod.rs
+@@ -305,7 +305,7 @@ impl Grants {
+   #[inline]
+   pub(crate) fn give_back(&self) -> u64 {
+     counters::hit(Event::GiveCalls);
+-    let read = self.word.fetch_sub(UNIT, Ordering::SeqCst) & (WAITING | SEALED);
++    let read = self.word.fetch_sub(UNIT, Ordering::SeqCst) & WAITING;
+     if read & WAITING != 0 {
+       counters::hit(Event::GiveWaiting);
+     }

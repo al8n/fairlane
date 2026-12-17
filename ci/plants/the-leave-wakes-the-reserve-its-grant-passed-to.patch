@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
-index 033706d..e010d32 100644
+index 1bb2e51..b03095d 100644
 --- a/fairlane/src/reserves/mod.rs
 +++ b/fairlane/src/reserves/mod.rs
-@@ -280,7 +280,13 @@ impl Reserves {
-       };
+@@ -394,7 +394,13 @@ impl Reserves {
+       self.check(&line);
        (stored, granted)
      };
 -    Left { stored, granted }

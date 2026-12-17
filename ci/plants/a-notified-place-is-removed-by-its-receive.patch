@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/arrivals.rs b/fairlane/src/arrivals.rs
+index aa737d4..a090f22 100644
+--- a/fairlane/src/arrivals.rs
++++ b/fairlane/src/arrivals.rs
+@@ -154,7 +154,7 @@ impl Arrivals {
+   pub(crate) fn leave(&self, key: Key) -> Option<Waker> {
+     counters::hit(Event::ArrivalsLineLock);
+     let mut line = lock(&self.line);
+-    let stored = line.leave(key);
++    let (_, stored) = line.remove(key);
+     self.count.fetch_sub(1, Ordering::SeqCst);
+     stored
+   }

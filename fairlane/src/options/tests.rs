@@ -179,10 +179,19 @@ fn check_refuses_express_behind_a_plain_lane() {
   assert_eq!(options.check(), Err(Malformed::ExpressBehind(1)));
 }
 
+/// A capacity above the largest is refused, and the largest is taken: the smaller of 2^61 − 1 and
+/// `usize::MAX`, computed in `u64`. Where `usize` is 32 bits no capacity is above it, and
+/// `MAX_CAPACITY + 1` would not compile.
 #[test]
 fn check_refuses_a_capacity_above_the_word() {
-  let options = tiers().with_lane(Tier::Interactive, LaneOptions::new(cap(MAX_CAPACITY + 1)));
-  assert_eq!(options.check(), Err(Malformed::Capacity(1)));
+  #[cfg(target_pointer_width = "64")]
+  {
+    let options = tiers().with_lane(Tier::Interactive, LaneOptions::new(cap(MAX_CAPACITY + 1)));
+    assert_eq!(options.check(), Err(Malformed::Capacity(1)));
+    assert_eq!(MAX_CAPACITY as u64, (1 << 61) - 1);
+  }
+  #[cfg(not(target_pointer_width = "64"))]
+  assert_eq!(MAX_CAPACITY, usize::MAX);
   let options = tiers().with_lane(Tier::Interactive, LaneOptions::new(cap(MAX_CAPACITY)));
   assert_eq!(options.check(), Ok(()));
 }

@@ -1,0 +1,26 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index 0082ffa..a569525 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -517,20 +517,7 @@ impl Reserves {
+   /// loaded only where `in_line` reads a place: a receive beside an empty line pays one load.
+   #[inline]
+   pub(crate) fn after_receive(&self, grants: &Grants, received: impl Fn() -> u64) -> Pass {
+-    // The pair's point on this side, under loom: after the move of `received`, before the load.
+-    pair_fence();
+-    // `SeqCst`: the pair's other half. A join counts its place, then looks; this receive moved
+-    // `received` before this load. Of the two loads, the later in the one total order reads the
+-    // other side's write: where the join's look missed this receive's room, this load reads its
+-    // place.
+-    if self.quiet.in_line.load(Ordering::SeqCst) == 0 {
+-      return Pass::nothing();
+-    }
+-    // The seal, with no lock. Where it reads set, the seal closed every place this load read.
+-    if grants.sealed().is_some() {
+-      return Pass::nothing();
+-    }
+-    self.pass(grants, received)
++    Pass::nothing()
+   }
+ 
+   /// The grant pass. Under the line's lock, while a place is queued: it stops where the word reads

@@ -19,9 +19,9 @@ use std::panic::catch_unwind;
 use super::*;
 use crate::{
   LaneView, Policy, Strict,
+  grants::granted,
   lane::Lane,
   permit::Unit,
-  remaining::free,
   reserves::Wait,
   sender::OwnedWait,
   testing::{Faults, Three},
@@ -474,9 +474,76 @@ fn a_receive_whose_take_unwinds_passes_its_notifications_on() {
   );
 }
 
-/// A lane's raw room: the free units of its word, with nothing derived beside it.
+/// A waker whose drop panics while its switch is on, and never while its thread unwinds, where a
+/// second panic would abort the process. It is a `std::task::Wake`, so the drop that panics is its
+/// last clone's.
+struct DropPanics(StdArc<AtomicBool>);
+
+#[allow(
+  clippy::manual_noop_waker,
+  reason = "the waker is made for its drop, and is never woken"
+)]
+impl std::task::Wake for DropPanics {
+  fn wake(self: StdArc<Self>) {}
+}
+
+impl Drop for DropPanics {
+  fn drop(&mut self) {
+    if self.0.load(Ordering::SeqCst) && !std::thread::panicking() {
+      panic!("a waker's drop panics");
+    }
+  }
+}
+
+/// A receive polled again with a new waker, where the drop of the waker it replaced panics,
+/// leaves its line as that panic unwinds out of the poll, as every unwind of a receive does. Two
+/// receives wait on one lane, the first with a waker whose drop panics, which only its place
+/// holds. The first is polled again with another waker, and the caller catches the panic and
+/// keeps the future. A commit then wakes the second: the first holds no place to take the notice.
+#[test]
+fn a_receive_whose_replaced_waker_panics_leaves_its_line() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  let switch = StdArc::new(AtomicBool::new(false));
+  let mut first = rx.recv();
+  let panicky = std::task::Waker::from(StdArc::new(DropPanics(switch.clone())));
+  assert!(poll_with(&mut first, &panicky).is_pending());
+  drop(panicky);
+  let (second_probe, second_waker) = Probe::new();
+  let mut second = rx.recv();
+  assert!(poll_with(&mut second, &second_waker).is_pending());
+
+  let (_, other) = Probe::new();
+  switch.store(true, Ordering::SeqCst);
+  let unwound = catch_unwind(AssertUnwindSafe(|| poll_with(&mut first, &other)));
+  switch.store(false, Ordering::SeqCst);
+  assert!(
+    unwound.is_err(),
+    "the replaced waker's drop unwound out of the poll"
+  );
+  tx.try_send(Single, 1).unwrap();
+  assert!(
+    second_probe.take(),
+    "the receive that unwound kept its place, and took the notice that the second was owed"
+  );
+  assert!(matches!(
+    poll_with(&mut second, &second_waker),
+    Poll::Ready(Ok(_))
+  ));
+  assert!(
+    poll_with(&mut first, &other).is_pending(),
+    "the receive that unwound joins the line again"
+  );
+}
+
+/// A lane's raw room: its capacity less the units out, `granted − received`, read from the grant
+/// word and the lane's `received`, with no other reading beside them. A count driven below zero
+/// reads as no room.
 fn raw<T, L: Lane, Y: Policy<L>>(shared: &Shared<T, L, Y>, index: usize) -> usize {
-  free(shared.lane_at(index).remaining.load())
+  let state = shared.lane_at(index);
+  let held = granted(state.grants.load()).saturating_sub(state.received());
+  state
+    .capacity
+    .saturating_sub(usize::try_from(held).unwrap_or(usize::MAX))
 }
 
 /// An owned wait leaves as a dropped reserve does, and counts as no sender. (a) Queued, then
@@ -691,8 +758,7 @@ fn a_refused_commit_gives_its_unit_back_once() {
     assert_eq!(raw(tx.shared(), 0), 1, "the unit went back once");
   }
   {
-    let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
-    tx.shared().lane_at(0).ring.skip_to(LAST + 1);
+    let (tx, rx) = bounded_from::<u32>(cap(2), LAST + 1).unwrap();
     let first = tx.try_reserve(Single).unwrap();
     let second = tx.try_reserve(Single).unwrap();
     let (reserve_probe, reserve_waker) = Probe::new();
@@ -870,10 +936,9 @@ fn a_push_and_its_settle_answer_their_wakers_and_run_none() {
     assert_eq!(raw(shared, 0), 2, "the item's room came back with it");
   }
   {
-    let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+    let (tx, rx) = bounded_from::<u32>(cap(2), LAST + 1).unwrap();
     let shared = tx.shared();
     let state = shared.lane_at(0);
-    state.ring.skip_to(LAST + 1);
     state.try_reserve().unwrap();
     state.try_reserve().unwrap();
     let (reserve_probe, reserve_waker) = Probe::new();
@@ -947,10 +1012,9 @@ fn a_land_on_a_lane_another_call_sealed_takes_no_lock_of_its_line() {
 
   use crate::ring::LAST;
 
-  let (tx, _rx) = bounded::<u32>(cap(2)).unwrap();
+  let (tx, _rx) = bounded_from::<u32>(cap(2), LAST + 1).unwrap();
   let shared = tx.shared();
   let state = shared.lane_at(0);
-  state.ring.skip_to(LAST + 1);
   state.try_reserve().unwrap();
   state.try_reserve().unwrap();
   let (verdict, settled) = shared.land(0, 1, shared.stamp(0));

@@ -1174,6 +1174,8 @@ fn the_doors_name_no_raw_door_of_a_channel() {
       "poll_reserve",
       "leave_reserve",
       ".release(",
+      ".release_and_wake(",
+      ".release_into(",
       ".commit(",
       "land(",
       "dispatch_lane(",

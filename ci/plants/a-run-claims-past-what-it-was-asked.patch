@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/ring/mod.rs b/fairlane/src/ring/mod.rs
+index 447aef2..fd4342e 100644
+--- a/fairlane/src/ring/mod.rs
++++ b/fairlane/src/ring/mod.rs
+@@ -441,7 +441,7 @@ impl<T, S: Copy> Ring<T, S> {
+     let spin = Spin::new();
+     // Each position of a run holds its cell until the run reads it, so a run takes no more
+     // positions than the ring has cells: one more than its mask.
+-    let limit = max.min(NonZeroUsize::MIN.saturating_add(self.mask as usize));
++    let limit = NonZeroUsize::MIN.saturating_add(self.mask as usize);
+     // `Relaxed`, as `pop`'s first load: it decides nothing. A head that is stale by then fails the
+     // claim below, or is read again by the look's `SeqCst` load, and reaches no cell's item.
+     let mut head = self.head.load(Ordering::Relaxed);

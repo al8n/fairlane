@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index e201e1c..de40b8d 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -653,7 +653,7 @@ impl Reserves {
+     waiters::drain_owed(
+       &self.line,
+       Some(Event::ReserveLineLock),
+-      || grants.sealed().is_some(),
++      || false,
+       each,
+     );
+   }

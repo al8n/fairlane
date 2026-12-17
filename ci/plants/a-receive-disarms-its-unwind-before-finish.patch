@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index c755715..5862aa1 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -1538,8 +1538,8 @@ impl<L: Lane> Arrival<L> {
+       // poll let go, as the one a new waker replaced, may have panicked in its drop, and that
+       // panic, raised here, leaves the lines as every unwind of a receive does. A take that found
+       // nothing granted nobody: `granted` holds nothing.
+-      wakes.finish();
+       unwind.armed = false;
++      wakes.finish();
+     }
+     polled
+   }

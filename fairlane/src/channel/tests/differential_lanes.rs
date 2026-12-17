@@ -95,6 +95,7 @@ fn walk<Y: Policy<Three>>(seed: u64, steps: usize, policy: Y, clock: &ManualCloc
     }
 
     let ours = tx.snapshot();
+    three_counts(tx.shared(), &ours, &at);
     for each in Three::ALL {
       let theirs = model.counts(each);
       assert_eq!(

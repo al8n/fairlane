@@ -18,3 +18,23 @@ unsubscribe-builds-its-list-before-the-lock.patch models::broadcast::mf6_a_subsc
 a-fan-out-records-drop-forgets-its-prefix.patch models::broadcast::mf7_a_reserve_dropped_at_a_signal_racing_its_grant_loses_no_room a dropped reserve lost a unit
 a-fan-out-answers-full-of-a-channel-that-left.patch models::broadcast::mf8_a_reserve_that_never_waits_answers_full_of_no_channel_that_left a reserve that never waits answered `Full` of a channel that had left
 a-closed-subscriber-refuses-the-fan-outs-reserve.patch models::broadcast::mf9_a_subscriber_that_dies_never_holds_a_send_that_blocks a subscriber that died refused the send
+a-pop-answers-empty-from-its-cell.patch models::ring::mk2_a_pop_waits_for_a_claimed_cell a pop beside a committed item returned nothing
+a-pop-answers-empty-from-its-cell.patch models::ring::mk8_a_run_waits_for_a_claimed_cell a run beside a committed item returned nothing
+a-run-claims-without-comparing-the-head.patch models::ring::mk7_two_runs_take_disjoint_positions an item was taken twice
+the-take-compares-past-its-limit.patch models::channel::mr3_two_takers_and_a_popper_through_a_stale_limit a lane of capacity 1 held two units
+the-take-trusts-a-cache-that-reads-full.patch models::channel::mr3_two_takers_and_a_popper_through_a_stale_limit `Full` was answered of a lane that had room throughout the call
+the-take-does-not-read-waiting.patch models::channel::mr2_a_run_grants_two_reserves_in_line a reserve that never waited passed a reserve in line
+a-join-sets-waiting-before-its-look.patch models::channel::mr5_a_try_reserve_after_two_receives a try_reserve after two receives answered `Full`
+a-join-reads-no-seal-under-the-lock.patch models::channel::mc15_a_reserve_about_to_join_beside_a_close a reserve waits in a closed lane, and nobody woke it
+a-join-counts-itself-after-its-look.patch models::channel::mr1_a_pop_and_a_reserve_about_to_wait a reserve sleeps beside a free unit, and nobody woke it
+a-join-looks-past-a-reserve-in-line.patch models::channel::mr7_a_join_behind_a_line_grants_nobody a reserve in line was granted, and nobody woke it
+a-receive-reads-no-reserve-in-line.patch models::channel::mr1_a_pop_and_a_reserve_about_to_wait a reserve sleeps beside a free unit, and nobody woke it
+a-give-back-ignores-the-flag-it-read.patch models::channel::mr6_a_dropped_permit_and_a_reserve_about_to_wait a reserve sleeps beside a free unit, and nobody woke it
+a-give-back-reads-no-join-in-line.patch models::channel::mr8_a_take_and_its_give_back_beside_a_reserve_about_to_wait a try_reserve answered `Full` beside a unit that no reserve in line was owed
+the-seal-keeps-the-grants-not-taken-up.patch models::channel::mc14_a_close_and_a_pass_settle_each_grant_once a grant not taken up was settled twice, or not at all
+a-pass-leaves-its-owed-wakes.patch models::channel::mr2_a_run_grants_two_reserves_in_line a reserve was granted, and nobody woke it
+leave-on-a-granted-place-frees-nothing.patch models::channel::mr4_a_granted_reserve_leaves_beside_a_pass the unit of a reserve that left went to nobody
+a-give-back-dispatches-past-the-seal.patch models::channel::mr9_a_give_back_beside_the_last_receivers_close a close's wake ran after the destructor of an item it dropped
+a-closed-place-is-removed-by-its-reserve.patch models::channel::mr10_a_reserve_polled_again_beside_the_last_receivers_close a close's wake was dropped by the reserve it was owed to
+a-notified-place-is-removed-by-its-closed-future.patch models::channel::mc16_a_closed_future_leaves_the_wake_its_close_owes_it a close's wake was dropped by the future it was owed to
+a-notified-place-is-removed-by-its-receive.patch models::channel::mc17_a_receive_leaves_the_wake_its_close_owes_it a close's wake was dropped by the receive it was owed to

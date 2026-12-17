@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..d8498e2 100644
+index 38fb4ab..c11d2c6 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1058,11 +1058,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1095,11 +1095,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
        let channel = entry.sender.shared();
        // The mark is read once, beside the push. A subscriber that has left is passed over, and
        // its copy stays in its slot.
@@ -13,5 +13,5 @@ index 73e0a02..d8498e2 100644
 -      };
 +      let copy = slot.item.take();
        let Some(copy) = copy else {
-         staged.keep(channel.lane_at(index).release());
+         channel.lane_at(index).release_into(&mut staged);
          continue;

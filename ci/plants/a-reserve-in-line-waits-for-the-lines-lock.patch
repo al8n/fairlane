@@ -1,17 +1,17 @@
 diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
-index a19082e..a6aca05 100644
+index 1bb2e51..95cab46 100644
 --- a/fairlane/src/reserves/mod.rs
 +++ b/fairlane/src/reserves/mod.rs
-@@ -166,12 +166,6 @@ impl Reserves {
+@@ -297,12 +297,6 @@ impl Reserves {
      let mut fresh: Option<Waker> = None;
      let mut checked = false;
      loop {
 -      // The seal first, before each taking of the lock: where it reads set, the verdict needs no
 -      // lock.
--      if let Some(sealed) = self.sealed_in_line(remaining, wait) {
+-      if let Some(sealed) = self.sealed_in_line(grants, wait) {
 -        spare.keep(fresh);
 -        return Poll::Ready(Err(sealed));
 -      }
        {
+         counters::hit(Event::ReserveLineLock);
          let mut line = lock(&self.line);
-         let Wait::Waiting(key) = &*wait else {

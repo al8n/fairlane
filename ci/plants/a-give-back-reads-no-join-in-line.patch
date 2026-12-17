@@ -1,0 +1,22 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index 8e2d91b..bd023b7 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -486,16 +486,7 @@ impl Reserves {
+       return Pass::nothing();
+     }
+     if read & WAITING == 0 {
+-      // The pair's point on this side, under loom: after the give-back, before the load.
+-      pair_fence();
+-      // `SeqCst`: the pair's other half. A join counts its place, then loads the word; this
+-      // give-back moved the word before this load. Of the two loads, the later in the one total
+-      // order reads the other side's write: where the join's look missed this unit, this load
+-      // reads its place. The pass then takes the lock after that look, and grants the place where
+-      // the lane has room.
+-      if self.quiet.in_line.load(Ordering::SeqCst) == 0 {
+-        return Pass::nothing();
+-      }
++      return Pass::nothing();
+     }
+     self.pass(grants, received)
+   }

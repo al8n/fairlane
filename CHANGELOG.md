@@ -9,6 +9,18 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 
 ## Unreleased
 
+- A lane's life is 2^61 − 1 items, where 0.1 took 2^63 − 1: an item's ordinal stays below that
+  number.
+- A lane's largest capacity is the smaller of 2^61 − 1 and `usize::MAX`, where 0.1 took
+  `usize::MAX >> 2`: a larger one is refused as `Malformed::Capacity`.
+- `Snapshot::remaining` is derived from two readings, where 0.1 read one word: while a reserve
+  waits, it can show free units for an instant. Before the call that gave them back returns, they
+  go to the waiting reserves, oldest first, and what is left once none waits is free.
+
+## 0.1.1 (2026-12-04)
+
+0.1.0 was published the same day; 0.1.1 is the release to use.
+
 - The first release: `fairlane`, a bounded MPMC channel of several lanes, and `fairlane-derive`,
   its `#[derive(Lane)]` and `#[derive(Routed)]`.
   - A message that names its own lane: `Routed`, and `#[derive(Routed)]`, which writes the

@@ -1,0 +1,15 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index 0082ffa..8013367 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -526,10 +526,6 @@ impl Reserves {
+     if self.quiet.in_line.load(Ordering::SeqCst) == 0 {
+       return Pass::nothing();
+     }
+-    // The seal, with no lock. Where it reads set, the seal closed every place this load read.
+-    if grants.sealed().is_some() {
+-      return Pass::nothing();
+-    }
+     self.pass(grants, received)
+   }
+ 

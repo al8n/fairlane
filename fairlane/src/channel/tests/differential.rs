@@ -226,6 +226,7 @@ fn walk(seed: u64, steps: usize) {
       );
     }
     let ours = tx.snapshot();
+    three_counts(tx.shared(), &ours, &at);
     let theirs = model.counts(Single);
     assert_eq!(
       (
@@ -266,4 +267,84 @@ fn differential_one_lane() {
 #[test]
 fn differential_one_lane_one_seed() {
   walk(7, 60);
+}
+
+/// A batch of one lane, taken as runs, equals as many single receives. Two channels of one lane
+/// take the same seeded sends, with permits held and dropped among them. One is drained by
+/// `try_recv_many(k)`, the other by `k` calls of `try_recv`: each takes the same items, with the
+/// same ordinals, and their snapshots agree after every step.
+fn x5(seed: u64, steps: usize) {
+  let mut rng = Rng::new(seed);
+  let capacity = 1 + rng.below(6);
+  let (batched_tx, batched) = bounded::<u64>(cap(capacity)).unwrap();
+  let (single_tx, single) = bounded::<u64>(cap(capacity)).unwrap();
+  let mut held = Vec::new();
+  let mut next_item = 0_u64;
+  for step in 0..steps {
+    let at = format!("seed {seed}, step {step}");
+    match rng.below(8) {
+      0..=2 => {
+        next_item += 1;
+        assert_eq!(
+          batched_tx.try_send(Single, next_item),
+          single_tx.try_send(Single, next_item),
+          "try_send, {at}"
+        );
+      }
+      3 => match (
+        batched_tx.try_reserve(Single),
+        single_tx.try_reserve(Single),
+      ) {
+        (Ok(ours), Ok(theirs)) => held.push((ours, theirs)),
+        (Err(ours), Err(theirs)) => assert_eq!(ours, theirs, "try_reserve, {at}"),
+        (ours, theirs) => panic!("try_reserve: {:?} and {:?}, {at}", ours.err(), theirs.err()),
+      },
+      4 if !held.is_empty() => {
+        let (ours, theirs) = held.swap_remove(rng.below(held.len()));
+        next_item += 1;
+        assert_eq!(
+          ours.send(next_item),
+          theirs.send(next_item),
+          "a permit's send, {at}"
+        );
+      }
+      5 if !held.is_empty() => drop(held.swap_remove(rng.below(held.len()))),
+      _ => {
+        let k = 1 + rng.below(capacity + 1);
+        let mut batch = Vec::new();
+        let taken = batched.try_recv_many(&mut batch, k);
+        let ours: Vec<(u64, u64)> = batch
+          .into_iter()
+          .map(|received| (received.ordinal(), received.into_item()))
+          .collect();
+        let mut theirs = Vec::new();
+        while theirs.len() < k {
+          let Some(received) = single.try_recv().unwrap() else {
+            break;
+          };
+          theirs.push((received.ordinal(), received.into_item()));
+        }
+        assert_eq!(ours, theirs, "the items and their ordinals, {at}");
+        assert_eq!(taken, Ok(theirs.len()), "the batch's count, {at}");
+      }
+    }
+    assert_eq!(
+      batched_tx.snapshot(),
+      single_tx.snapshot(),
+      "the snapshots, {at}"
+    );
+  }
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn x5_a_batch_of_one_lane_equals_single_receives() {
+  for seed in 0..200 {
+    x5(seed, 200);
+  }
+}
+
+#[test]
+fn x5_a_batch_of_one_lane_equals_single_receives_one_seed() {
+  x5(11, 80);
 }

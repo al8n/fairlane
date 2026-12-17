@@ -1,0 +1,15 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index 1bb2e51..b4786c3 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -466,10 +466,6 @@ impl Reserves {
+       if word & SEALED != 0 {
+         break;
+       }
+-      // `received`, `SeqCst`, after the word.
+-      if !grants.has_room(word, received()) {
+-        break;
+-      }
+       let Some(waker) = self.grant_oldest(&mut line, grants, word, granted) else {
+         continue;
+       };

@@ -1,14 +1,14 @@
 diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
-index 03cd223..6d590a3 100644
+index 1bb2e51..c4bf5bc 100644
 --- a/fairlane/src/reserves/mod.rs
 +++ b/fairlane/src/reserves/mod.rs
-@@ -313,9 +313,6 @@ impl Reserves {
-   /// taken back. The seal is the last change a closer makes under the lock, so every reserve in
-   /// line is closed by the time the seal reads set.
-   pub(crate) fn close(&self, remaining: &Remaining) -> (Sealed, bool) {
--    if let Some(sealed) = remaining.sealed() {
+@@ -556,9 +556,6 @@ impl Reserves {
+   /// taken back. A closer closes every place before its seal shows, so every reserve in line is
+   /// closed by the time the seal reads set.
+   pub(crate) fn close(&self, grants: &Grants) -> (Sealed, bool) {
+-    if let Some(sealed) = grants.sealed() {
 -      return (sealed, false);
 -    }
+     counters::hit(Event::ReserveLineLock);
      let mut line = lock(&self.line);
-     Self::seal(&mut line, remaining)
-   }
+     let sealed = self.seal(&mut line, grants);

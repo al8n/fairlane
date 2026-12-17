@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..5c03219 100644
+index 38fb4ab..ce66cf6 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1035,9 +1035,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1072,9 +1072,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      for _ in 1..list.len() {
        slots.push(item.clone());
      }
@@ -12,8 +12,8 @@ index 73e0a02..5c03219 100644
    }
  
    /// The rest of a commit, once every copy and every stamp is in its slot: the pushes, the marks
-@@ -1067,7 +1064,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
-         staged.keep(channel.lane_at(index).release());
+@@ -1104,7 +1101,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+         channel.lane_at(index).release_into(&mut staged);
          continue;
        };
 -      let (pushed, Settled { waker, shut }) = channel.land(index, copy, slot.stamp);
