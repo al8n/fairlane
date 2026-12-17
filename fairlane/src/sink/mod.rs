@@ -56,8 +56,20 @@ pub(crate) trait Target {
   /// Polls a wait: the room once it is granted, which takes the wait's handle, or the target's
   /// refusal.
   fn poll(wait: &mut Self::Wait, cx: &mut Context<'_>) -> Poll<Result<Self::Unit, Refused>>;
-  /// Room now, holding `handle`; or why not, with `handle` back. It joins no line.
+  /// Room now, holding `handle`; or why not, with `handle` back. It joins no line: a routed sink's
+  /// `start_send`, which cannot wait, takes room so. A take that walks several queues, and finds a
+  /// later one full, gives back what it took in the earlier ones, as a failed try does.
   fn try_take(
+    &self,
+    handle: Self::Handle,
+    index: usize,
+    lane: Self::Lane,
+  ) -> Result<Self::Unit, (Untaken, Self::Handle)>;
+  /// Room now, holding `handle`; or why not, with `handle` back: the take a lane sink makes before
+  /// a wait, which it makes only where this answers `Full`. It joins no line, and gives nothing
+  /// back: where it answers `Full` it has taken nothing. A target whose take walks several queues
+  /// answers `Full` at once, and takes room only through its wait.
+  fn try_take_before_wait(
     &self,
     handle: Self::Handle,
     index: usize,
@@ -85,7 +97,8 @@ pub(crate) struct Refused;
 
 /// Why a target answered no room now.
 pub(crate) enum Untaken {
-  /// The lane has no room now, or an earlier reserve waits for it.
+  /// The lane has no room now, or an earlier reserve waits for it; or, from a take before a wait,
+  /// the target takes room only through its wait.
   Full,
   /// The target refused, as [`Refused`] says.
   Refused,
@@ -151,6 +164,17 @@ impl<T, L: Lane, Y: Policy<L>> Target for Sender<T, L, Y> {
       };
       (untaken, handle)
     })
+  }
+
+  /// The channel's own take: one lane's, which answers `Full` having taken nothing.
+  #[inline]
+  fn try_take_before_wait(
+    &self,
+    handle: Arc<Shared<T, L, Y>>,
+    index: usize,
+    lane: L,
+  ) -> Result<Unit<T, L, Y>, (Untaken, Arc<Shared<T, L, Y>>)> {
+    self.try_take(handle, index, lane)
   }
 
   /// A channel refuses where the lane is closed.
@@ -270,11 +294,13 @@ impl<G: Target> LaneCore<G> {
     let mut wait = match mem::replace(&mut self.held, Held::Nothing) {
       Held::Waiting(wait) => wait,
       Held::Nothing | Held::Ready(_) => {
-        // Room now first, by the take that joins no line, with the spare handle. A wait is made
-        // only where the take answers `Full`, as it does where a reserve waits in line: so the
-        // sink passes nobody.
+        // Room now first, by the take before a wait, with the spare handle. A wait is made only
+        // where that take answers `Full`, having taken nothing, as it does where a reserve waits
+        // in line: so the sink passes nobody. A target whose take walks several queues takes
+        // room only through its wait: such a take, finding a later queue full, would give back
+        // what it took in an earlier one, to a reserve in that one's line.
         let handle = self.spare.take().unwrap_or_else(|| target.handle());
-        match target.try_take(handle, self.index, self.lane) {
+        match target.try_take_before_wait(handle, self.index, self.lane) {
           Ok(unit) => {
             self.held = Held::Ready(unit);
             return Poll::Ready(Ok(()));

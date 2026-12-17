@@ -269,6 +269,12 @@ struct Shared<T, L: Lane, Y: Policy<L>> {
   /// subscriber's departure.
   #[cfg(all(test, not(loom)))]
   no_room: AtomicBool,
+  /// Set by a law to run once, in the walk of a reserve that never waits, right after it takes a
+  /// unit in a subscriber, with no lock held: how a law stands a reserve of that subscriber's own
+  /// channel in its line while the walk holds the unit
+  /// ([`run_after_a_take`](Self::run_after_a_take)).
+  #[cfg(all(test, not(loom)))]
+  after_a_take: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// What the lock guards.
@@ -488,6 +494,18 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       grown_withdrawn: AtomicUsize::new(0),
       #[cfg(all(test, not(loom)))]
       no_room: AtomicBool::new(false),
+      #[cfg(all(test, not(loom)))]
+      after_a_take: Mutex::new(None),
+    }
+  }
+
+  /// Runs the law's hook of [`after_a_take`](Self::after_a_take), where one is set. It is taken out
+  /// of its place, and that lock let go, before it runs: it runs once, and with no lock held.
+  #[cfg(all(test, not(loom)))]
+  fn run_after_a_take(&self) {
+    let hook = lock(&self.after_a_take).take();
+    if let Some(hook) = hook {
+      hook();
     }
   }
 
@@ -958,6 +976,13 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   pub(crate) fn refuse_room(&self, refused: bool) {
     self.shared.no_room.store(refused, Ordering::SeqCst);
   }
+
+  /// Sets `hook` to run once, in this broadcast's next walk of a reserve that never waits, right
+  /// after that walk takes a unit in a subscriber, with no lock held.
+  #[cfg(all(not(loom), feature = "futures-sink"))]
+  pub(crate) fn after_a_take(&self, hook: impl FnOnce() + Send + 'static) {
+    *lock(&self.shared.after_a_take) = Some(Box::new(hook));
+  }
 }
 
 impl<T, L: Lane, Y: Policy<L>> Default for Broadcast<T, L, Y> {
@@ -1154,6 +1179,9 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
           }
           Err(error::TryReserveError::Closed) => break true,
         }
+        // Only a take comes here, counted in the record already.
+        #[cfg(all(test, not(loom)))]
+        self.shared.run_after_a_take();
       };
       if closed {
         self.reconcile(true);

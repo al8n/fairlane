@@ -157,6 +157,7 @@ a-fan-out-door-has-a-drop-of-its-own.patch broadcast::tests::doors::the_doors_na
 a-fan-out-send-error-converts-to-timeout.patch broadcast::tests::doors::the_doors_errors_say_why_by_name
 every-poll-ready-reserves.patch sink::tests::broadcast::a_lane_sink_holds_exactly_one_unit
 a-fan-out-records-drop-forgets-its-prefix.patch sink::tests::broadcast::a_dropped_lane_sink_gives_back_what_it_holds
+a-fan-out-lane-sink-walks-before-its-wait.patch sink::tests::broadcast::a_lane_sink_that_waits_holds_what_it_took
 start-send-takes-room-itself.patch sink::tests::broadcast::start_send_with_no_room_held_is_refused_by_name
 a-sink-drops-the-item-in-its-error.patch sink::tests::broadcast::a_refusal_hands_the_item_back
 a-routed-sink-takes-room-in-the-first-lane.patch sink::tests::broadcast::a_routed_sink_routes

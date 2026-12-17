@@ -64,6 +64,17 @@ impl<T, L: Lane, Y: Policy<L>> Target for Broadcast<T, L, Y> {
       })
   }
 
+  /// `Full` at once, with no walk. The broadcast's take walks its subscribers, and where a later
+  /// one is full it gives back what it took in the earlier ones, each unit to the oldest reserve in
+  /// that lane's line: one that the sink's wait, holding the unit, would have kept behind it. The
+  /// wait's first poll takes room at once where every subscriber has some, and otherwise holds
+  /// what it took while it waits. A broadcast with no subscriber is refused by that poll, as
+  /// [`Refused`].
+  #[inline]
+  fn try_take_before_wait(&self, (): (), _: usize, _: L) -> Result<Permit<T, L, Y>, (Untaken, ())> {
+    Err((Untaken::Full, ()))
+  }
+
   /// A broadcast refuses where it has no subscriber, and not for good: until the sink is closed, a
   /// `subscribe` gives it room again.
   #[inline]
