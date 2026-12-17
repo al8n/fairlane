@@ -19,6 +19,8 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - The MSRV is 1.95, where 0.1 took 1.85.
 - A new feature, `parking_lot`, on by default: the crate's locks are `parking_lot`'s, and std's
   without it. On `wasm32-unknown-unknown` they are std's whatever it reads.
+- A blocking send or reserve, `route_blocking` and the timed forms among them, may spin for a few
+  microseconds where other reserves are in line, before it parks.
 
 ## 0.1.1 (2026-12-04)
 

@@ -19,14 +19,21 @@
 //!   reserve left in a place for the closer that closed it, or one that a future kept. Woken late,
 //!   it sets the flag of a parker that is back in its pool, and the frame that takes that parker
 //!   next polls once more than it needed to.
+//! - **A wait may spin on its flag before it parks.** After each poll that answered `Pending`, the
+//!   driver asks its caller's question of the future: the channel's blocking reserve and send ask
+//!   whether the reserve's place stands behind another. Where the answer is yes, a backoff runs to
+//!   its completion on the flag's load before the first park, and a wake that comes within it
+//!   costs no park and no unpark. Every other caller answers no.
 
 use core::time::Duration;
 use std::time::Instant;
 
 #[cfg(all(test, not(loom)))]
-pub(crate) use self::std_driver::{kept, made};
+pub(crate) use self::std_driver::{kept, made, spins};
 #[cfg(not(loom))]
-pub(crate) use self::std_driver::{park_on, park_on_until};
+pub(crate) use self::std_driver::{
+  park_on, park_on_spinning, park_on_until, park_on_until_spinning,
+};
 
 /// When a blocking wait gives up.
 pub(crate) trait Deadline {
@@ -129,6 +136,9 @@ mod std_driver {
   std::thread_local! {
     /// The parkers made on this thread. A `const` count with no destructor.
     static MADE: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// The spins of a wait on its flag on this thread, each run of a backoff. A `const` count with
+    /// no destructor.
+    static SPINS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
   }
 
   /// One wait of the driver, which holds a parker of its own for its whole life. No code of the
@@ -184,8 +194,14 @@ mod std_driver {
 
   /// Polls `future` to its end on this thread, parking whenever it is pending.
   pub(crate) fn park_on<F: Future>(future: F) -> F::Output {
+    park_on_spinning(future, |_| false)
+  }
+
+  /// [`park_on`], asking `spins` of the future after each poll that answered `Pending` whether
+  /// the wait spins on its flag before it parks.
+  pub(crate) fn park_on_spinning<F: Future>(future: F, spins: impl Fn(&F) -> bool) -> F::Output {
     let mut future = pin!(future);
-    match drive(future.as_mut(), None::<&Instant>) {
+    match drive(future.as_mut(), None::<&Instant>, spins) {
       Some(output) => output,
       None => unreachable!("a wait with no deadline answers only with its future's answer"),
     }
@@ -200,14 +216,25 @@ mod std_driver {
     future: &mut F,
     deadline: &impl Deadline,
   ) -> Option<F::Output> {
-    drive(Pin::new(future), Some(deadline))
+    park_on_until_spinning(future, deadline, |_| false)
   }
 
-  /// The one wait, plain or timed: `future` polled on this thread, which parks between polls, until
-  /// it answers or `deadline` passes, for which it answers `None`.
+  /// [`park_on_until`], asking `spins` of the future as [`park_on_spinning`] does.
+  pub(crate) fn park_on_until_spinning<F: Future + Unpin>(
+    future: &mut F,
+    deadline: &impl Deadline,
+    spins: impl Fn(&F) -> bool,
+  ) -> Option<F::Output> {
+    drive(Pin::new(future), Some(deadline), spins)
+  }
+
+  /// The one wait, plain, timed or spinning: `future` polled on this thread, which parks between
+  /// polls, until it answers or `deadline` passes, for which it answers `None`.
   ///
   /// - **A poll, then the deadline, then the park.** The deadline is looked at only after a poll
-  ///   that found nothing.
+  ///   that found nothing, and before any spin.
+  /// - **Where `spins` answers yes,** a backoff runs to its completion on the flag's load before
+  ///   the first park after the poll.
   /// - **The frame parks only while its own flag reads no wake.** The swap takes the wake, so a
   ///   park that ends with the flag still clear, on a token another frame's wake left or on
   ///   nothing, is followed by another park, and no poll.
@@ -218,6 +245,7 @@ mod std_driver {
   fn drive<F: Future, D: Deadline>(
     mut future: Pin<&mut F>,
     deadline: Option<&D>,
+    spins: impl Fn(&F) -> bool,
   ) -> Option<F::Output> {
     let frame = Frame::new();
     let parker = frame.parker();
@@ -231,6 +259,9 @@ mod std_driver {
         Some(deadline) => Some((deadline, deadline.left()?)),
         None => None,
       };
+      if spins(future.as_ref().get_ref()) {
+        spin_on(&parker.woken);
+      }
       // `SeqCst`, as the wake's store. A wake stored before this swap is taken by it, and the
       // future is polled again with no park; one stored after it unparks the park below.
       while !parker.woken.swap(false, Ordering::SeqCst) {
@@ -248,10 +279,33 @@ mod std_driver {
     }
   }
 
+  /// A wait's spin on its flag: a backoff, run to its completion, on the flag's load. It ends at
+  /// the first load that reads a wake, which the swap after it takes, so that the wait ends with no
+  /// park. A wake after its last load is taken by that swap all the same, or ends the park.
+  fn spin_on(woken: &AtomicBool) {
+    #[cfg(test)]
+    let _ = SPINS.try_with(|spins| spins.set(spins.get() + 1));
+    let backoff = crossbeam_utils::Backoff::new();
+    while !backoff.is_completed() {
+      // `SeqCst`, as every access of the flag.
+      if woken.load(Ordering::SeqCst) {
+        counters::hit(Event::FlagWake);
+        return;
+      }
+      backoff.snooze();
+    }
+  }
+
   /// The parkers made on this thread so far.
   #[cfg(test)]
   pub(crate) fn made() -> usize {
     MADE.try_with(core::cell::Cell::get).unwrap_or(0)
+  }
+
+  /// The spins of a wait on its flag on this thread so far.
+  #[cfg(test)]
+  pub(crate) fn spins() -> usize {
+    SPINS.try_with(core::cell::Cell::get).unwrap_or(0)
   }
 
   /// The parkers this thread's pool keeps now.
@@ -280,6 +334,25 @@ pub(crate) fn park_on_until<F: core::future::Future + Unpin>(
   _deadline: &impl Deadline,
 ) -> Option<F::Output> {
   Some(park_on(future))
+}
+
+/// Under loom no wait spins: `spins` is not asked, and the wait is [`park_on`]'s.
+#[cfg(loom)]
+pub(crate) fn park_on_spinning<F: core::future::Future>(
+  future: F,
+  _spins: impl Fn(&F) -> bool,
+) -> F::Output {
+  park_on(future)
+}
+
+/// Under loom no wait spins: `spins` is not asked, and the wait is [`park_on_until`]'s.
+#[cfg(loom)]
+pub(crate) fn park_on_until_spinning<F: core::future::Future + Unpin>(
+  future: &mut F,
+  deadline: &impl Deadline,
+  _spins: impl Fn(&F) -> bool,
+) -> Option<F::Output> {
+  park_on_until(future, deadline)
 }
 
 #[cfg(all(test, not(loom)))]

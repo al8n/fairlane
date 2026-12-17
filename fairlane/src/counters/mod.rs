@@ -29,7 +29,8 @@ use std::{
 macro_rules! events {
   ($($(#[$doc:meta])* $variant:ident => $name:literal,)+) => {
     /// An event that the channel counts.
-    // The blocking driver is not built on loom, so its events have no hook there.
+    // The blocking driver and the doors' spins are not built on loom, so their events have no
+    // hook there.
     #[cfg_attr(loom, allow(dead_code))]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Event {
@@ -113,6 +114,10 @@ events! {
   /// One parker made for a wait of the blocking driver: its thread's pool held none, or its
   /// thread's storage was gone.
   ParkerAlloc => "parker_alloc",
+  /// One snooze of a blocking door's spin, whose take a reserve in line refused.
+  DoorSpin => "door_spin",
+  /// One wait of the blocking driver that its flag ended while it spun, before any park.
+  FlagWake => "flag_wake",
   /// One item popped ahead by the take of several lanes.
   LookaheadPop => "lookahead_pop",
 }

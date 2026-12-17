@@ -101,8 +101,30 @@ use crate::{
 pub(crate) enum Wait {
   Start,
   /// In the line, or granted or closed and not yet told.
-  Waiting(Key),
+  Waiting {
+    key: Key,
+    /// Whether its join's look read other places queued before it, `WAITING` set already. The
+    /// bit is written at the join, and never again. A join that set the flag itself stands alone,
+    /// and so does one whose look stopped at a sealed word.
+    behind: bool,
+  },
   Done,
+}
+
+impl Wait {
+  /// Whether the reserve's place stands behind another, as its join read: false in no line.
+  #[inline]
+  pub(crate) fn behind(&self) -> bool {
+    matches!(self, Self::Waiting { behind: true, .. })
+  }
+
+  /// Marks the reserve's place as one that stands behind another.
+  #[inline]
+  fn stand_behind(&mut self) {
+    if let Self::Waiting { behind, .. } = self {
+      *behind = true;
+    }
+  }
 }
 
 /// What a reserve that left its line leaves its caller to run. None of it ran in the leave: a
@@ -220,7 +242,7 @@ impl Reserves {
           self.begin(grants, received, wait, waker.clone(), spare)
         }
       },
-      Wait::Waiting(_) => self.again(grants, wait, waker, spare, channel),
+      Wait::Waiting { .. } => self.again(grants, wait, waker, spare, channel),
       // Polled after it resolved: the future's contract leaves this open, and it never wakes.
       Wait::Done => Poll::Pending,
     }
@@ -256,7 +278,10 @@ impl Reserves {
     // The place goes in, room first, and its key into the future at once, before anything that
     // follows.
     line.make_room();
-    *wait = Wait::Waiting(line.insert(fresh, ()));
+    *wait = Wait::Waiting {
+      key: line.insert(fresh, ()),
+      behind: false,
+    };
     // `SeqCst`: this side of two pairs. This join counts its place, then looks; a receive moves
     // `received`, then loads this count; a unit given back with no item moves the word, then loads
     // this count where its step read neither flag. The later of the two loads in the one total
@@ -275,8 +300,10 @@ impl Reserves {
       let word = grants.load();
       // Older places are queued, and every unit the counts show free is owed a pass by a call
       // that has not returned, which grants them in line order. A join that granted them would
-      // hold wakers it has nowhere to run: it waits behind them.
+      // hold wakers it has nowhere to run: it waits behind them, and says so. The bit is read from
+      // this look alone, since only the line's holder sets the flag, and this join holds the line.
       if word & WAITING != 0 {
+        wait.stand_behind();
         break Poll::Pending;
       }
       // The seal read clear in this hold, so the word cannot read sealed here. Where it does all
@@ -295,7 +322,7 @@ impl Reserves {
         };
         // The place is collected in this same hold: its grant took out its own waker, and the
         // remove answers none.
-        let Wait::Waiting(key) = mem::replace(wait, Wait::Done) else {
+        let Wait::Waiting { key, .. } = mem::replace(wait, Wait::Done) else {
           unreachable!("the place went in above");
         };
         let (_, stored) = line.remove(key);
@@ -340,7 +367,7 @@ impl Reserves {
       {
         counters::hit(Event::ReserveLineLock);
         let mut line = lock(&self.line);
-        let Wait::Waiting(key) = &*wait else {
+        let Wait::Waiting { key, .. } = &*wait else {
           self.check(&line);
           return Poll::Pending;
         };
@@ -366,7 +393,7 @@ impl Reserves {
             }
           }
           State::Notified => {
-            let Wait::Waiting(key) = mem::replace(wait, Wait::Done) else {
+            let Wait::Waiting { key, .. } = mem::replace(wait, Wait::Done) else {
               unreachable!("the reserve is in the line");
             };
             let (_, stored) = line.remove(key);
@@ -405,7 +432,7 @@ impl Reserves {
   /// where its place is closed, whether it read the room sealed or found the place closed under
   /// the lock. A closed place stays, with the wake owed in it, for the sealing call.
   pub(crate) fn leave(&self, grants: &Grants, wait: &mut Wait) -> Left {
-    if !matches!(wait, Wait::Waiting(_)) {
+    if !matches!(wait, Wait::Waiting { .. }) {
       return Left::nothing();
     }
     // The seal first: where it reads set, the close has settled what this place held.
@@ -415,7 +442,7 @@ impl Reserves {
     let (stored, granted) = {
       counters::hit(Event::ReserveLineLock);
       let mut line = lock(&self.line);
-      let Wait::Waiting(key) = mem::replace(wait, Wait::Done) else {
+      let Wait::Waiting { key, .. } = mem::replace(wait, Wait::Done) else {
         unreachable!("the reserve is in the line");
       };
       self.quiet.parked.fetch_sub(1, Ordering::SeqCst);
@@ -455,7 +482,7 @@ impl Reserves {
   /// this line's lock, which that closer may still hold.
   fn sealed_in_line(&self, grants: &Grants, wait: &mut Wait) -> Option<Sealed> {
     debug_assert!(
-      matches!(wait, Wait::Waiting(_)),
+      matches!(wait, Wait::Waiting { .. }),
       "the reserve is in the line"
     );
     let sealed = grants.sealed()?;

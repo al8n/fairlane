@@ -1486,3 +1486,89 @@ fn a_blocking_receive_waits_out_its_timeout() {
     "the receive answered `Timeout` before its timeout passed"
   );
 }
+
+/// Waits, for 5 seconds at most, until `holds` answers true; and answers whether it did.
+#[cfg(not(loom))]
+fn waits_until(holds: impl Fn() -> bool) -> bool {
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while !holds() && Instant::now() < deadline {
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  holds()
+}
+
+/// Blocking: a door refused by the count does not spin, since its next turn would load the
+/// lane's `received`, the receiving side's line. A full lane with nobody in line; a blocking send
+/// runs on a second thread, and the test waits, under a bound, until the snapshot reads one sender
+/// waiting: the door was refused, and has joined. A receive then frees a unit, which a pass grants
+/// to the send's place, and the send returns. The send's thread counted no snooze of its door.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_blocking_door_refused_by_the_count_does_not_spin() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 0).unwrap();
+  let sender = tx.clone();
+  let sending = std::thread::spawn(move || {
+    let sent = sender.send_blocking(Single, 1).is_ok();
+    (sent, crate::channel::snoozes())
+  });
+  let joined = waits_until(|| tx.snapshot().senders_waiting(Single) == 1);
+  let received = rx.try_recv().unwrap().map(|received| received.into_item());
+  let (sent, snoozes) = sending.join().unwrap();
+  assert!(joined, "the blocking send did not join the line");
+  assert_eq!(received, Some(0));
+  assert!(sent, "the blocking send did not commit");
+  assert_eq!(snoozes, 0, "a door refused by the count spun");
+}
+
+/// Blocking: a door behind a line spins before it joins, and on its flag before it parks. A full
+/// lane with one reserve in line, polled by hand; a blocking send runs on a second thread. The test
+/// frees no room until the snapshot reads two senders waiting. Then it receives, which grants the
+/// first reserve, and drops that reserve's permit unsent, which grants the send, and the send
+/// returns. The send's thread counted snoozes of its door, and a spin on its flag: its join read
+/// another place before its own.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_blocking_door_behind_a_line_spins_before_it_joins() {
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 0).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut first = tx.reserve(Single);
+  assert!(
+    poll_with(&mut first, &waker).is_pending(),
+    "the first reserve joins the line"
+  );
+  let sender = tx.clone();
+  let sending = std::thread::spawn(move || {
+    let sent = sender.send_blocking(Single, 1).is_ok();
+    (sent, crate::channel::snoozes(), crate::park::spins())
+  });
+  let both = waits_until(|| tx.snapshot().senders_waiting(Single) == 2);
+  let received = rx.try_recv().unwrap().map(|received| received.into_item());
+  let granted = probe.take();
+  let polled = poll_with(&mut first, &waker);
+  let collected = matches!(polled, Poll::Ready(Ok(_)));
+  // The first reserve's permit, dropped unsent: its unit is granted to the send's place.
+  drop(polled);
+  let (sent, snoozes, spins) = sending.join().unwrap();
+  assert!(
+    both,
+    "the blocking send did not join behind the first reserve"
+  );
+  assert_eq!(received, Some(0));
+  assert!(
+    granted && collected,
+    "the receive did not grant the first reserve"
+  );
+  assert!(sent, "the blocking send did not commit");
+  assert!(
+    snoozes > 0,
+    "a door refused by a reserve in line did not spin"
+  );
+  assert!(
+    spins > 0,
+    "the send did not spin on its flag: its join read no place before its own"
+  );
+}

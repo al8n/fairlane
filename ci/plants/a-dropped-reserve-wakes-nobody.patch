@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
-index b12428a..9c1e57b 100644
+index 050c239..69cfcb5 100644
 --- a/fairlane/src/sender.rs
 +++ b/fairlane/src/sender.rs
-@@ -1118,13 +1118,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
-     if !matches!(wait, Wait::Waiting(_)) {
+@@ -1171,13 +1171,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+     if !matches!(wait, Wait::Waiting { .. }) {
        return;
      }
 -    let left = self.lane_at(index).leave_reserve(wait);

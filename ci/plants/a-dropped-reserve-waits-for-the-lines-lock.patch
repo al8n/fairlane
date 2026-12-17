@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
-index 1bb2e51..9a68c14 100644
+index 8486d05..6044daa 100644
 --- a/fairlane/src/reserves/mod.rs
 +++ b/fairlane/src/reserves/mod.rs
-@@ -366,10 +366,6 @@ impl Reserves {
-     if !matches!(wait, Wait::Waiting(_)) {
+@@ -435,10 +435,6 @@ impl Reserves {
+     if !matches!(wait, Wait::Waiting { .. }) {
        return Left::nothing();
      }
 -    // The seal first: where it reads set, the close has settled what this place held.

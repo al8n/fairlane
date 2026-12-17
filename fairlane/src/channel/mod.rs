@@ -328,7 +328,46 @@ impl<T, S: Copy> LaneState<T, S> {
   /// One unit of room now, or why not. A refusal by a reserve in line and one by the count both
   /// answer `Full`.
   pub(crate) fn try_reserve(&self) -> Result<(), TryReserveError> {
-    match self.try_take() {
+    self.reserved(self.try_take())
+  }
+
+  /// [`try_reserve`](Self::try_reserve), for a blocking door that parks where it is refused: the
+  /// take is made again, under a bounded backoff, while a reserve in line refuses it.
+  ///
+  /// - **It goes on only while the take is refused by a reserve in line.** That refusal reads the
+  ///   grant word alone, so the spin reads no line of the receiving side. A refusal by the count
+  ///   ends it: a next turn would load the lane's `received`, the receiving side's line, at every
+  ///   turn. A seal ends it too, and so does the backoff's end.
+  /// - **It holds nothing:** no unit and no place, and a send's item is not moved while it spins.
+  ///   It passes no reserve in line, since every take is refused while one waits.
+  /// - Its answer is the last take's, as `try_reserve` answers it.
+  #[cfg(not(loom))]
+  pub(crate) fn reserve_behind_a_line(&self) -> Result<(), TryReserveError> {
+    let backoff = crossbeam_utils::Backoff::new();
+    loop {
+      match self.try_take() {
+        Err(Refusal::Waiting) if !backoff.is_completed() => {
+          counters::hit(Event::DoorSpin);
+          #[cfg(test)]
+          let _ = SNOOZES.try_with(|snoozes| snoozes.set(snoozes.get() + 1));
+          backoff.snooze();
+        }
+        taken => return self.reserved(taken),
+      }
+    }
+  }
+
+  /// Under loom a door does not spin: it takes once, as [`try_reserve`](Self::try_reserve) does.
+  #[cfg(loom)]
+  pub(crate) fn reserve_behind_a_line(&self) -> Result<(), TryReserveError> {
+    self.try_reserve()
+  }
+
+  /// A take's answer as the doors give it. A refusal by a reserve in line and one by the count
+  /// both answer `Full`; a seal answers `Closed` through the lane, which marks its ring first.
+  #[inline]
+  fn reserved(&self, taken: Result<(), Refusal>) -> Result<(), TryReserveError> {
+    match taken {
       Ok(()) => Ok(()),
       Err(Refusal::Waiting | Refusal::Full) => Err(TryReserveError::Full),
       Err(Refusal::Sealed) => {
@@ -1173,6 +1212,18 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Drain<'_, T, L, Y> {
       drop(item);
     }
   }
+}
+
+#[cfg(all(test, not(loom)))]
+std::thread_local! {
+  /// The snoozes of the doors' spins on this thread. A `const` count with no destructor.
+  static SNOOZES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// The snoozes of the doors' spins on this thread so far: how a law tells whether a door spun.
+#[cfg(all(test, not(loom)))]
+pub(crate) fn snoozes() -> usize {
+  SNOOZES.try_with(core::cell::Cell::get).unwrap_or(0)
 }
 
 #[cfg(test)]
