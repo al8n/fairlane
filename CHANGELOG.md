@@ -21,7 +21,8 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   without it. On `wasm32-unknown-unknown` they are std's whatever it reads.
 - A blocking send or reserve, `route_blocking` and the timed forms among them, may spin for a few
   microseconds where other reserves are in line, or where its lane is nearly full, before it
-  parks.
+  parks. So may a broadcast's blocking doors, at each subscriber of their first walk, holding
+  meanwhile the room they took in the subscribers before.
 - Each of these answers is ordered against the caller's other calls, on the same channel and on
   any other, on every machine: a receive that reads its lanes ended, a send refused because its
   lane closed, `take_departed`'s `None`, a `WeakSender::upgrade` that answers `None`, and

@@ -646,6 +646,118 @@ fn a_limit_that_has_come_gives_back_what_the_first_walk_took() {
   }
 }
 
+/// A blocking door of a broadcast spins behind a line before it joins, as a channel's does. Two
+/// subscribers of one unit each; the second full, with a reserve of its own channel in its line,
+/// polled by hand. `reserve_blocking` runs on a thread: its first walk takes the first subscriber's
+/// unit, and at the second, where a reserve in line refuses it, takes again under its backoff
+/// before it joins. The law frees no room until the second subscriber's line holds two senders,
+/// and reads the first subscriber's unit held then. Then it takes the second subscriber's item,
+/// which grants the reserve in line; collects that reserve's permit and drops it, which grants the
+/// door; and joins. The door's count of snoozes, read on its own thread, is not zero.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_blocking_door_of_a_broadcast_spins_behind_a_line_before_it_joins() {
+  let (broadcast, subs) = fanout::<Job>(&[1, 1]);
+  subs[1].tx.try_send(Single, Job(0)).unwrap();
+  let (_, waker) = Probe::new();
+  let mut in_line = subs[1].tx.reserve(Single);
+  assert!(
+    poll_with(&mut in_line, &waker).is_pending(),
+    "a reserve waits in the second subscriber's line"
+  );
+  let (snoozes, granted, joined, held) = std::thread::scope(|scope| {
+    let door = scope.spawn(|| {
+      let before = crate::channel::snoozes();
+      let granted = broadcast.reserve_blocking(Single).map(drop).is_ok();
+      (crate::channel::snoozes() - before, granted)
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while reading(&subs[1]).3 < 2 && Instant::now() < deadline {
+      std::thread::sleep(Duration::from_millis(1));
+    }
+    let joined = reading(&subs[1]).3 == 2;
+    let held = reading(&subs[0]).1 == 1;
+    let freed = take(&subs[1]);
+    let collected = poll_with(&mut in_line, &waker);
+    drop(collected);
+    let (snoozes, granted) = door.join().unwrap();
+    assert_eq!(freed, Some(Job(0)));
+    (snoozes, granted, joined, held)
+  });
+  assert!(
+    snoozes > 0,
+    "the door took once at the subscriber behind a line, and joined it at once"
+  );
+  assert!(joined, "the door joined the second subscriber's line");
+  assert!(
+    held,
+    "the door held the first subscriber's unit while it waited"
+  );
+  assert!(granted, "the door was granted");
+}
+
+/// A blocking door of a broadcast waits out its bound at a full subscriber, as a channel's does at
+/// a full lane. The first law's set, with nobody in the second subscriber's line: the door's first
+/// walk takes the first subscriber's unit, and at the second, full, waits for a share of its lane
+/// before it takes with the truth. It then joins the second subscriber's line, and a receive there
+/// grants it. Its count of snoozes, read on its own thread, is not zero.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_blocking_door_of_a_broadcast_waits_out_its_bound_at_a_full_subscriber() {
+  let (broadcast, subs) = fanout::<Job>(&[1, 1]);
+  subs[1].tx.try_send(Single, Job(0)).unwrap();
+  let (snoozes, granted, joined) = std::thread::scope(|scope| {
+    let door = scope.spawn(|| {
+      let before = crate::channel::snoozes();
+      let granted = broadcast.reserve_blocking(Single).map(drop).is_ok();
+      (crate::channel::snoozes() - before, granted)
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while reading(&subs[1]).3 == 0 && Instant::now() < deadline {
+      std::thread::sleep(Duration::from_millis(1));
+    }
+    let joined = reading(&subs[1]).3 == 1;
+    let freed = take(&subs[1]);
+    let (snoozes, granted) = door.join().unwrap();
+    assert_eq!(freed, Some(Job(0)));
+    (snoozes, granted, joined)
+  });
+  assert!(
+    snoozes > 0,
+    "the door took once at a full subscriber, and joined its line at once"
+  );
+  assert!(joined, "the door joined the second subscriber's line");
+  assert!(granted, "a receive there granted the door");
+}
+
+/// A timed door of a broadcast whose deadline has passed does not spin. The first law's set, and
+/// `reserve_deadline_blocking` with a deadline that has passed: it answers `Timeout`, and its walk
+/// made no snooze.
+#[cfg(not(loom))]
+#[test]
+fn a_timed_door_of_a_broadcast_whose_deadline_has_passed_does_not_spin() {
+  let (broadcast, subs) = fanout::<Job>(&[1, 1]);
+  subs[1].tx.try_send(Single, Job(0)).unwrap();
+  let (_, waker) = Probe::new();
+  let mut in_line = subs[1].tx.reserve(Single);
+  assert!(poll_with(&mut in_line, &waker).is_pending());
+  let before = crate::channel::snoozes();
+  let answer = broadcast.reserve_deadline_blocking(Single, Instant::now());
+  let snoozes = crate::channel::snoozes() - before;
+  assert_eq!(answer.err(), Some(ReserveTimeoutError::Timeout));
+  assert_eq!(
+    snoozes, 0,
+    "a timed door whose deadline had passed spun before it answered"
+  );
+  assert_eq!(
+    reading(&subs[0]),
+    (0, 0, 1, 0),
+    "the first subscriber's unit went back with the answer"
+  );
+}
+
 /// A door with a limit that has answered polls nothing more. A reserve that its wait answered,
 /// once a receive granted it, and a send that its try answered: each, polled once more, answers
 /// `Pending`, and its limit's looks stay as they were.

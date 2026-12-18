@@ -7,7 +7,7 @@
 //! The throughput counts the items sent, each of which goes to every subscriber. No law asserts a
 //! time: these inform a release and gate nothing.
 
-use std::{num::NonZeroUsize, sync::Arc, thread};
+use std::{hint::black_box, num::NonZeroUsize, sync::Arc, thread};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use fairlane::Single;
@@ -89,6 +89,52 @@ fn fairlane_channel(producers: u64) {
   });
 }
 
+/// The turns of work that the slow subscriber's receiver does for each item it takes. It is a fixed
+/// amount of work, not a time.
+const WORK: u32 = 64;
+
+/// A fixed amount of work, not a time.
+fn work() {
+  let mut x = 0_u64;
+  for _ in 0..WORK {
+    x = black_box(
+      x.wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407),
+    );
+  }
+  black_box(x);
+}
+
+/// `producers` threads send `ITEMS` in all through one broadcast to four channels, each drained by
+/// a thread of its own; the first channel's receiver does `work` for each item it takes. A producer
+/// then waits at that subscriber while it holds room in the others.
+fn fairlane_fan_out_slow(producers: u64) {
+  let broadcast = fairlane::Broadcast::<u64>::new();
+  thread::scope(|scope| {
+    for subscriber in 0..4 {
+      let (tx, rx) = fairlane::bounded::<u64>(capacity()).unwrap();
+      broadcast.subscribe(tx).unwrap();
+      scope.spawn(move || {
+        while let Ok(received) = rx.recv_blocking() {
+          black_box(received.into_item());
+          if subscriber == 0 {
+            work();
+          }
+        }
+      });
+    }
+    for _ in 0..producers {
+      let broadcast = broadcast.clone();
+      scope.spawn(move || {
+        for item in 0..ITEMS / producers {
+          broadcast.send_blocking(Single, item).unwrap();
+        }
+      });
+    }
+    drop(broadcast);
+  });
+}
+
 /// One and four producers, to 1, 2, 4, 8 and 16 subscribers, with `item` sent each time.
 fn fan_out<T: Clone + Send + Sync>(c: &mut Criterion, name: &str, item: &T) {
   let mut group = c.benchmark_group(name);
@@ -131,5 +177,26 @@ fn fan_out_snapshot_lock(c: &mut Criterion) {
   group.finish();
 }
 
-criterion_group!(benches, fan_out_u64, fan_out_arc, fan_out_snapshot_lock);
+/// One and four producers through a broadcast of four subscribers, one of which is slow: its
+/// receiver does a fixed amount of work for each item. A producer waits at that subscriber while it
+/// holds room in the others, the fan-out's regime of a slow consumer.
+fn fan_out_slow_subscriber(c: &mut Criterion) {
+  let mut group = c.benchmark_group("fan_out_slow_subscriber");
+  group.throughput(Throughput::Elements(ITEMS));
+  for producers in PRODUCERS {
+    let shape = format!("{producers}:4");
+    group.bench_with_input(BenchmarkId::new("fairlane", &shape), &(), |b, ()| {
+      b.iter(|| fairlane_fan_out_slow(producers))
+    });
+  }
+  group.finish();
+}
+
+criterion_group!(
+  benches,
+  fan_out_u64,
+  fan_out_arc,
+  fan_out_snapshot_lock,
+  fan_out_slow_subscriber
+);
 criterion_main!(benches);
