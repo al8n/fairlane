@@ -2205,8 +2205,8 @@ fn a_change_after_each_reconcile_keeps_no_door_from_its_deadline() {
 /// - `reserve_parked` and `send_parked` answer `Timeout`, and the hook had run twice by the second
 ///   look: their wait's one poll listened twice.
 /// - `reserve_until` and `send_until`: the first poll answers `Pending`, with the hook run twice,
-///   its waker woken, A's unit held, and the door in B's line. The second answers `Timeout`, and the
-///   hook had run three times by the limit's second look.
+///   its waker woken, A's unit held, and the door in B's line. The second answers `Timeout`, and
+///   the hook had run three times by the limit's second look.
 ///
 /// Each door holds nothing after, and is in no line.
 #[cfg(not(loom))]
@@ -2414,4 +2414,159 @@ fn a_try_answers_full_only_of_a_subscriber_whatever_the_set_does() {
     assert_eq!(take(&b), Some(Job(0)), "{door}: B holds its own item");
     assert_eq!(take(&b), None, "{door}: and no other");
   }
+}
+
+/// A broadcast that keeps every departure, over three channels of capacity one in the order of
+/// their addresses ([`one_subscriber_before_two_closed`]).
+#[cfg(not(loom))]
+struct ClosingFirst {
+  broadcast: Broadcast<Job>,
+  /// A, the one subscriber, open.
+  a: Sub<Job>,
+  /// B's sender and C's: closed channels, and no subscribers.
+  later: [Sender<Job>; 2],
+}
+
+/// A, B and C, in the order of their addresses, on a broadcast that keeps every departure: A its
+/// one subscriber, open, and B and C closed, and no subscribers yet.
+#[cfg(not(loom))]
+fn one_subscriber_before_two_closed() -> ClosingFirst {
+  let mut channels = by_address(3).into_iter();
+  let broadcast = Broadcast::<Job>::with_departures(crate::broadcast::Departures::All);
+  let a = subscribed(&broadcast, channels.next().unwrap());
+  let later = [(); 2].map(|()| {
+    let (tx, rx) = channels.next().unwrap();
+    assert!(rx.close(), "the channel was open");
+    tx
+  });
+  ClosingFirst {
+    broadcast,
+    a,
+    later,
+  }
+}
+
+/// Arms the hook that runs right before `broadcast`'s next reconcile of a send takes the lock: it
+/// subscribes `later` there, in order. Answers the ids they get, written when the hook runs.
+#[cfg(not(loom))]
+fn subscribe_before_a_reconcile(
+  broadcast: &Broadcast<Job>,
+  later: [Sender<Job>; 2],
+) -> StdArc<StdMutex<Vec<SubscriberId>>> {
+  let joined = StdArc::new(StdMutex::new(Vec::new()));
+  let (handle, ids) = (broadcast.clone(), joined.clone());
+  broadcast.before_a_reconcile(move || {
+    for tx in later {
+      let id = handle.subscribe(tx).unwrap();
+      ids.lock().unwrap().push(id);
+    }
+  });
+  joined
+}
+
+/// What [`one_subscriber_before_two_closed`]'s broadcast holds after a send found A, B and C
+/// closed: the three departures, A's, B's and C's in that order, and then none; no departure
+/// missed; and no subscriber.
+#[cfg(not(loom))]
+fn every_closure_found_is_recorded(
+  arm: &str,
+  broadcast: &Broadcast<Job>,
+  a: SubscriberId,
+  joined: &StdMutex<Vec<SubscriberId>>,
+) {
+  let joined = joined.lock().unwrap().clone();
+  assert_eq!(
+    joined.len(),
+    2,
+    "{arm}: B and C joined before A's departure"
+  );
+  let departed: Vec<SubscriberId> = core::iter::from_fn(|| broadcast.take_departed()).collect();
+  assert_eq!(
+    departed,
+    [a, joined[0], joined[1]],
+    "{arm}: the departures named are A's, B's and C's, in that order, and then none"
+  );
+  assert_eq!(
+    broadcast.missed_departures(),
+    0,
+    "{arm}: no departure was missed"
+  );
+  assert_eq!(
+    broadcast.subscriber_count(),
+    0,
+    "{arm}: a subscriber the send found closed is still in the set"
+  );
+}
+
+/// A walk with no retry left still takes out a subscriber it found closed, and records its
+/// departure, before it stops: its budget decides whether it walks on, never whether a departure
+/// it found is recorded. A is the one subscriber, and the handle has seen the set: a send through
+/// it took A's room. A closes. `reserve_until`, whose limit is complete already, makes its first
+/// walk. It finds A closed, and a hook that runs right before that departure's reconcile subscribes
+/// B and C, both closed. The walk takes A out, a free departure, since the first snapshot it walked
+/// had one subscriber; then B, with its one retry; then finds C closed with none left. It takes C
+/// out all the same, and answers that the broadcast has no subscriber, at once, with no look at its
+/// limit.
+#[cfg(not(loom))]
+#[test]
+fn a_walk_with_no_retry_left_still_records_a_departure_it_found() {
+  let ClosingFirst {
+    broadcast,
+    a,
+    later,
+  } = one_subscriber_before_two_closed();
+  // The door's walk begins with the set its handle saw, with no reconcile: its first is A's
+  // departure.
+  assert_eq!(broadcast.try_send(Single, Job(0)), Ok(()));
+  assert!(a.rx.close(), "A was open");
+  let joined = subscribe_before_a_reconcile(&broadcast, later);
+  let tally = Tally::default();
+  let answered = poll_with(
+    &mut broadcast.reserve_until(Single, Scripted::at(&tally, 1)),
+    Waker::noop(),
+  );
+  every_closure_found_is_recorded("the walk", &broadcast, a.id, &joined);
+  assert!(
+    matches!(
+      answered,
+      Poll::Ready(Err(ReserveTimeoutError::NoSubscribers))
+    ),
+    "the walk answered as the set it settled reads: no subscriber"
+  );
+  assert_eq!(tally.looks.get(), 0, "the door looked at its limit");
+}
+
+/// A poll with no retry left still takes out a subscriber it found closed, and records its
+/// departure, before it yields. A is the one subscriber, and full. `reserve_until`, whose limit
+/// never comes, waits in A's line. A hook is armed to run right before the next reconcile of a
+/// send, and A closes, which wakes the door. Its poll finds A closed, and the hook subscribes B and
+/// C, both closed, right before A's departure. The poll takes A out, a free departure; then B, with
+/// its one retry; then finds C closed with none left. It takes C out all the same, and yields. The
+/// door is dropped then.
+#[cfg(not(loom))]
+#[test]
+fn a_poll_with_no_retry_left_still_records_a_departure_it_found() {
+  let ClosingFirst {
+    broadcast,
+    a,
+    later,
+  } = one_subscriber_before_two_closed();
+  a.tx.try_send(Single, Job(0)).unwrap();
+  let tally = Tally::default();
+  let mut door = broadcast.reserve_until(Single, Scripted::never(&tally));
+  let (probe, waker) = Probe::new();
+  assert!(
+    poll_with(&mut door, &waker).is_pending(),
+    "the door waits at A, which is full"
+  );
+  assert_eq!(reading(&a).3, 1, "the door stands in A's line");
+  let joined = subscribe_before_a_reconcile(&broadcast, later);
+  assert!(a.rx.close(), "A was open");
+  assert!(probe.take(), "A's close woke the door");
+  assert!(
+    poll_with(&mut door, &waker).is_pending(),
+    "the poll that went back no more yields"
+  );
+  drop(door);
+  every_closure_found_is_recorded("the poll", &broadcast, a.id, &joined);
 }

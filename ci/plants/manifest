@@ -266,3 +266,5 @@ a-poll-goes-back-without-end.patch broadcast::tests::doors::a_change_before_each
 a-poll-goes-back-without-end.patch broadcast::tests::doors::a_change_after_each_reconcile_keeps_no_door_from_its_deadline
 a-poll-that-stops-wakes-nobody.patch broadcast::tests::doors::a_change_before_each_listen_keeps_no_wait_from_its_deadline
 a-try-walk-has-a-budget.patch broadcast::tests::doors::a_try_answers_full_only_of_a_subscriber_whatever_the_set_does
+a-send-out-of-retries-leaves-a-closed-subscriber.patch broadcast::tests::doors::a_walk_with_no_retry_left_still_records_a_departure_it_found
+a-send-out-of-retries-leaves-a-closed-subscriber.patch broadcast::tests::doors::a_poll_with_no_retry_left_still_records_a_departure_it_found
