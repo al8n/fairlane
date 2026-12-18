@@ -2854,3 +2854,87 @@ fn a_walk_that_spins_spins_at_a_subscriber_once_whatever_it_reconciles() {
     );
   }
 }
+
+/// A timed door whose walk stopped for its budget walks no more in that call: with time left it
+/// goes straight to its wait, whose poll has a budget of its own. Ten channels, A to J in the order
+/// of their addresses; A, open, is the one subscriber, and every other but D is closed. The door's
+/// first walk takes A's unit, and a hook right after that take subscribes B, C, D and E. Its grant
+/// misses, and its one retry takes the set again; it takes B out, a free departure, since its first
+/// snapshot had one subscriber; it finds C closed with nothing left, takes C out all the same, and
+/// stops. The deadline's first look leaves time, and arms a hook that subscribes F to J right
+/// before the next reconcile. The door's walk that spins walks not at all. The wait's first poll
+/// begins with A, D and E: it takes D's unit, and finds E closed; the hook subscribes F to J then,
+/// and the poll takes E, F and G out, free, H with its retry, finds I closed with nothing left,
+/// takes it out, and yields. The deadline's second look finds it passed: `Timeout`. B, C, E, F,
+/// G, H and I departed, in that order; A, D and J are subscribers still; and A's and D's units are
+/// back. `send_parked` and `reserve_parked` alike.
+#[cfg(not(loom))]
+#[test]
+fn a_timed_door_stopped_by_its_budget_goes_straight_to_its_wait() {
+  for door in ["send_parked", "reserve_parked"] {
+    let mut channels = by_address(10).into_iter();
+    let broadcast = Broadcast::<Job>::new();
+    let a = subscribed(&broadcast, channels.next().unwrap());
+    // B to J, with their receivers, which keep D, the one left open, open.
+    let others: Vec<(Sender<Job>, Receiver<Job>)> = channels.collect();
+    for (at, (_, rx)) in others.iter().enumerate() {
+      if at != 2 {
+        assert!(rx.close(), "the channel was open");
+      }
+    }
+    let later: Vec<Sender<Job>> = others.iter().map(|(tx, _)| tx.clone()).collect();
+    let d = later[2].clone();
+    let joined = StdArc::new(StdMutex::new(Vec::new()));
+    {
+      let (handle, ids, first) = (broadcast.clone(), joined.clone(), later[..4].to_vec());
+      broadcast.after_a_take(move || {
+        for tx in first {
+          ids.lock().unwrap().push(handle.subscribe(tx).unwrap());
+        }
+      });
+    }
+    let tally = Tally::default();
+    let script = Scripted::with(&tally, 2, 1, || {
+      let (handle, ids, rest) = (broadcast.clone(), joined.clone(), later[4..].to_vec());
+      broadcast.before_a_reconcile(move || {
+        for tx in rest {
+          ids.lock().unwrap().push(handle.subscribe(tx).unwrap());
+        }
+      });
+    });
+    let timed_out = match door {
+      "send_parked" => matches!(
+        broadcast.send_parked(Single, Job(1), &script),
+        Err(SendTimeoutError::Timeout(Job(1)))
+      ),
+      _ => matches!(
+        broadcast.reserve_parked(Single, &script),
+        Err(ReserveTimeoutError::Timeout)
+      ),
+    };
+    assert!(
+      timed_out,
+      "{door}: a walk past the budget's stop granted the door after its deadline"
+    );
+    assert_eq!(tally.looks.get(), 2, "{door}: the deadline's looks");
+    let joined = joined.lock().unwrap().clone();
+    assert_eq!(joined.len(), 9, "{door}: B to J subscribed");
+    let departed: Vec<SubscriberId> = core::iter::from_fn(|| broadcast.take_departed()).collect();
+    assert_eq!(
+      departed,
+      [0, 1, 3, 4, 5, 6, 7].map(|at| joined[at]),
+      "{door}: B, C, E, F, G, H and I departed, in that order"
+    );
+    assert_eq!(
+      broadcast.subscriber_count(),
+      3,
+      "{door}: A, D and J are subscribers"
+    );
+    assert_eq!(
+      a.tx.snapshot().reserved(Single),
+      0,
+      "{door}: A's unit is back"
+    );
+    assert_eq!(d.snapshot().reserved(Single), 0, "{door}: D's unit is back");
+  }
+}

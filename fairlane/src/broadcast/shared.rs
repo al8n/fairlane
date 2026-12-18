@@ -1286,6 +1286,9 @@ const RETRIES: usize = 1;
 ///   driver's. Nothing the send found is dropped there: a departure is recorded before it stops, a
 ///   unit granted to its place stays in that place, and a set that moved is the next poll's to
 ///   take, as the change that moved it has already recorded and announced it.
+/// - **A stop holds for the rest of its call** ([`refused`](Self::refused)). A later walk of the
+///   same call, a timed door's walk that spins, walks not at all, whatever its snapshot reads: the
+///   door goes on to wait on the record, whose polls go back by budgets of their own.
 /// - **A try has no budget** ([`unbounded`](Self::unbounded)): its walk goes back as often as the
 ///   set changes under it. It has no deadline or limit to hold: each walk is one pass that waits
 ///   for nobody, and each walk again needs another change of the set.
@@ -1301,6 +1304,9 @@ pub(crate) struct Retries {
   /// The departures left that are no retry: the length of the first snapshot walked, less the
   /// departures made since. `None` until a snapshot is walked.
   free: Option<usize>,
+  /// Whether [`may`](Self::may) has refused: the send stopped where it stood, and no later walk
+  /// of the same call walks.
+  refused: bool,
 }
 
 /// Why a send goes back for the present set ([`Retries::may`]).
@@ -1319,6 +1325,7 @@ impl Retries {
     Self {
       left: Some(RETRIES),
       free: None,
+      refused: false,
     }
   }
 
@@ -1328,7 +1335,14 @@ impl Retries {
     Self {
       left: None,
       free: None,
+      refused: false,
     }
+  }
+
+  /// Whether a going back was refused in this call: its walks stopped, and none walks again.
+  #[inline]
+  fn refused(&self) -> bool {
+    self.refused
   }
 
   /// The send walks a snapshot of `len` subscribers. The first sets the departures that are free.
@@ -1349,7 +1363,10 @@ impl Retries {
     }
     match &mut self.left {
       None => true,
-      Some(0) => false,
+      Some(0) => {
+        self.refused = true;
+        false
+      }
       Some(left) => {
         *left -= 1;
         true
@@ -1623,6 +1640,11 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
     retries: &mut Retries,
     handle: Option<&Broadcast<T, L, Y>>,
   ) -> Result<(), TryReserveError> {
+    // A call whose budget refused a going back walks no more, whatever the snapshot reads: its
+    // door reads its deadline, or polls its limit, and waits on the record.
+    if retries.refused() {
+      return Err(self.stopped());
+    }
     'walk: loop {
       // Whether the send has a snapshot: a taking of the set is then a going back, not its first.
       let begun = self.snapshot.is_some();

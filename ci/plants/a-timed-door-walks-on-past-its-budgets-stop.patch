@@ -1,0 +1,16 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 0847d23..0764b0d 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1640,11 +1640,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+     retries: &mut Retries,
+     handle: Option<&Broadcast<T, L, Y>>,
+   ) -> Result<(), TryReserveError> {
+-    // A call whose budget refused a going back walks no more, whatever the snapshot reads: its
+-    // door reads its deadline, or polls its limit, and waits on the record.
+-    if retries.refused() {
+-      return Err(self.stopped());
+-    }
+     'walk: loop {
+       // Whether the send has a snapshot: a taking of the set is then a going back, not its first.
+       let begun = self.snapshot.is_some();

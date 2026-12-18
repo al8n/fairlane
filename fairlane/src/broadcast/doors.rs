@@ -245,7 +245,8 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// no room and the deadline has not passed, the same reserve, waiting where the walk stopped,
   /// parked against the deadline, and dropped where it passes. Where the deadline has passed, the
   /// reserve is dropped with the answer, and gives back what its walk took. Its two walks go back
-  /// for the present set by one budget, the call's ([`Retries`]).
+  /// for the present set by one budget, the call's ([`Retries`]): where the first stops for it,
+  /// the second walks not at all, and the reserve, with time left, goes straight to its wait.
   pub(crate) fn reserve_parked(
     &self,
     lane: L,
@@ -658,7 +659,8 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// the walk stopped, parked against the deadline. Where the deadline is seen passed, the walk's
   /// record is dropped, giving back what it took, and the item comes back; once the send waits, the
   /// item is taken out of the wait, and only then is the wait dropped. Its two walks go back for
-  /// the present set by one budget, the call's ([`Retries`]).
+  /// the present set by one budget, the call's ([`Retries`]): where the first stops for it, the
+  /// second walks not at all, and the send, with time left, goes straight to its wait.
   pub(crate) fn send_parked(
     &self,
     lane: L,
