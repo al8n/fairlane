@@ -2340,7 +2340,7 @@ impl std::task::Wake for Hook {
 /// change's dispatch, made here by hand, then wakes each of them once.
 #[test]
 fn a_changes_dispatch_takes_no_wake_that_a_later_change_left_owed() {
-  let chunk = super::shared::CHUNK;
+  let chunk = crate::waiters::CHUNK;
   let broadcast = Broadcast::<u32>::new();
   let early = StdArc::new(Counts(AtomicUsize::new(0)));
   let later = StdArc::new(Counts(AtomicUsize::new(0)));

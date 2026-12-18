@@ -47,6 +47,7 @@ use core::{
   future::Future,
   marker::PhantomData,
   mem,
+  ops::{Deref, DerefMut},
   pin::Pin,
   task::{Context, Poll, Waker},
 };
@@ -62,12 +63,9 @@ use crate::{
   reserves::Wait,
   sender::Sender,
   sync::{self, Arc, AtomicBool, AtomicUsize, Mutex, Ordering, lock},
-  waiters::{Key, Waiters},
+  waiters::{self, Key, Reach, Waiters},
   wake::{Spare, Staged, Wakes},
 };
-
-/// How many owed wakers a change's dispatch takes out under the lock at a time.
-pub(super) const CHUNK: usize = 32;
 
 /// How many slots a commit keeps inline, one for each subscriber: a commit to more subscribers
 /// than this allocates the slots of the rest.
@@ -565,45 +563,43 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     wakes.finish();
   }
 
-  /// Wakes the sends that a change of the set notified, [`CHUNK`] at a time: each chunk is taken
-  /// out under the lock, into a buffer on the stack, and woken after it.
+  /// Wakes the sends that a change of the set notified: the lines' own drain ([`waiters::drain`]),
+  /// over the fan-out's lock, which holds the list of waiting sends. Each chunk is taken out under
+  /// the lock and woken after it, each waker under `wakes`' catch.
   ///
-  /// **It takes out at most as many wakes as its first look finds owed,** under the lock that
-  /// takes its first chunk, so it ends however many changes follow. A wake it takes may be one
-  /// that a later change notified, since another dispatch may have taken some of those it
-  /// counted: any dispatch may deliver any wake owed in the list, after its own change. No wake is
-  /// left owed with no dispatch to deliver it. Every change notifies the sends that wait under its
-  /// lock, and dispatches right after it, so its first look counts each wake of its notice that is
-  /// still owed then, neither taken out by another dispatch nor taken off by its send, polled
-  /// first. So at every instant the wakes owed number no more than what the dispatches under way
-  /// may still take, by their counts, and the wakes of changes that have not looked yet; a
-  /// dispatch ends short of its count only where it finds none left. And no change waits on the
-  /// others: a dispatch with no count could go on for as long as changes came, and sends waited
-  /// again, while its own caller waited for it.
+  /// **It takes out at most as many wakes as its first look finds owed** ([`Reach::Seen`]), so it
+  /// ends however many changes follow. A wake it takes may be one that a later change left, and
+  /// any dispatch may deliver any wake owed in the list. Every change notifies the sends that
+  /// wait under its lock, and dispatches right after it, so no wake is left owed with no dispatch
+  /// to deliver it: [`Reach::Seen`] says why.
   fn dispatch(&self, wakes: &mut Wakes) {
-    // What is left of the count that the first look made.
-    let mut left = None;
-    loop {
-      let mut chunk: [Option<Waker>; CHUNK] = [const { None }; CHUNK];
-      counters::hit(Event::BroadcastLock);
-      let taken = {
-        let mut subscribers = lock(&self.subscribers);
-        let asked = (*left.get_or_insert_with(|| subscribers.waiting.owed())).min(CHUNK);
-        subscribers.waiting.take_owed(&mut chunk[..asked])
-      };
-      for waker in chunk.iter_mut().take(taken) {
-        wakes.wake(waker.take());
-      }
-      if taken < CHUNK {
-        return;
-      }
-      if let Some(left) = &mut left {
-        *left -= taken;
-        if *left == 0 {
-          return;
-        }
-      }
-    }
+    waiters::drain(
+      || SendsWaiting(lock(&self.subscribers)),
+      Some(Event::BroadcastLock),
+      || false,
+      Reach::Seen,
+      |waker| wakes.wake(Some(waker)),
+    );
+  }
+}
+
+/// The fan-out's lock, held to reach the sends that wait: the guard that one drain of them takes.
+/// std's and loom's guards have no stable `map`, so it is a type of its own.
+struct SendsWaiting<'a, T, L: Lane, Y: Policy<L>>(sync::MutexGuard<'a, Subscribers<T, L, Y>>);
+
+impl<T, L: Lane, Y: Policy<L>> Deref for SendsWaiting<'_, T, L, Y> {
+  type Target = Waiters;
+
+  #[inline]
+  fn deref(&self) -> &Waiters {
+    &self.0.waiting
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>> DerefMut for SendsWaiting<'_, T, L, Y> {
+  #[inline]
+  fn deref_mut(&mut self) -> &mut Waiters {
+    &mut self.0.waiting
   }
 }
 
