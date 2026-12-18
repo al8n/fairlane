@@ -18,7 +18,7 @@
 //!   in it. [`Waiters::remove`] frees a place at once, and an owed waker goes with it: a line frees
 //!   a place so only where the wakes owed in it are its holders' to take.
 
-use core::task::Waker;
+use core::{ops::DerefMut, task::Waker};
 
 use crate::{
   counters::{self, Event},
@@ -220,6 +220,30 @@ impl<X> Waiters<X> {
   pub(crate) fn set_waker(&mut self, key: &Key, waker: Waker) -> Option<Waker> {
     let entry = self.entry_mut(key);
     debug_assert_eq!(entry.state, State::Queued);
+    entry.waker.replace(waker)
+  }
+
+  /// Whether a waker is stored for the waiter of `key` in an open place: one `Queued`, in line, or
+  /// one `Notified` whose wake its notice left owed there. A notice that took the waker out leaves
+  /// none. A `Closed` place answers false whatever it holds: the place, and the wake its close left
+  /// owed in it, are the closer's, and no other call takes either.
+  #[inline]
+  pub(crate) fn stores_waker(&self, key: &Key) -> bool {
+    let entry = self.entry(key);
+    entry.state != State::Closed && entry.waker.is_some()
+  }
+
+  /// Stores `waker` for the waiter of `key` in place of the waker stored for it, in an open place
+  /// that stores one ([`stores_waker`](Self::stores_waker)), and answers that one, for the caller
+  /// to drop after the lock. The place keeps its state, its list and its turn: an owed wake goes
+  /// to `waker`.
+  #[inline]
+  pub(crate) fn replace_waker(&mut self, key: &Key, waker: Waker) -> Option<Waker> {
+    let entry = self.entry_mut(key);
+    debug_assert!(
+      entry.state != State::Closed && entry.waker.is_some(),
+      "the waiter's place is open, and stores a waker"
+    );
     entry.waker.replace(waker)
   }
 
@@ -512,13 +536,35 @@ pub(crate) enum Reach {
   /// place owed. No place is left owed with no drain to take it: a drain ends short of its count
   /// only where the list is empty, and the places owed never outnumber what the drains under way
   /// may still take, by their counts, plus the places of callers that have not yet looked.
+  ///
+  /// That rests on each call that leaves places owed draining them right after, under the lock it
+  /// left them under: its first look then counts each of its own places that is still owed,
+  /// neither taken out by another drain nor taken off by its holder, polled first. And it is what
+  /// keeps a caller from waiting on the others: a drain with no count could go on for as long as
+  /// other calls left places, and their holders waited again, while its own caller waited for it.
   Seen,
 }
 
-/// Takes out the wakers left owed in `line`, [`CHUNK`] at a time: each chunk is taken out under
-/// the lock into a buffer on the stack, and handed to `each` after it, one waker at a time. For a
-/// caller that wakes them now, [`dispatch`]; for one that keeps them for later, a closure that
-/// keeps.
+/// [`drain`], for a line under its own lock: each taking of `line`'s lock is a hold of the drain.
+pub(crate) fn drain_owed<X>(
+  line: &Mutex<Waiters<X>>,
+  counted: Option<Event>,
+  stop: impl Fn() -> bool,
+  reach: Reach,
+  each: impl FnMut(Waker),
+) {
+  drain(|| lock(line), counted, stop, reach, each);
+}
+
+/// Takes out the wakers left owed in a list of waiters, [`CHUNK`] at a time: each chunk is taken
+/// out under its owner's lock into a buffer on the stack, and handed to `each` after it, one waker
+/// at a time. For a caller that wakes them now, [`dispatch`]; for one that keeps them for later, a
+/// closure that keeps.
+///
+/// `hold` takes the owner's lock, and answers a guard through which the waiters are reached: a
+/// line's own lock ([`drain_owed`]), or the lock of a fan-out's subscribers, whose state holds the
+/// sends that wait. Each chunk takes one hold, which is let go before the chunk's wakers are
+/// handed out.
 ///
 /// `stop` is asked under the lock, before each chunk is taken. Where it answers true, the drain
 /// ends there with nothing more taken, and every waker still owed stays in its place, for another
@@ -530,11 +576,11 @@ pub(crate) enum Reach {
 /// the drain: the list was empty, or the count is spent. A place taken under [`Reach::Seen`] may
 /// have been left after the first look; see there.
 ///
-/// `counted` is the event that each taking of `line`'s lock counts, as every other taking of that
-/// lock does; `None` for a lock that counts none. The last taking counts too, even one that finds
-/// nothing, or that stops.
-pub(crate) fn drain_owed<X>(
-  line: &Mutex<Waiters<X>>,
+/// `counted` is the event that each taking of the lock counts, as every other taking of that lock
+/// does; `None` for a lock that counts none, or one whose hold counts itself. The last taking
+/// counts too, even one that finds nothing, or that stops.
+pub(crate) fn drain<X, G: DerefMut<Target = Waiters<X>>>(
+  hold: impl Fn() -> G,
   counted: Option<Event>,
   stop: impl Fn() -> bool,
   reach: Reach,
@@ -548,7 +594,7 @@ pub(crate) fn drain_owed<X>(
       counters::hit(event);
     }
     let taken = {
-      let mut waiters = lock(line);
+      let mut waiters = hold();
       if stop() {
         return;
       }

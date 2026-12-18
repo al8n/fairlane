@@ -28,7 +28,7 @@ pub enum Family {
   Single,
   /// Multi-lane choice under `PassLimit` + `Elapsed` (on a still clock) and under `Strict`.
   Lanes,
-  /// One `Broadcast` feeding four subscribers.
+  /// One `Broadcast` feeding four subscribers, or eight.
   Broadcast,
   /// Awaited doors (`send`, `recv`) driven on one thread with a no-op waker.
   Async,
@@ -104,6 +104,13 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 1024,
     hi: 2048,
     run: broadcast_1_4,
+  },
+  Workload {
+    name: "broadcast_1_8",
+    family: Family::Broadcast,
+    lo: 1024,
+    hi: 2048,
+    run: broadcast_1_8,
   },
   Workload {
     name: "awaited_fill_drain",
@@ -329,8 +336,19 @@ fn express_and_one(n: usize, region: &mut Region<'_>) {
 /// One `Broadcast` feeding four subscribers: fill `n` items through `try_send`, then let each
 /// subscriber drain all `n`.
 fn broadcast_1_4(n: usize, region: &mut Region<'_>) {
+  broadcast_1::<4>(n, region);
+}
+
+/// As `broadcast_1_4`, through eight subscribers: more than a commit keeps slots for inline.
+fn broadcast_1_8(n: usize, region: &mut Region<'_>) {
+  broadcast_1::<8>(n, region);
+}
+
+/// One `Broadcast` feeding `N` subscribers: fill `n` items through `try_send`, then let each
+/// subscriber drain all `n`.
+fn broadcast_1<const N: usize>(n: usize, region: &mut Region<'_>) {
   let broadcast = Broadcast::<u64, Single, StillPolicy<Single>>::new();
-  let receivers: [SingleReceiver; 4] = std::array::from_fn(|_| {
+  let receivers: [SingleReceiver; N] = std::array::from_fn(|_| {
     let (tx, rx) = single_channel(n);
     broadcast.subscribe(tx).expect("fresh channel subscribes");
     rx

@@ -124,6 +124,8 @@ events! {
   /// One wait of a blocking door at a full cache that the watched cell ended before its bound,
   /// after any number of snoozes, none included: the door then took with the truth.
   EdgeFreed => "edge_freed",
+  /// One taking of either of a broadcast handle's two locks.
+  HandleLock => "handle_lock",
   /// One item popped ahead by the take of several lanes.
   LookaheadPop => "lookahead_pop",
 }

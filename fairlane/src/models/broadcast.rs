@@ -27,8 +27,10 @@ use super::{Fuse, model_with_branches};
 use crate::{
   Broadcast, DefaultPolicy, Receiver, Sender, Single, bounded,
   broadcast::{
-    NoSubscribers, Permit, ReserveTimeoutError, SubscriberId, TryReserveError, shared::OwnedReserve,
+    Departures, NoSubscribers, Permit, ReserveTimeoutError, SubscriberId, TryReserveError,
+    shared::OwnedReserve,
   },
+  testing::poll_with,
 };
 
 /// A reserve that its actor can hand back to the main thread: the form that borrows nothing.
@@ -89,6 +91,29 @@ fn flag_and_waker() -> (std::sync::Arc<Flag>, Waker) {
   let flag = std::sync::Arc::new(Flag(AtomicBool::new(false)));
   let waker = Waker::from(flag.clone());
   (flag, waker)
+}
+
+/// A waker that reads, each time it is woken, whether a handle's own lock is free: whether the
+/// wake came from under that lock.
+struct ReadsHandle {
+  handle: std::sync::Arc<Broadcast<u8>>,
+  /// Whether it was woken.
+  woken: AtomicBool,
+  /// Whether a wake found the handle's lock held.
+  held: AtomicBool,
+}
+
+impl std::task::Wake for ReadsHandle {
+  fn wake(self: std::sync::Arc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &std::sync::Arc<Self>) {
+    if !self.handle.handle_is_free() {
+      self.held.store(true, SeqCst);
+    }
+    self.woken.store(true, SeqCst);
+  }
 }
 
 /// Polls `reserve` once with `waker`.
@@ -513,13 +538,14 @@ fn mf8_a_reserve_that_never_waits_answers_full_of_no_channel_that_left() {
   });
 }
 
-/// `mf2`'s race, through `send_blocking`: the door that reserves and commits in one call, trying
-/// first and waiting only where the try finds no room. A and B of capacity 1; the later one in the
-/// order is full. S sends 7; D drops the full subscriber's last receiver, which closes its channel.
-/// Wherever the close lands, before the try, between the try and the wait, or during the wait, the
-/// send answers `Ok`: the dead subscriber leaves, and never holds the producer. The other holds 7;
-/// the departure is named once; the survivor's unit is its item's room; and the list of waiting
-/// sends is empty.
+/// `mf2`'s race, through `send_blocking`: the door that reserves and commits in one call. Its
+/// first walk joins no line, and where a subscriber has no room, the door keeps what the walk took
+/// and waits there, on the same record. A and B of capacity 1; the later one in the order is full.
+/// S sends 7; D drops the full subscriber's last receiver, which closes its channel. Wherever the
+/// close lands, before the walk, between the walk and the wait, where the record holds the earlier
+/// subscriber's unit and is in no line, or during the wait, the send answers `Ok`: the dead
+/// subscriber leaves, and never holds the producer. The other holds 7; the departure is named
+/// once; the survivor's unit is its item's room; and the list of waiting sends is empty.
 ///
 /// S parks while it waits: D always closes the channel S waits in, and that close wakes it.
 #[test]
@@ -560,5 +586,270 @@ fn mf9_a_subscriber_that_dies_never_holds_a_send_that_blocks() {
       "a send that ended kept its place in the list of waiting sends"
     );
     drop(dead_tx);
+  });
+}
+
+/// A send through a handle whose list is stale. A at the first place and X at the second, each of
+/// capacity 1, and the broadcast's sender is X's only one. `g` and `h` are clones of the handle,
+/// made before any send, `h` behind an `Arc`: each sends one item, which the main thread takes out
+/// of A and of X, so both have seen the list of two. S sends 7 through `g`, which goes with its
+/// answer; R unsubscribes X. Once both are joined, a receive of X waits, under a waker that reads
+/// whether `h`'s own lock is free when it is woken, and `h` sends 8.
+///
+/// S's send pins the list of two, and walks on it only where the version is its address; every
+/// later check is as for a send that began under the lock, so X's unit is its item's room or is
+/// back. `h`'s send begins after the `unsubscribe` has returned: the list `h` saw is not the
+/// version's, so the send takes the present set under the lock, and 8 never reaches X. Under loom
+/// a handle's pointer keeps its list alive, and by then nothing else holds the list of two: R's
+/// change let go of it after its wakes, and S's record and `g` are gone. So the pointer that `h`'s
+/// swap replaces is that list's last holder. Its drop, made after `h`'s lock is let go, drops the
+/// broadcast's sender of X, which closes X and wakes the receive with the lock free.
+#[test]
+fn mf10_a_send_through_a_handle_whose_list_is_stale() {
+  model_with_branches(20_000, || {
+    let (broadcast, [a, x]) = fanout::<2>();
+    let Sub {
+      id: x_id,
+      tx: x_tx,
+      rx: x_rx,
+    } = x;
+    drop(x_tx);
+    let g = broadcast.clone();
+    let h = std::sync::Arc::new(broadcast.clone());
+    for (handle, item) in [(&g, 1), (&*h, 2)] {
+      assert!(handle.try_send(Single, item).is_ok());
+      assert_eq!((take(&a.rx), take(&x_rx)), (Some(item), Some(item)));
+    }
+
+    // `g` is dropped with the answer.
+    let sender = thread::spawn(move || g.try_send(Single, 7).is_ok());
+    let leaver = {
+      let broadcast = broadcast.clone();
+      thread::spawn(move || broadcast.unsubscribe(x_id))
+    };
+    let sent = sender.join().unwrap();
+    let left = leaver.join().unwrap();
+
+    assert!(sent, "the subscriber that stayed took the item");
+    assert!(left, "the subscriber was there to take out");
+    assert_eq!(take(&a.rx), Some(7));
+    assert!(
+      matches!(take(&x_rx), Some(7) | None),
+      "the subscriber that left holds the item, or nothing"
+    );
+    let reads = std::sync::Arc::new(ReadsHandle {
+      handle: h.clone(),
+      woken: AtomicBool::new(false),
+      held: AtomicBool::new(false),
+    });
+    let waker = Waker::from(reads.clone());
+    let mut receive = x_rx.recv();
+    assert!(
+      poll_with(&mut receive, &waker).is_pending(),
+      "the channel that left is open while a handle still holds the list of two"
+    );
+    assert!(h.try_send(Single, 8).is_ok());
+    assert_eq!(take(&a.rx), Some(8));
+    let received = poll_with(&mut receive, &waker);
+    assert!(
+      !matches!(received, Poll::Ready(Ok(_))),
+      "an item reached a subscriber after its unsubscribe had returned"
+    );
+    assert!(
+      matches!(received, Poll::Ready(Err(_))),
+      "a handle kept the sender of a subscriber that had left"
+    );
+    assert!(
+      reads.woken.load(SeqCst) && !reads.held.load(SeqCst),
+      "a subscriber's sender was let go under a handle's lock"
+    );
+    drop(receive);
+    assert_eq!(
+      x_rx.snapshot().reserved(Single),
+      0,
+      "a unit of the channel that left is held"
+    );
+    assert_eq!(broadcast.subscriber_count(), 1);
+    assert_eq!(
+      broadcast.take_departed(),
+      None,
+      "an `unsubscribe` is no departure"
+    );
+  });
+}
+
+/// A commit that passes a subscriber over reads that departure counted: recorded, under
+/// `Departures::All`, or missed, under `Departures::Discard`; the body runs under each. X at the
+/// first place and A at the second, each of capacity 1, and a permit P granted on both; then X's
+/// receiver closes X's channel. C owns P and a clone of the handle: it sends 7 through P, and then
+/// takes a departure, under `All`, or reads the count of those missed, under `Discard`. D, through
+/// a clone, asks for room without waiting: its walk meets X closed, and a permit it gets is
+/// dropped.
+///
+/// A departure is counted in the hold that marks it, before the mark. So where C's commit reads
+/// X's mark set, and passes X over, X's departure is counted by then; and where C's push is refused
+/// by X's closed channel, C's own hold records X, or finds it recorded by a hold that has ended.
+/// Either way, the call C makes after its send's answer finds X's departure counted, once.
+#[test]
+fn mf11_a_commit_that_passes_a_subscriber_over_reads_its_departure_counted() {
+  for setting in [Departures::All, Departures::Discard] {
+    model_with_branches(20_000, move || {
+      let mut channels = [channel(), channel()];
+      channels.sort_by_key(|(tx, _)| tx.shared().address());
+      let [(x_tx, x_rx), (a_tx, a_rx)] = channels;
+      let broadcast = Broadcast::<u8>::with_departures(setting);
+      let x_id = broadcast.subscribe(x_tx.clone()).unwrap();
+      broadcast.subscribe(a_tx.clone()).unwrap();
+      let permit = broadcast.try_reserve(Single).unwrap();
+      assert!(x_rx.close());
+
+      let committer = {
+        let broadcast = broadcast.clone();
+        thread::spawn(move || {
+          let sent = permit.send(7);
+          let counted = match setting {
+            Departures::All => broadcast.take_departed() == Some(x_id),
+            _ => broadcast.missed_departures() == 1,
+          };
+          (sent, counted)
+        })
+      };
+      let departer = {
+        let broadcast = broadcast.clone();
+        thread::spawn(move || drop(broadcast.try_reserve(Single)))
+      };
+      let (sent, counted) = committer.join().unwrap();
+      departer.join().unwrap();
+
+      assert_eq!(sent, Ok(()), "the subscriber that stayed took the item");
+      assert!(
+        counted,
+        "a commit passed a subscriber over, and its departure was not counted"
+      );
+      let missed = match setting {
+        Departures::All => 0,
+        _ => 1,
+      };
+      assert_eq!(
+        (broadcast.take_departed(), broadcast.missed_departures()),
+        (None, missed),
+        "a departure was counted twice"
+      );
+      assert_eq!(take(&a_rx), Some(7));
+      assert_eq!(broadcast.subscriber_count(), 1);
+      drop((x_tx, a_tx));
+    });
+  }
+}
+
+/// A name that a trim drops untaken is counted missed before it leaves the count of departures
+/// that can be taken. A broadcast under `Departures::All`, with one subscriber X, whose receiver
+/// closes its channel; a `try_reserve` meets X closed, and records its departure. Then the setting
+/// becomes `Departures::Discard`, which keeps none. T, through a clone, takes a departure. O,
+/// through a clone, takes one, and then reads the count of those missed.
+///
+/// Whichever take comes to the lock first trims X: the pop, then the count of those missed, then
+/// the count of those that can be taken. O's first read of the latter is one, and O goes to the
+/// lock and answers under it; or it is zero, read after T lowered it, and then T had counted X
+/// missed before. Either way O reads one after its `None`.
+#[test]
+fn mf12_a_name_dropped_untaken_is_counted_before_it_leaves_the_count() {
+  model_with_branches(20_000, || {
+    let broadcast = Broadcast::<u8>::with_departures(Departures::All);
+    let (x_tx, x_rx) = channel();
+    broadcast.subscribe(x_tx).unwrap();
+    assert!(x_rx.close());
+    assert!(matches!(
+      broadcast.try_reserve(Single),
+      Err(TryReserveError::NoSubscribers)
+    ));
+    broadcast.set_departures(Departures::Discard);
+
+    let taker = {
+      let broadcast = broadcast.clone();
+      thread::spawn(move || broadcast.take_departed())
+    };
+    let other = {
+      let broadcast = broadcast.clone();
+      thread::spawn(move || {
+        let taken = broadcast.take_departed();
+        (taken, broadcast.missed_departures())
+      })
+    };
+    let taken = taker.join().unwrap();
+    let (other_taken, other_missed) = other.join().unwrap();
+
+    assert_eq!(
+      (taken, other_taken),
+      (None, None),
+      "a name past the bound was answered"
+    );
+    assert_eq!(
+      other_missed, 1,
+      "a name left the count before it was counted as missed"
+    );
+    assert_eq!(
+      broadcast.missed_departures(),
+      1,
+      "a name dropped untaken was counted twice, or never"
+    );
+  });
+}
+
+/// A commit that passes a subscriber over reads its mark only after the set's version was
+/// withdrawn. X of capacity 2 is the one subscriber, and a permit P holds one unit of it, so X has
+/// room while it is a subscriber. R unsubscribes X. C sends 7 through P, and then fills X with two
+/// items through a sender of its own. T asks for room without waiting. Where C's send passed X
+/// over and both fills landed, X was full only after it had left: T answers no `Full`.
+///
+/// A change that takes X out withdraws the version before it sets X's mark, in one hold. So T,
+/// whose snapshot may hold X, reads X full only after C's fills, which follow C's read of X's
+/// mark; and T reads the version again after that, finds it moved, and goes back for the present
+/// set.
+#[test]
+fn mf13_a_commit_that_passes_a_subscriber_over_finds_the_version_withdrawn() {
+  model_with_branches(20_000, || {
+    let (x_tx, x_rx) = bounded::<u8>(NonZeroUsize::new(2).unwrap()).unwrap();
+    let broadcast = Broadcast::<u8>::new();
+    let x_id = broadcast.subscribe(x_tx.clone()).unwrap();
+    let permit = broadcast.try_reserve(Single).unwrap();
+    let leaver = {
+      let broadcast = broadcast.clone();
+      thread::spawn(move || broadcast.unsubscribe(x_id))
+    };
+    let committer = {
+      let tx = x_tx.clone();
+      thread::spawn(move || {
+        let sent = permit.send(7);
+        let filled = tx.try_send(Single, 1).is_ok() && tx.try_send(Single, 2).is_ok();
+        (sent, filled)
+      })
+    };
+    let reserver = {
+      let broadcast = broadcast.clone();
+      thread::spawn(move || broadcast.try_reserve(Single).map(drop))
+    };
+    let left = leaver.join().unwrap();
+    let (sent, filled) = committer.join().unwrap();
+    let reserved = reserver.join().unwrap();
+
+    assert!(left, "the subscriber was there to take out");
+    if sent.is_err() && filled {
+      assert!(
+        !matches!(reserved, Err(TryReserveError::Full)),
+        "a reserve that never waits answered `Full` of a channel that a commit had passed over"
+      );
+    }
+    let snapshot = x_tx.snapshot();
+    assert_eq!(
+      (
+        snapshot.reserved(Single),
+        snapshot.queued(Single) + snapshot.remaining(Single)
+      ),
+      (0, 2),
+      "a unit of the channel that left is held, or counted twice"
+    );
+    assert_eq!(broadcast.subscriber_count(), 0);
+    drop(x_rx);
   });
 }

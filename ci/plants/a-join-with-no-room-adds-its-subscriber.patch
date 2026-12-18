@@ -1,13 +1,13 @@
-diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index f80e455..b485479 100644
---- a/fairlane/src/broadcast/shared.rs
-+++ b/fairlane/src/broadcast/shared.rs
-@@ -610,7 +610,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
-         Some(id) => Ok((Err(AlreadySubscribed::new(id, sender)), None)),
-         // No room for its departure: nothing of the broadcast is changed. The sender is given back
-         // to be let go, and the panic waits for the lock to be let go.
--        None if !subscribers.room(shared) => Err(sender),
-+        None if !subscribers.room(shared) && false => Err(sender),
-         None => {
-           let entry = Arc::new(Subscriber {
-             id: fresh,
+diff --git a/fairlane/src/broadcast/shared/hold.rs b/fairlane/src/broadcast/shared/hold.rs
+index 70889c7..1e8b18f 100644
+--- a/fairlane/src/broadcast/shared/hold.rs
++++ b/fairlane/src/broadcast/shared/hold.rs
+@@ -358,7 +358,7 @@ impl<T, L: Lane, Y: Policy<L>> Hold<'_, T, L, Y> {
+     let Some(subscribers) = subscribers.as_deref_mut() else {
+       return Err(sender);
+     };
+-    if !room(shared, &mut subscribers.departed, subscribers.list.len()) {
++    if !room(shared, &mut subscribers.departed, subscribers.list.len()) && false {
+       return Err(sender);
+     }
+     let entry = Arc::new(Subscriber {

@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index db8d287..9d2bc78 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1577,7 +1577,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+         let lane = entry.sender.shared().lane_at(self.index);
+         let taken = match take {
+           Take::Once => lane.try_reserve(),
+-          Take::Spinning => lane.reserve_behind_a_line(),
++          Take::Spinning => lane.try_reserve(),
+         };
+         match taken {
+           Ok(()) => self.held += 1,

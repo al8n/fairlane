@@ -119,6 +119,44 @@ fn a_lane_sink_holds_exactly_one_unit() {
   }
 }
 
+/// A lane sink's later items take no lock of the broadcast's. The sink sends one item: its wait
+/// takes the set under the lock, and tells the sink's handle. Then, beside a held lock, its
+/// `poll_ready` is ready and its `start_send` commits: its next wait began with the list its handle
+/// last saw.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_lane_sinks_later_items_take_no_lock_of_the_broadcast() {
+  let (broadcast, subs) = two_of(|| bounded::<u32>(cap(2)).unwrap());
+  let mut sink = broadcast.clone().into_sink(Single);
+  let (_, waker) = Probe::new();
+  assert!(matches!(ready(&mut sink, &waker), Poll::Ready(Ok(()))));
+  assert!(send(&mut sink, 1).is_ok());
+  let (beside, sent) = crate::testing::beside_a_held_lock(&broadcast, || {
+    let is_ready = matches!(ready(&mut sink, &waker), Poll::Ready(Ok(())));
+    is_ready && send(&mut sink, 2).is_ok()
+  });
+  assert!(
+    beside,
+    "a lane sink's later item waited for the broadcast's lock"
+  );
+  assert!(
+    sent,
+    "the sink's `poll_ready` was ready, and its `start_send` committed"
+  );
+  for sub in &subs {
+    let items: Vec<u32> = core::iter::from_fn(|| {
+      sub
+        .rx
+        .try_recv()
+        .unwrap()
+        .map(|received| received.into_item())
+    })
+    .collect();
+    assert_eq!(items, [1, 2], "each subscriber holds both items");
+  }
+}
+
 /// A dropped lane sink gives back what it holds. Waiting at the second subscriber, holding the
 /// first's unit, and granted there, it is dropped: its unit in the first is back, and the grant
 /// goes to the reserve behind it in the second. Ready, holding a unit in each, it is dropped, and
@@ -196,6 +234,7 @@ fn a_dropped_lane_sink_gives_back_what_it_holds() {
 #[test]
 fn a_lane_sink_that_waits_holds_what_it_took() {
   let (broadcast, subs) = two_of(|| bounded::<u32>(cap(1)).unwrap());
+  let _hooks = crate::testing::Disarm(&broadcast);
   subs[1].tx.try_send(Single, 0).unwrap();
   let competitor = Arc::new(Mutex::new(subs[0].tx.reserve_owned(Single)));
   let (competitor_probe, competitor_waker) = Probe::new();

@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 12b1af7..436e048 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1549,7 +1549,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+     let list = entries(&self.snapshot);
+     let mut last = None;
+     each(list, slots, |at, entry, slot| {
+-      slot.passed = entry.left.is_set();
++      slot.passed = false;
+       if !slot.passed {
+         last = Some(at);
+       }

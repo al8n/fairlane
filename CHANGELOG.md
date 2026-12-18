@@ -21,12 +21,39 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   without it. On `wasm32-unknown-unknown` they are std's whatever it reads.
 - A blocking send or reserve, `route_blocking` and the timed forms among them, may spin for a few
   microseconds where other reserves are in line, or where its lane is nearly full, before it
-  parks.
+  parks. So may a broadcast's blocking doors: their walk, once at most at each subscriber in one
+  call, holding meanwhile the room they took in the subscribers before; and their wait, before
+  each park, while it stands behind other reserves in a subscriber's line.
 - Each of these answers is ordered against the caller's other calls, on the same channel and on
   any other, on every machine: a receive that reads its lanes ended, a send refused because its
   lane closed, `take_departed`'s `None`, a `WeakSender::upgrade` that answers `None`, and
   `sender_count`, `receiver_count` and `subscriber_count`. On a machine with a weak memory order,
   such as Arm, 0.1 could give any of them out of that order.
+- A broadcast's commit makes a copy of its item, and reads a `stamp`, only for the subscribers
+  that have not left by the time it begins, where 0.1 copied the item for every subscriber but the
+  last, and read every subscriber's stamp.
+- A broadcast's blocking doors, its doors with a limit and its timed doors keep the room their
+  first walk took where a subscriber has none, and wait there, as `reserve` does. 0.1 tried once,
+  gave that room back, and took it again in its wait.
+- A broadcast's send that waits goes back for the set of subscribers once at most in each poll,
+  besides the subscribers it finds closed: where the set changes again while a poll runs, that poll
+  wakes its own waker and answers `Pending`, holding what it holds. So no stream of changes of the
+  set holds a poll, or keeps a door with a deadline or a limit from it.
+- A send through a broadcast begins with the set of subscribers its handle last saw, and takes the
+  broadcast's lock to begin only where the set has changed since, where 0.1 took it at the start
+  of every send. Each handle has a small lock of its own for that: producers that share one handle
+  by reference meet there, so each should keep a clone. A send that is just beginning can hold, for
+  an instant, a set that an `unsubscribe` or a departure has replaced: it takes no room in the
+  subscriber that left, and delivers nothing to it.
+- A broadcast keeps the departures that nobody has taken as the caller sets them: `Departures`,
+  with `All`, `Latest(n)` and `Discard`, and `Broadcast::with_departures`, `set_departures`,
+  `departures` and `missed_departures`. `Broadcast::new()` keeps the latest 1024 departures that
+  nobody has taken, where 0.1 kept every one: a departure past them drops the oldest, and counts
+  it in `missed_departures`.
+- A send through a broadcast's handle to more than five subscribers leaves the slots of the
+  subscribers beyond the fifth in that handle, for its next send, where 0.1 allocated them at each
+  send; and it keeps the wakers it takes out in those slots, where 0.1 allocated above eight. So a
+  handle keeps the room of its largest send while it is idle.
 
 ## 0.1.1 (2026-12-04)
 

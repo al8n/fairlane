@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 12b1af7..c87a3d5 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1953,9 +1953,6 @@ impl<T, L: Lane, Y: Policy<L>> Owed<'_, T, L, Y> {
+   /// its lane was shut. Answers the `Wakes`, whose first panic the commit raises at its very end.
+   fn wake(&mut self) -> Option<Wakes> {
+     self.woken = true;
+-    if !self.owes && !self.installed {
+-      return None;
+-    }
+     let mut wakes = Wakes::new();
+     if self.installed {
+       self.shared.dispatch(&mut wakes);

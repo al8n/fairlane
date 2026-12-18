@@ -198,6 +198,12 @@ impl Staged {
     }
   }
 
+  /// Whether it keeps no waker.
+  #[inline]
+  pub(crate) fn is_empty(&self) -> bool {
+    self.filled == 0 && self.more.is_empty()
+  }
+
   /// Wakes every waker kept, each under its own catch, and raises the first panic again once all
   /// have run, unless the thread is already unwinding. It is empty again after.
   pub(crate) fn wake(&mut self) {
@@ -208,8 +214,12 @@ impl Staged {
 }
 
 impl Drop for Staged {
-  /// A waker kept is a grant's: it is woken, never dropped unwoken.
+  /// A waker kept is a grant's: it is woken, never dropped unwoken. One that keeps none returns at
+  /// once, and makes no `Wakes`.
   fn drop(&mut self) {
+    if self.is_empty() {
+      return;
+    }
     self.wake();
   }
 }

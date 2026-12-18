@@ -126,12 +126,58 @@ impl Probe {
   }
 }
 
+/// Every law's hook on a broadcast, and on this thread, disarmed when this is dropped: at the law's
+/// end, on its passing path and on an unwind alike. A law that arms a hook holds one from before
+/// it arms the first, so that no hook outlives the law, nor a handle of the broadcast that a hook
+/// holds, which would keep the broadcast alive from inside its own state, and leak it.
+#[cfg(not(loom))]
+pub(crate) struct Disarm<'a, T, L: Lane, Y: crate::Policy<L>>(
+  pub(crate) &'a crate::Broadcast<T, L, Y>,
+);
+
+#[cfg(not(loom))]
+impl<T, L: Lane, Y: crate::Policy<L>> Drop for Disarm<'_, T, L, Y> {
+  fn drop(&mut self) {
+    self.0.disarm();
+    crate::reserves::disarm_relock();
+    crate::channel::disarm_snooze();
+  }
+}
+
 /// Polls `future` once with `waker`.
 pub(crate) fn poll_with<F: core::future::Future + Unpin>(
   future: &mut F,
   waker: &std::task::Waker,
 ) -> core::task::Poll<F::Output> {
   core::pin::Pin::new(future).poll(&mut core::task::Context::from_waker(waker))
+}
+
+/// Runs `send` on a thread of its own beside a plain hold of the lock of `broadcast`'s fan-out,
+/// held on this thread: the hold is taken, the thread starts, and this thread waits for it under a
+/// bound of five seconds. Then the hold ends, and the thread is joined. Answers whether `send` had
+/// finished while the lock was held, beside what `send` answered: the caller asserts only after
+/// this returns. So a send that waits for the lock ends once the lock is let go, and a law fails by
+/// its own assertion, never by a hang.
+#[cfg(not(loom))]
+pub(crate) fn beside_a_held_lock<T, L: Lane, Y: crate::Policy<L>, R: Send>(
+  broadcast: &crate::Broadcast<T, L, Y>,
+  send: impl FnOnce() -> R + Send,
+) -> (bool, R) {
+  std::thread::scope(|scope| {
+    let (done, finished) = std::sync::mpsc::channel();
+    let (worker, beside) = broadcast.hold_by_hand(|| {
+      let worker = scope.spawn(move || {
+        let answer = send();
+        // Nobody may wait for it any more: the bound has passed.
+        let _ = done.send(());
+        answer
+      });
+      let beside = finished.recv_timeout(Duration::from_secs(5)).is_ok();
+      (worker, beside)
+    });
+    let answer = worker.join().unwrap();
+    (beside, answer)
+  })
 }
 
 /// What a script counts, read by the test while the script is out with a door.

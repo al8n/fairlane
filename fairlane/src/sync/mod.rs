@@ -37,7 +37,7 @@ pub(crate) use weak::Weak;
 /// A [`Weak`] of `arc`.
 #[cfg(not(loom))]
 #[inline]
-pub(crate) fn downgrade<T>(arc: &Arc<T>) -> Weak<T> {
+pub(crate) fn downgrade<T: ?Sized>(arc: &Arc<T>) -> Weak<T> {
   Arc::downgrade(arc)
 }
 
@@ -60,24 +60,33 @@ pub(crate) fn arc_slice<T>(items: Vec<T>) -> Arc<[T]> {
 }
 
 /// loom's `Arc` has no `Weak`. This stand-in, for that build alone, holds a strong `Arc` and
-/// always upgrades, and nothing a model checks is lost by it. std's `upgrade` fails only once the
-/// shared state is dropped, so only once every handle is gone, the last sender among them: by then
-/// the sender count, fairlane's own atomic, which loom models, reads zero, and the upgrade that
-/// follows answers `None` all the same.
+/// always upgrades.
+///
+/// - **A weak sender's** loses nothing a model checks: std's `upgrade` fails only once the shared
+///   state is dropped, so only once every handle is gone, the last sender among them. By then the
+///   sender count, fairlane's own atomic, which loom models, reads zero, and the upgrade that
+///   follows answers `None` all the same.
+/// - **A broadcast handle's** keeps alive the list it last saw, until the handle sees another or is
+///   dropped. So a model's handle can hold a list that a change replaced, and the interleavings
+///   of a stale list against a change are explored. The pointer that a swap takes out can then be
+///   the last holder of a list, and its drop can drop a subscriber's sender, close that channel,
+///   and run its wakers: the handle drops it after its lock on every build.
+///
+/// It takes an unsized target, for a list is a slice.
 #[cfg(loom)]
 mod weak {
   use loom::sync::Arc;
 
-  pub(crate) struct Weak<T>(Arc<T>);
+  pub(crate) struct Weak<T: ?Sized>(Arc<T>);
 
-  impl<T> Weak<T> {
+  impl<T: ?Sized> Weak<T> {
     #[inline]
     pub(crate) fn upgrade(&self) -> Option<Arc<T>> {
       Some(self.0.clone())
     }
   }
 
-  impl<T> Clone for Weak<T> {
+  impl<T: ?Sized> Clone for Weak<T> {
     #[inline]
     fn clone(&self) -> Self {
       Self(self.0.clone())
@@ -86,7 +95,7 @@ mod weak {
 
   /// A [`Weak`] of `arc`.
   #[inline]
-  pub(crate) fn downgrade<T>(arc: &Arc<T>) -> Weak<T> {
+  pub(crate) fn downgrade<T: ?Sized>(arc: &Arc<T>) -> Weak<T> {
     Weak(arc.clone())
   }
 }
@@ -214,6 +223,8 @@ pub(crate) fn pair_fence() {
 }
 
 pub(crate) use cell::UnsafeCell;
+
+pub(crate) mod seq;
 
 #[cfg(not(loom))]
 mod cell {

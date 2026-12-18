@@ -1,0 +1,28 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index eb36726..d8207ee 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1628,13 +1628,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+       let begun = self.snapshot.is_some();
+       match self.refresh(retries, handle) {
+         Refresh::Current => {}
+-        Refresh::Taken => {
+-          // A walk that spins spins in its first pass alone.
+-          if begun {
+-            take = Take::Once;
+-          }
+-          continue;
+-        }
++        Refresh::Taken => continue,
+         Refresh::Spent => return Err(self.stopped()),
+       }
+       let list = entries(&self.snapshot);
+@@ -1677,8 +1671,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+       // set. The walk then goes on over what is left where `retries` let it, and else stops there.
+       let goes_on = retries.may(Back::Departed);
+       self.reconcile(true, handle);
+-      // A walk that spins spins in its first pass alone.
+-      take = Take::Once;
+       if !goes_on {
+         return Err(self.stopped());
+       }

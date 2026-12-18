@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 0ae4447..13c75ce 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1554,7 +1554,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+         .rewake_reserve(&self.wait, cx.waker(), &mut spare);
+       drop(spare);
+     }
+-    cx.waker().wake_by_ref();
+     Poll::Pending
+   }
+ 

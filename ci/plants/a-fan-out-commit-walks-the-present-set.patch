@@ -1,17 +1,21 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..3885433 100644
+index 12b1af7..48d8d03 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1453,7 +1453,11 @@ impl<T, L: Lane, Y: Policy<L>> Permit<T, L, Y> {
+@@ -1521,10 +1521,14 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+     // of the item's `Clone` or a policy's `stamp`, the record goes first: every unit goes back,
      // and the reserves they are granted to are woken. Then the copies made so far are dropped,
      // and the item after them.
-     let mut slots: Slots<T, Y::Stamp> = Slots::new(entries(&self.record.snapshot).len());
--    let record = self.record;
-+    let mut record = self.record;
-+    let present = lock(&record.shared.subscribers).list.clone();
+-    let mut slots: Slots<T, Y::Stamp> = Slots::for_commit(entries(&self.snapshot).len(), || {
++    let mut record = self;
++    let present = record.shared.hold().list().clone();
 +    if let Some(list) = &mut record.snapshot {
 +      *list = present;
 +    }
++    let mut slots: Slots<T, Y::Stamp> = Slots::for_commit(entries(&record.snapshot).len(), || {
+       handle.map(Broadcast::spare_slots).unwrap_or_default()
+     });
+-    let record = self;
      record.prepare(&item, &mut slots);
      // The prepare is over: from here to the last push, nothing of the caller's runs.
-     slots.last.item = Some(item);
+     slots.hold(item);

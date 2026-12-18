@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index e34be5e..2b7169f 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1920,6 +1920,7 @@ impl<'a, T, L: Lane, Y: Policy<L>> Direct<'a, T, L, Y> {
+   /// A direct send through `broadcast`, for the lane at `index` as a door resolved it.
+   #[inline]
+   pub(crate) fn new(broadcast: &'a Broadcast<T, L, Y>, index: usize, lane: L) -> Self {
++    core::mem::forget(broadcast.shared.clone());
+     Self {
+       record: Some(Record::new(&*broadcast.shared, index, lane)),
+       broadcast,

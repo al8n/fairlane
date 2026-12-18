@@ -9,7 +9,7 @@ use core::fmt;
 use crate::{lane::Lane, policy::Policy, sender::Sender};
 
 pub use self::doors::{ReserveUntil, Sending, SendingUntil};
-pub use self::shared::{Permit, Reserve, SubscriberId};
+pub use self::shared::{Departures, Permit, Reserve, SubscriberId};
 #[cfg(feature = "futures-sink")]
 #[cfg_attr(docsrs, doc(cfg(feature = "futures-sink")))]
 pub use crate::sink::broadcast::{LaneSink, RoutedSink, SinkError};

@@ -1,0 +1,40 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index e979785..2fa5843 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -382,8 +382,7 @@ impl Reserves {
+       {
+         counters::hit(Event::ReserveLineLock);
+         let mut line = lock(&self.line);
+-        if line.state(key) == State::Closed || !line.stores_waker(key) || line.will_wake(key, waker)
+-        {
++        if !line.stores_waker(key) || line.will_wake(key, waker) {
+           self.check(&line);
+           spare.keep(fresh);
+           return;
+diff --git a/fairlane/src/waiters/mod.rs b/fairlane/src/waiters/mod.rs
+index dc6f351..3f75d2d 100644
+--- a/fairlane/src/waiters/mod.rs
++++ b/fairlane/src/waiters/mod.rs
+@@ -229,8 +229,7 @@ impl<X> Waiters<X> {
+   /// owed in it, are the closer's, and no other call takes either.
+   #[inline]
+   pub(crate) fn stores_waker(&self, key: &Key) -> bool {
+-    let entry = self.entry(key);
+-    entry.state != State::Closed && entry.waker.is_some()
++    self.entry(key).waker.is_some()
+   }
+ 
+   /// Stores `waker` for the waiter of `key` in place of the waker stored for it, in an open place
+@@ -240,10 +239,7 @@ impl<X> Waiters<X> {
+   #[inline]
+   pub(crate) fn replace_waker(&mut self, key: &Key, waker: Waker) -> Option<Waker> {
+     let entry = self.entry_mut(key);
+-    debug_assert!(
+-      entry.state != State::Closed && entry.waker.is_some(),
+-      "the waiter's place is open, and stores a waker"
+-    );
++    debug_assert!(entry.waker.is_some(), "the waiter's place stores a waker");
+     entry.waker.replace(waker)
+   }
+ 

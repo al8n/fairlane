@@ -1,0 +1,20 @@
+diff --git a/fairlane/src/broadcast/shared/hold.rs b/fairlane/src/broadcast/shared/hold.rs
+index 4aa6ed0..f069dff 100644
+--- a/fairlane/src/broadcast/shared/hold.rs
++++ b/fairlane/src/broadcast/shared/hold.rs
+@@ -385,6 +385,7 @@ impl<T, L: Lane, Y: Policy<L>> Hold<'_, T, L, Y> {
+       return false;
+     };
+     withdraw(&shared.set, withdrawn);
++    mark(&shared.set, withdrawn, entry);
+     let bound = shared.set.departures.load();
+     if bound == 0 {
+       shared.set.missed.add(1);
+@@ -399,7 +400,6 @@ impl<T, L: Lane, Y: Policy<L>> Hold<'_, T, L, Y> {
+       shared.set.recorded.add(1);
+     }
+     trim(&shared.set, departed, bound);
+-    mark(&shared.set, withdrawn, entry);
+     true
+   }
+ 

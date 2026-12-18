@@ -7,13 +7,19 @@
 //! allocator's thread-local bookkeeping never enters an instruction count. Here one target (`solo`,
 //! `harness = false`) serves every single-thread stage, and that is sound for `fairlane`'s corpus:
 //!
-//! - Nine of the ten workloads (`fill_drain`, `reserve_send`, `recv_many`, `three_lanes_default`,
-//!   `three_lanes_strict`, `express_and_one`, `broadcast_1_4`, `awaited_fill_drain` and
-//!   `handoff_reserve`) allocate nothing inside their measured region, so the counting allocator's
-//!   bookkeeping enters none of their instruction counts.
-//! - The one workload that allocates inside its region (`handoff_recv`, one allocation for each
-//!   receive that waits) runs the identical counting allocator on both sides of every A/B
-//!   comparison, so both sides carry that fixed bookkeeping equally.
+//! - Nine of the eleven workloads (`fill_drain`, `reserve_send`, `recv_many`,
+//!   `three_lanes_default`, `three_lanes_strict`, `express_and_one`, `broadcast_1_4`,
+//!   `awaited_fill_drain` and `handoff_reserve`) allocate nothing inside their measured region, so
+//!   the counting allocator's bookkeeping enters none of their instruction counts.
+//! - Two workloads allocate inside their region, and run the identical counting allocator on both
+//!   sides of every A/B comparison: `handoff_recv`, one allocation for each receive that waits; and
+//!   `broadcast_1_8`, for the slots of the subscribers beyond those a commit keeps inline. A build
+//!   whose broadcast handle keeps those slots between its sends allocates them once, at its
+//!   handle's first commit, which the allocations job's warm-up iteration takes; a build whose
+//!   handle keeps none allocates them at every commit. Where both sides allocate alike, both
+//!   carry that fixed bookkeeping equally. Where one side allocates fewer times, its instruction
+//!   count carries less of it: the allocations job is then the exact reading, and the instruction
+//!   counts are read with that said.
 //!
 //! # Modes
 //!

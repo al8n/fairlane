@@ -274,6 +274,10 @@ assert_eq!(broadcast.send_blocking(Single, 3).unwrap_err().into_inner(), 3);
   2^61 − 1 items, though the channel's other lanes are open. A departure is found only by a send:
   fairlane runs no task of its own, so a subscriber whose channel has closed is still counted, and
   is not named, until a send meets it.
+- **`Departures`** says how many of those ids a broadcast keeps until they are taken: `All`,
+  `Latest(n)` or `Discard`. `Broadcast::new()` keeps the latest 1024; `with_departures` and
+  `set_departures` choose, and `departures` reads the setting back. Each id dropped untaken, past
+  the bound or under `Discard`, is counted, and `missed_departures()` reads the count.
 - **`subscriber_count()`** is one reading, true at one instant during the call.
 
 A broadcast has the sender's doors, each over every subscriber: `reserve`, `send` and `route`,
@@ -282,9 +286,11 @@ and a `try_` form that never waits for room. Its forms with a limit keep the rul
 a limit". A permit holds room in one lane of each subscriber it was granted in, and its `send` and
 `route` commit to each of those that has not left. It keeps the subscribers as they were when it
 was granted: a subscriber that joins later is not among them. Only the doors that commit ask
-`T: Clone`: each subscriber but the last takes a copy, and the last the original. The doors'
-errors, in `fairlane::broadcast`, are the channel's, with `NoSubscribers` in the place of
-`Closed`: a broadcast with no subscriber takes items again after a `subscribe`.
+`T: Clone`: each subscriber that has not left but the last of them takes a copy, and that last one
+the original. A subscriber that has left by the time the commit begins takes no copy, and its
+policy is asked for no `stamp`. The doors' errors, in `fairlane::broadcast`, are the channel's,
+with `NoSubscribers` in the place of `Closed`: a broadcast with no subscriber takes items again
+after a `subscribe`.
 
 A send takes its subscribers one after another, in one order that every broadcast shares, and
 keeps what it has taken while it waits for the next. So two broadcasts that share subscribers never

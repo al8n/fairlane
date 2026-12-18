@@ -1,23 +1,26 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 38fb4ab..ce66cf6 100644
+index 12b1af7..a7309ef 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1072,9 +1072,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
-     for _ in 1..list.len() {
-       slots.push(item.clone());
-     }
--    for (entry, slot) in paired(list, slots) {
--      slot.stamp = entry.sender.shared().stamp(self.index);
--    }
+@@ -1560,12 +1560,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+         slot.item = Some(item.clone());
+       }
+     });
+-    let index = self.index;
+-    each(list, slots, |_, entry, slot| {
+-      if !slot.passed {
+-        slot.stamp = entry.sender.shared().stamp(index);
+-      }
+-    });
    }
  
    /// The rest of a commit, once every copy and every stamp is in its slot: the pushes, the marks
-@@ -1104,7 +1101,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
-         channel.lane_at(index).release_into(&mut staged);
-         continue;
+@@ -1622,7 +1616,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+         slot.more = more;
+         return;
        };
 -      let (pushed, Settled { waker, shut }) = channel.land(index, copy, slot.stamp);
 +      let (pushed, Settled { waker, shut }) = channel.land(index, copy, channel.stamp(index));
-       staged.keep(waker);
+       owes |= waker.is_some() || shut.is_some();
+       slot.waker = waker;
        slot.shut = shut;
-       match pushed {

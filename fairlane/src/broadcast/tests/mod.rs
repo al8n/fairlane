@@ -19,7 +19,7 @@ use std::{
 
 use super::{
   NoSubscribers, SendError, SubscriberId, TryReserveError,
-  shared::{OwnedReserve, take_id},
+  shared::{OwnedReserve, kept, take_id},
 };
 use crate::{
   Broadcast, Closed, DefaultPolicy, Ended, LaneOptions, LaneView, Options, Policy, Receiver,
@@ -28,6 +28,10 @@ use crate::{
   testing::{Faults, Probe, Three, poll_with},
 };
 
+#[cfg(not(loom))]
+use crate::testing::Disarm;
+
+mod departures;
 mod differential;
 mod doors;
 #[cfg(not(loom))]
@@ -649,16 +653,83 @@ fn a_stamp_that_panics_commits_nothing() {
   );
 }
 
+/// A commit copies its item for no subscriber that has left, and reads no stamp for one. A permit
+/// over four subscribers, the second and the fourth unsubscribed after the grant: its send runs
+/// `Clone` once and reads two stamps, the first's and the third's, and those two hold the item,
+/// the third the original. Then a permit whose four subscribers have all left: its send runs no
+/// `Clone`, reads no stamp, and its error carries the original.
+#[test]
+fn a_commit_copies_for_no_subscriber_that_has_left() {
+  let four = || {
+    let broadcast = Broadcast::<Tracked, Three, Stamper>::new();
+    let mut subs: Vec<_> = (0..4).map(|_| join_three(&broadcast, 0)).collect();
+    in_order(&broadcast, &mut subs);
+    (broadcast, subs)
+  };
+  let stamps = |subs: &[Sub<Tracked, Three, Stamper>]| -> Vec<usize> {
+    subs
+      .iter()
+      .map(|sub| sub.tx.policy().stamps.load(SeqCst))
+      .collect()
+  };
+
+  let (broadcast, subs) = four();
+  let permit = broadcast.try_reserve(Three::B).unwrap();
+  assert!(broadcast.unsubscribe(subs[1].id));
+  assert!(broadcast.unsubscribe(subs[3].id));
+  let book = StdArc::new(Book::default());
+  assert!(permit.send(Tracked::original(&book)).is_ok());
+  assert_eq!(
+    book.clones.load(SeqCst),
+    1,
+    "a commit copied its item for a subscriber that had left"
+  );
+  assert_eq!(
+    stamps(&subs),
+    [1, 0, 1, 0],
+    "a commit read a stamp for a subscriber that had left"
+  );
+  let held: Vec<Option<usize>> = subs
+    .iter()
+    .map(|sub| {
+      sub
+        .rx
+        .try_recv()
+        .unwrap()
+        .map(|received| received.into_item().copy)
+    })
+    .collect();
+  assert_eq!(
+    held,
+    [Some(1), None, Some(0), None],
+    "the first holds the copy, and the third the original"
+  );
+
+  let (broadcast, subs) = four();
+  let permit = broadcast.try_reserve(Three::B).unwrap();
+  for sub in &subs {
+    assert!(broadcast.unsubscribe(sub.id));
+  }
+  let book = StdArc::new(Book::default());
+  let Err(SendError(item)) = permit.send(Tracked::original(&book)) else {
+    panic!("a commit whose subscribers have all left landed somewhere");
+  };
+  assert_eq!(item.copy, 0, "the error carries the original");
+  assert_eq!(book.clones.load(SeqCst), 0, "a commit copied its item");
+  assert_eq!(stamps(&subs), [0; 4], "a commit read a stamp");
+}
+
 type TrackedPermit = super::Permit<Tracked, Single, DefaultPolicy<Single>>;
 
 /// The set of the three tests that follow: three subscribers and a permit, whose first two
-/// subscribers are unsubscribed. A send delivers the original to the third, and the two copies
-/// come back.
+/// subscribers' channels close after the grant. A send copies the item for those two, which have
+/// not left yet, delivers the original to the third, and the two copies come back: each closed
+/// channel refuses its push.
 fn two_copies_come_back() -> (Broadcast<Tracked>, Vec<Sub<Tracked>>, TrackedPermit) {
   let (broadcast, subs) = fanout::<Tracked>(&[1, 1, 1]);
   let permit = broadcast.try_reserve(Single).unwrap();
-  assert!(broadcast.unsubscribe(subs[0].id));
-  assert!(broadcast.unsubscribe(subs[1].id));
+  assert!(subs[0].rx.close());
+  assert!(subs[1].rx.close());
   (broadcast, subs, permit)
 }
 
@@ -943,25 +1014,95 @@ fn two_commits_that_meet_one_closed_subscriber_record_it_once() {
 }
 
 /// A join that cannot make room for its subscriber's departure changes nothing, and panics only
-/// once the lock is let go: the set stands as it was, the sender given is let go, and a later
-/// join, with room, is a subscriber.
+/// once the lock is let go: the set stands as it was, and a later join, with room, is a
+/// subscriber. The sender given is its channel's last, with a receive asleep on that channel: the
+/// refused join lets that sender go only after its hold has ended, so the close it makes wakes the
+/// receive with the fan-out's lock free.
 #[cfg(not(loom))]
 #[test]
 fn a_join_with_no_room_for_its_departure_changes_nothing() {
   let (broadcast, _subs) = fanout::<u32>(&[1]);
-  let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  let woken_free = StdArc::new(StdMutex::new(None));
+  let waker = {
+    let (broadcast, woken_free) = (broadcast.clone(), woken_free.clone());
+    core::task::Waker::from(StdArc::new(OnWake(Box::new(move || {
+      *woken_free.lock().unwrap() = Some(broadcast.lock_is_free());
+    }))))
+  };
+  let mut receive = rx.recv();
+  assert!(poll_with(&mut receive, &waker).is_pending());
+
   broadcast.refuse_room(true);
-  let joined = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-    broadcast.subscribe(tx.clone())
-  }));
+  let joined = catch_unwind(AssertUnwindSafe(|| broadcast.subscribe(tx)));
   assert!(joined.is_err(), "the join panics");
   assert!(broadcast.lock_is_free(), "the panic left no lock held");
   assert_eq!(broadcast.subscriber_count(), 1, "nothing was changed");
-  assert_eq!(tx.sender_count(), 1, "the sender it was given was let go");
+  assert_eq!(
+    *woken_free.lock().unwrap(),
+    Some(true),
+    "the sender given, its channel's last, was let go under the fan-out's lock"
+  );
 
   broadcast.refuse_room(false);
+  let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
   assert!(broadcast.subscribe(tx).is_ok());
   assert_eq!(broadcast.subscriber_count(), 2);
+}
+
+/// A waker that runs a closure at each wake.
+#[cfg(not(loom))]
+struct OnWake(Box<dyn Fn() + Send + Sync>);
+
+#[cfg(not(loom))]
+impl std::task::Wake for OnWake {
+  fn wake(self: StdArc<Self>) {
+    (self.0)();
+  }
+
+  fn wake_by_ref(self: &StdArc<Self>) {
+    (self.0)();
+  }
+}
+
+/// A hold that unwinds with the set's version withdrawn still installs a list. Three subscribers,
+/// and a send that waits at the second, which is full, under a probe. A hold takes the third out
+/// and panics inside, and the law catches that panic outside. Then, in this order: the version is
+/// a list's; the third is out of the set; the waiting send was woken; the lock is free; and a
+/// `try_reserve` answers.
+#[cfg(not(loom))]
+#[test]
+fn a_hold_that_unwinds_withdrawn_installs_a_list() {
+  let (broadcast, subs) = fanout::<u32>(&[1, 1, 1]);
+  subs[1].tx.try_send(Single, 0).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut reserve = broadcast.reserve(Single);
+  assert!(
+    poll_with(&mut reserve, &waker).is_pending(),
+    "the send waits at the second subscriber"
+  );
+
+  let unwound = catch_unwind(AssertUnwindSafe(|| {
+    broadcast.unwind_by_hand(subs[2].id);
+  }));
+  assert!(unwound.is_err(), "the hold unwound");
+  assert!(
+    broadcast.version_is_a_lists(),
+    "a hold that unwound left the set's version withdrawn"
+  );
+  assert_eq!(
+    broadcast.order(),
+    [subs[0].id, subs[1].id],
+    "the third is out of the set"
+  );
+  assert!(probe.take(), "the change woke the send that waits");
+  assert!(broadcast.lock_is_free());
+  assert_eq!(
+    broadcast.try_reserve(Single).unwrap_err(),
+    TryReserveError::Full,
+    "the send that waits holds the first subscriber's unit"
+  );
+  drop(reserve);
 }
 
 /// A commit that shuts a subscriber's lane wakes that lane's waiters. A subscriber of one
@@ -1022,7 +1163,7 @@ fn a_commit_that_shuts_a_lane_wakes_its_waiters() {
 
 /// No subscriber. `try_reserve` and `reserve` are refused by name, and that reserve, polled
 /// once more, answers `Pending`. A permit whose subscribers have all been unsubscribed hands back
-/// the item it was given, the original and no copy. And the refusal is not final: after a
+/// the item it was given, the original, and makes no copy. And the refusal is not final: after a
 /// `subscribe`, a send lands.
 #[test]
 fn a_broadcast_with_no_subscriber_refuses_by_name() {
@@ -1053,8 +1194,11 @@ fn a_broadcast_with_no_subscriber_refuses_by_name() {
     panic!("none of the permit's subscribers is left");
   };
   assert_eq!(back.copy, 0, "the item handed back is the original");
-  let copies: Vec<usize> = book.dropped().iter().map(|dropped| dropped.copy).collect();
-  assert_eq!(copies, [1], "the one copy made was dropped");
+  assert_eq!(
+    book.clones.load(SeqCst),
+    0,
+    "no copy was made for a subscriber that had left"
+  );
   drop(back);
   assert_eq!(reading(&first), (0, 0, 1, 0));
   assert_eq!(reading(&second), (0, 0, 1, 0));
@@ -1095,6 +1239,10 @@ fn a_subscriber_that_joins_after_the_grant_is_not_reached() {
 
 /// A subscriber unsubscribed after the grant is passed over. A permit over A and B;
 /// `unsubscribe(B)`; the send. B holds nothing, and its unit is back.
+///
+/// Then the same, with B unsubscribed while the send's own `Clone` runs: after its prepare read
+/// the marks, so that the push's own read of B's mark is what passes B over. B holds nothing,
+/// and its unit is back.
 #[test]
 fn a_subscriber_unsubscribed_after_the_grant_is_passed_over() {
   let (broadcast, subs) = fanout::<u32>(&[1, 1]);
@@ -1117,6 +1265,53 @@ fn a_subscriber_unsubscribed_after_the_grant_is_passed_over() {
     None,
     "an `unsubscribe` is not a departure"
   );
+
+  let (broadcast, subs) = fanout::<Hooked>(&[1, 1]);
+  let permit = broadcast.try_reserve(Single).unwrap();
+  let left = StdArc::new(AtomicBool::new(false));
+  let item = {
+    let (broadcast, id, left) = (broadcast.clone(), subs[1].id, left.clone());
+    Hooked::new(7, move || left.store(broadcast.unsubscribe(id), SeqCst))
+  };
+  assert!(permit.send(item).is_ok());
+  assert!(left.load(SeqCst), "B was unsubscribed inside the send");
+  assert_eq!(take(&subs[0]).map(|item| item.value), Some(7));
+  assert_eq!(
+    reading(&subs[1]),
+    (0, 0, 1, 0),
+    "a subscriber that left while the send's `Clone` ran holds nothing, and its unit is back"
+  );
+}
+
+/// The hook of a [`Hooked`] item: run once, by the first `Clone` of any of its copies.
+type CloneHook = StdArc<StdMutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+/// An item whose first `Clone` runs a hook: the caller's code, inside a commit's prepare.
+struct Hooked {
+  value: u32,
+  hook: CloneHook,
+}
+
+impl Hooked {
+  fn new(value: u32, hook: impl FnOnce() + Send + 'static) -> Self {
+    Self {
+      value,
+      hook: StdArc::new(StdMutex::new(Some(Box::new(hook)))),
+    }
+  }
+}
+
+impl Clone for Hooked {
+  fn clone(&self) -> Self {
+    let hook = self.hook.lock().unwrap().take();
+    if let Some(hook) = hook {
+      hook();
+    }
+    Self {
+      value: self.value,
+      hook: self.hook.clone(),
+    }
+  }
 }
 
 /// The grant is the last read of the version. A and B, with B full. The reserve's waker,
@@ -1437,8 +1632,93 @@ fn a_change_elsewhere_keeps_a_waiting_sends_place() {
   ));
 }
 
+/// An entry of the merge's law: a channel's address, and the identity of its entry. One address
+/// under two identities is a channel that left and subscribed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Listed {
+  address: usize,
+  identity: usize,
+}
+
+/// What a send keeps by the two scans that the merge replaced: the longest prefix of `present`
+/// whose every entry `mine` holds, by identity; and every entry of `mine` outside that prefix, in
+/// `mine`'s order, which goes back.
+fn scanned(mine: &[Listed], present: &[Listed]) -> (usize, Vec<Listed>) {
+  let keep = present
+    .iter()
+    .take_while(|entry| mine.iter().any(|held| held.identity == entry.identity))
+    .count();
+  let back = mine
+    .iter()
+    .filter(|held| {
+      !present
+        .iter()
+        .take(keep)
+        .any(|entry| entry.identity == held.identity)
+    })
+    .copied()
+    .collect();
+  (keep, back)
+}
+
+/// A send's reconcile keeps what the two scans it replaced keep, and gives back the same units in
+/// the same order. Over seeded pairs of lists in address order, with channels that left and joined
+/// again among them, and every prefix of the first list as what the send holds, the merge answers
+/// the scans' `keep` and their units given back. Some pairs hold one address under two
+/// identities, where the merge must compare entries by identity and not by address.
+#[test]
+fn the_merge_keeps_what_the_scan_keeps() {
+  let mut rng = crate::testing::Rng::new(0x5eed);
+  let pairs = if cfg!(miri) { 64 } else { 4_096 };
+  let mut twins = 0;
+  for _ in 0..pairs {
+    let (mut before, mut present) = (Vec::new(), Vec::new());
+    for address in 0..1 + rng.below(9) {
+      let held = !rng.one_in(3);
+      if held {
+        before.push(Listed {
+          address,
+          identity: 2 * address,
+        });
+      }
+      if !rng.one_in(3) {
+        // One time in four, a channel that the send held left and subscribed again.
+        let rejoined = held && rng.one_in(4);
+        twins += usize::from(rejoined);
+        let identity = if held && !rejoined {
+          2 * address
+        } else {
+          2 * address + 1
+        };
+        present.push(Listed { address, identity });
+      }
+    }
+    for holds in 0..=before.len() {
+      let mine = &before[..holds];
+      let mut back = Vec::new();
+      let keep = kept(
+        mine,
+        &present,
+        |entry| entry.address,
+        |one, other| one.identity == other.identity,
+        |entry| back.push(*entry),
+      );
+      assert_eq!(
+        (keep, back),
+        scanned(mine, &present),
+        "the merge and the scans disagree: the send holds {mine:?}, and the set is {present:?}"
+      );
+    }
+  }
+  assert!(
+    twins > 0,
+    "no pair held a channel that left and subscribed again"
+  );
+}
+
 thread_local! {
-  /// What the spies of this thread's law ask: whether the fan-out's lock is free now.
+  /// What the spies of this thread's law ask: whether the fan-out's lock is free now, and the own
+  /// lock of the handle the law sends through.
   static LOCK_IS_FREE: RefCell<Option<Ask>> = const { RefCell::new(None) };
 }
 
@@ -1454,8 +1734,8 @@ impl Drop for Asked {
   }
 }
 
-/// What the spies saw: each piece of the caller's code that ran, with whether the fan-out's lock
-/// was free then.
+/// What the spies saw: each piece of the caller's code that ran, with whether the locks the law
+/// asks of were free then.
 type Seen = StdArc<StdMutex<Vec<(&'static str, bool)>>>;
 
 fn note(seen: &Seen, what: &'static str) {
@@ -1563,18 +1843,292 @@ fn spied(seen: &Seen) -> Spied {
   channel_with(options, SpyPolicy(seen.clone())).unwrap()
 }
 
-/// None of the caller's code runs under the fan-out's lock. An item's `Clone` and
-/// `Drop`, a waker's `wake`, `clone` and `drop`, and a policy's `stamp` each write down whether
-/// the lock is free when they run. They run over: a reserve that waits; a `subscribe` and an
-/// `unsubscribe` with a send waiting; a departure at a reserve, and one at a commit; and an
-/// `unsubscribe` that drops a channel's last sender, whose close wakes a receive. Every one of
-/// them found the lock free.
+/// A commit wakes each subscriber's receive that waits, once. Sixteen subscribers, a receive
+/// asleep in each under a waker of its own: the commit keeps each waker that its landings took
+/// out of their places in that subscriber's slot, inline or on the heap. One `try_send`: each
+/// waker was woken once, and each receive, polled again, takes the item.
+#[test]
+fn a_commit_wakes_each_waiting_subscriber_once() {
+  let (broadcast, subs) = fanout::<u32>(&[1; 16]);
+  let wakers: Vec<StdArc<Faults>> = subs
+    .iter()
+    .map(|_| StdArc::new(Faults::default()))
+    .collect();
+  let mut receives: Vec<_> = subs.iter().map(|sub| sub.rx.recv()).collect();
+  for (receive, faults) in receives.iter_mut().zip(&wakers) {
+    assert!(poll_with(receive, &faults.waker()).is_pending());
+  }
+  assert!(broadcast.try_send(Single, 7).is_ok());
+  for (at, faults) in wakers.iter().enumerate() {
+    assert_eq!(
+      faults.wakes.load(SeqCst),
+      1,
+      "the receive at the subscriber in place {at} was woken once"
+    );
+  }
+  let (_, fine) = Probe::new();
+  for receive in &mut receives {
+    let Poll::Ready(Ok(received)) = poll_with(receive, &fine) else {
+      panic!("each subscriber holds the item");
+    };
+    assert_eq!(received.into_item(), 7);
+  }
+}
+
+/// A handle keeps the slots of its last commit. Eight subscribers: the handle's first `try_send`
+/// makes the heap slots of the three beyond the inline ones, and its next three make none. A
+/// permit's own `send`, which has no handle in reach, makes them each time.
+#[cfg(not(loom))]
+#[test]
+fn a_handle_keeps_the_slots_of_its_last_commit() {
+  use super::shared::slots_made;
+
+  let (broadcast, _subs) = fanout::<u32>(&[8; 8]);
+  let made = slots_made();
+  assert!(broadcast.try_send(Single, 0).is_ok());
+  assert_eq!(
+    slots_made(),
+    made + 1,
+    "the handle's first commit made its heap slots"
+  );
+  for item in 1..4 {
+    assert!(broadcast.try_send(Single, item).is_ok());
+  }
+  assert_eq!(
+    slots_made(),
+    made + 1,
+    "the handle's next three commits made none"
+  );
+  for item in 4..6 {
+    let permit = broadcast.try_reserve(Single).unwrap();
+    assert_eq!(permit.send(item), Ok(()));
+  }
+  assert_eq!(
+    slots_made(),
+    made + 3,
+    "a permit's own send made its heap slots each time"
+  );
+}
+
+/// A send that lets no waker go makes no `Wakes`. Two subscribers with room, and nobody waits
+/// anywhere: a `try_send` through a handle that has seen no set yet; a `try_reserve` and its
+/// permit's `send`; a `send` future polled to its answer and dropped; and a permit dropped unsent,
+/// whose units go back to empty lines. None of them makes a `Wakes` on this thread.
+#[cfg(not(loom))]
+#[test]
+fn a_send_that_lets_no_waker_go_makes_no_wakes() {
+  let (broadcast, _subs) = fanout::<u32>(&[4, 4]);
+  let made = crate::wake::made();
+  assert!(broadcast.try_send(Single, 1).is_ok());
+  let permit = broadcast.try_reserve(Single).unwrap();
+  assert_eq!(permit.send(2), Ok(()));
+  {
+    let mut send = broadcast.send(Single, 3);
+    assert!(matches!(
+      poll_with(&mut send, core::task::Waker::noop()),
+      Poll::Ready(Ok(()))
+    ));
+  }
+  drop(broadcast.try_reserve(Single).unwrap());
+  assert_eq!(
+    crate::wake::made(),
+    made,
+    "a send that let no waker go made a `Wakes`"
+  );
+}
+
+/// A send through a handle that has seen the set takes no lock of the fan-out's. Two subscribers
+/// with room for four items, and one `try_send` through a handle, which takes the set under the
+/// lock and tells the handle. Then, beside a held lock, through that handle: a `try_send`, a
+/// `try_reserve` with its permit's `send`, and a `send` future polled to its answer. All three
+/// finish while the lock is held, and each subscriber holds the four items.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_send_through_a_handle_that_has_seen_the_set_takes_no_lock() {
+  let (broadcast, subs) = fanout::<u32>(&[4, 4]);
+  assert!(broadcast.try_send(Single, 0).is_ok());
+  let (beside, sent) = crate::testing::beside_a_held_lock(&broadcast, || {
+    let tried = broadcast.try_send(Single, 1).is_ok();
+    let reserved = broadcast
+      .try_reserve(Single)
+      .is_ok_and(|permit| permit.send(2).is_ok());
+    let mut send = broadcast.send(Single, 3);
+    let awaited = matches!(
+      poll_with(&mut send, core::task::Waker::noop()),
+      Poll::Ready(Ok(()))
+    );
+    [tried, reserved, awaited]
+  });
+  assert!(
+    beside,
+    "a send through a handle that had seen the set waited for the fan-out's lock"
+  );
+  assert_eq!(
+    sent, [true; 3],
+    "each of the three sends took room in both subscribers"
+  );
+  for sub in &subs {
+    let items: Vec<u32> = core::iter::from_fn(|| take(sub)).collect();
+    assert_eq!(items, [0, 1, 2, 3], "each subscriber holds the four items");
+  }
+}
+
+/// A handle learns the set that a send through it reconciles to. A send waits at a full
+/// subscriber, and a third channel subscribes. The send, woken and polled again, takes the new set
+/// under the lock, and tells its handle. Then, beside a held lock, a `try_reserve` through the
+/// same handle begins with that set, and answers `Full`: the send holds the room of each subscriber
+/// before the full one, and the full one is still full.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_handle_learns_the_set_its_send_reconciles_to() {
+  let (broadcast, subs) = fanout::<u32>(&[1, 1]);
+  subs[1].tx.try_send(Single, 0).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut send = broadcast.send(Single, 1);
+  assert!(
+    poll_with(&mut send, &waker).is_pending(),
+    "the send waits at the second subscriber, which is full"
+  );
+  let third = join(&broadcast, 1);
+  assert!(probe.take(), "the change woke the send");
+  let reconciled = broadcast.reconciles();
+  assert!(
+    poll_with(&mut send, &waker).is_pending(),
+    "the send waits on"
+  );
+  assert_eq!(
+    broadcast.reconciles(),
+    reconciled + 1,
+    "the send took the new set"
+  );
+  let (beside, reserved) =
+    crate::testing::beside_a_held_lock(&broadcast, || broadcast.try_reserve(Single).map(drop));
+  assert!(
+    beside,
+    "a send through a handle whose send had reconciled to the set waited for the fan-out's lock"
+  );
+  assert_eq!(reserved, Err(TryReserveError::Full));
+  drop(send);
+  assert_eq!(broadcast.waiting(), 0);
+  for sub in subs.iter().chain([&third]) {
+    assert_eq!(reading(sub).1, 0, "a unit is still held");
+  }
+}
+
+/// A send that begins after a leave takes nothing in the channel that left. One subscriber of
+/// capacity 2. A permit through the handle is granted and kept, so that the list the handle saw
+/// stays alive. The subscriber is taken out, and the hook of a walk's take is set to raise a flag.
+/// A `try_reserve` through the handle pins that list, finds it unequal to the set's version, and
+/// takes the present set: it answers `NoSubscribers`, and the flag is not raised.
+#[cfg(not(loom))]
+#[test]
+fn a_send_that_begins_after_a_leave_takes_nothing_in_the_channel_that_left() {
+  let (broadcast, subs) = fanout::<u32>(&[2]);
+  let _hooks = Disarm(&broadcast);
+  let permit = broadcast.try_reserve(Single).unwrap();
+  assert!(broadcast.unsubscribe(subs[0].id));
+  let raised = StdArc::new(AtomicBool::new(false));
+  let flag = raised.clone();
+  broadcast.after_a_take(move || flag.store(true, SeqCst));
+  assert_eq!(
+    broadcast.try_reserve(Single).map(drop),
+    Err(TryReserveError::NoSubscribers)
+  );
+  assert!(
+    !raised.load(SeqCst),
+    "a send that began after a leave took a unit in the channel that left"
+  );
+  drop(permit);
+  assert_eq!(
+    reading(&subs[0]),
+    (0, 0, 2, 0),
+    "the channel's units are back"
+  );
+}
+
+/// A handle whose list is gone begins under the lock. A handle sends, and a third channel
+/// subscribes: nothing holds the list the handle saw any more, and its weak pointer pins nothing.
+/// The handle's next send takes the present set under the lock, once, and lands in all three.
+#[cfg(not(loom))]
+#[test]
+fn a_handle_whose_list_is_gone_begins_under_the_lock() {
+  let (broadcast, subs) = fanout::<u32>(&[2, 2]);
+  assert!(broadcast.try_send(Single, 1).is_ok());
+  let third = join(&broadcast, 2);
+  let reconciled = broadcast.reconciles();
+  assert!(broadcast.try_send(Single, 2).is_ok());
+  assert_eq!(
+    broadcast.reconciles(),
+    reconciled + 1,
+    "the send took the present set under the lock, once"
+  );
+  for sub in &subs {
+    assert_eq!((take(sub), take(sub)), (Some(1), Some(2)));
+  }
+  assert_eq!(
+    take(&third),
+    Some(2),
+    "the send landed in the subscriber that joined"
+  );
+}
+
+/// An idle handle keeps no subscriber's sender. A handle sends to a subscriber whose only sender
+/// is the broadcast's, and so has seen the list that holds it. Once `unsubscribe` returns, that
+/// channel reads closed: the handle's weak pointer holds no entry and no sender.
+#[cfg(not(loom))]
+#[test]
+fn an_idle_handle_keeps_no_subscribers_sender() {
+  let broadcast = Broadcast::<u32>::new();
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let id = broadcast.subscribe(tx).unwrap();
+  assert!(broadcast.try_send(Single, 1).is_ok());
+  assert!(broadcast.unsubscribe(id));
+  assert!(
+    rx.is_closed(),
+    "an idle handle kept the sender of a subscriber that had left"
+  );
+}
+
+/// A clone of a handle begins with what its source saw. A handle sends, and is cloned. The clone,
+/// which has sent nothing, sends beside a held lock, and lands in both subscribers.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_clone_of_a_handle_begins_with_what_its_source_saw() {
+  let (broadcast, subs) = fanout::<u32>(&[2, 2]);
+  assert!(broadcast.try_send(Single, 1).is_ok());
+  let clone = broadcast.clone();
+  let (beside, sent) =
+    crate::testing::beside_a_held_lock(&broadcast, || clone.try_send(Single, 2).is_ok());
+  assert!(
+    beside,
+    "a clone of a handle that had seen the set waited for the fan-out's lock"
+  );
+  assert!(sent, "the clone's send took room in both subscribers");
+  for sub in &subs {
+    assert_eq!((take(sub), take(sub)), (Some(1), Some(2)));
+  }
+}
+
+/// None of the caller's code runs under the fan-out's lock, or under the own lock of a handle. An
+/// item's `Clone` and `Drop`, a waker's `wake`, `clone` and `drop`, and a policy's `stamp` each
+/// write down whether both locks are free when they run. They run over: a reserve that waits; a
+/// `subscribe` and an `unsubscribe` with a send waiting; a departure at a reserve, and one at a
+/// commit; and an `unsubscribe` that drops a channel's last sender, whose close wakes a receive.
+/// Every one of them found the fan-out's lock free, and the own lock of the handle that every send
+/// went through.
 #[test]
 fn none_of_the_callers_code_runs_under_the_lock() {
   let seen = Seen::default();
-  let broadcast = Broadcast::<Spy, Three, SpyPolicy>::new();
+  let broadcast = StdArc::new(Broadcast::<Spy, Three, SpyPolicy>::new());
   let asked = broadcast.clone();
-  LOCK_IS_FREE.with(|ask| *ask.borrow_mut() = Some(Box::new(move || asked.lock_is_free())));
+  LOCK_IS_FREE.with(|ask| {
+    *ask.borrow_mut() = Some(Box::new(move || {
+      asked.lock_is_free() && asked.handle_is_free()
+    }))
+  });
   let _asked = Asked;
   let tap = StdArc::new(wiretap::Wiretap(seen.clone()));
   let waker = wiretap::waker(&tap);
@@ -1646,7 +2200,7 @@ fn none_of_the_callers_code_runs_under_the_lock() {
     );
   }
   for (what, free) in notes {
-    assert!(free, "{what} ran under the fan-out's lock");
+    assert!(free, "{what} ran under the fan-out's lock, or its handle's");
   }
 }
 
@@ -1909,57 +2463,116 @@ fn the_handles_cross_threads_where_a_sender_does() {
   shows::<Reserve>();
 }
 
-/// `shared.rs` reaches a channel only through the channel's doors that answer their wakers,
-/// and gives back through one `Drop`. Read from the file's text: it names none of the values
-/// whose drop runs a waker inside a give-back or a leave, a channel's permit, an owned wait, a
-/// unit; it calls neither the channel's commit nor the free `wake`; and "Drop for" stands in it
-/// once. And it reaches a subscriber's sender only for its channel's shared state, or to ask
-/// whether two senders are of one channel: a sender's own doors make those same values, which a
-/// call need not name.
+/// A `Broadcast` crosses `catch_unwind` under either lock, as it did when std's lock was its only
+/// one. A law of the compiler's: for every item, lane vocabulary and policy, a function generic
+/// over them, with the struct's bounds and no other, asks for both traits of the broadcast, and it
+/// compiles. And the caller's own line: a `try_send` inside `catch_unwind`, on a broadcast with no
+/// subscriber, answers that error.
+#[test]
+fn a_broadcast_crosses_an_unwind_under_either_lock() {
+  fn both<X: core::panic::UnwindSafe + core::panic::RefUnwindSafe>() {}
+  fn for_every<T, L: Lane, Y: Policy<L>>() {
+    both::<Broadcast<T, L, Y>>();
+  }
+  for_every::<u32, Single, DefaultPolicy<Single>>();
+  let broadcast = Broadcast::<u32>::new();
+  let sent = catch_unwind(|| broadcast.try_send(Single, 7));
+  assert!(matches!(sent, Ok(Err(_))));
+}
+
+/// The fan-out's files reach a channel only through the channel's doors that answer their wakers,
+/// and give back through one `Drop`, the record's. Read from the text of `shared.rs` and of the
+/// hold's module: neither names the values whose drop runs a waker inside a give-back or a leave,
+/// a channel's permit, an owned wait, a unit; neither calls the channel's commit nor the free
+/// `wake`. Each has the `Drop`s it names and no other: in `shared.rs` the record's, which is the
+/// fan-out's one give-back, and a commit's guard's, which wakes and gives nothing back; in the
+/// hold's module the hold's, which gives nothing back either. So no `Drop` but the record's names
+/// a door of a channel that gives a unit back. Each reaches a subscriber's sender only for its
+/// channel's shared state, or to ask whether two senders are of one channel: a sender's own doors
+/// make those same values, which a call need not name. And the hold's module and the cells' module
+/// have no child, which would read all that each keeps private.
 #[test]
 fn the_fan_out_reaches_a_channel_through_its_doors_alone() {
-  let source = include_str!("../shared.rs");
-  for word in [
-    ".commit(",
-    "fn commit",
-    "permit::",
-    "crate::Permit",
-    "Permit as",
-    "OwnedPermit",
-    "OwnedWait",
-    "ReserveOwned",
-    "Unit::",
-    "Unit<",
-    "wake::wake",
-    "wake::*",
+  for (file, source, drops) in [
+    (
+      "broadcast/shared.rs",
+      include_str!("../shared.rs"),
+      &["Record", "Owed"][..],
+    ),
+    (
+      "broadcast/shared/hold.rs",
+      include_str!("../shared/hold.rs"),
+      &["Hold"][..],
+    ),
   ] {
-    assert!(
-      !source.contains(word),
-      "`broadcast/shared.rs` names `{word}`"
+    for word in [
+      ".commit(",
+      "fn commit",
+      "permit::",
+      "crate::Permit",
+      "Permit as",
+      "OwnedPermit",
+      "OwnedWait",
+      "ReserveOwned",
+      "Unit::",
+      "Unit<",
+      "wake::wake",
+      "wake::*",
+    ] {
+      assert!(!source.contains(word), "`{file}` names `{word}`");
+    }
+    for list in source.split("wake::{").skip(1) {
+      let items = list.split('}').next().unwrap_or_default();
+      for item in items.split(',').map(str::trim) {
+        assert!(
+          item != "wake" && !item.starts_with("wake as"),
+          "`{file}` takes the free `wake` from `wake::{{{items}}}`"
+        );
+      }
+    }
+    // Each `Drop` of the file, by its type's name, with the text of its impl.
+    let impls: Vec<(&str, &str)> = source
+      .split("Drop for ")
+      .skip(1)
+      .map(|rest| {
+        let name = rest.split(['<', ' ']).next().unwrap_or_default();
+        (name, rest.split("\n}\n").next().unwrap_or_default())
+      })
+      .collect();
+    let names: Vec<&str> = impls.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+      names, drops,
+      "`{file}` has the `Drop`s it names, and no other"
     );
-  }
-  for list in source.split("wake::{").skip(1) {
-    let items = list.split('}').next().unwrap_or_default();
-    for item in items.split(',').map(str::trim) {
+    for (name, body) in impls {
+      if name == "Record" {
+        continue;
+      }
+      for door in ["release", "leave_reserve"] {
+        assert!(
+          !body.contains(door),
+          "`{file}`: the drop of `{name}` gives back, through `{door}`"
+        );
+      }
+    }
+    // Read with the white space taken out, so that a call broken over lines is read as one.
+    let dense: String = source.split_whitespace().collect();
+    for after in dense.split(".sender.").skip(1) {
+      let door: String = after.chars().take(24).collect();
       assert!(
-        item != "wake" && !item.starts_with("wake as"),
-        "`broadcast/shared.rs` takes the free `wake` from `wake::{{{items}}}`"
+        after.starts_with("shared()") || after.starts_with("same_channel("),
+        "`{file}` calls a door of a subscriber's sender: `.sender.{door}`"
       );
     }
   }
-  assert_eq!(
-    source.matches("Drop for").count(),
-    1,
-    "`broadcast/shared.rs` has one `Drop`: the record's"
-  );
-  // Read with the white space taken out, so that a call broken over lines is read as one.
-  let dense: String = source.split_whitespace().collect();
-  for after in dense.split(".sender.").skip(1) {
-    let door: String = after.chars().take(24).collect();
-    assert!(
-      after.starts_with("shared()") || after.starts_with("same_channel("),
-      "`broadcast/shared.rs` calls a door of a subscriber's sender: `.sender.{door}`"
-    );
+  for (file, source) in [
+    (
+      "broadcast/shared/hold.rs",
+      include_str!("../shared/hold.rs"),
+    ),
+    ("sync/seq.rs", include_str!("../../sync/seq.rs")),
+  ] {
+    assert!(!source.contains("mod "), "`{file}` has a child module");
   }
 }
 
@@ -2135,7 +2748,7 @@ impl std::task::Wake for Hook {
 /// change's dispatch, made here by hand, then wakes each of them once.
 #[test]
 fn a_changes_dispatch_takes_no_wake_that_a_later_change_left_owed() {
-  let chunk = super::shared::CHUNK;
+  let chunk = crate::waiters::CHUNK;
   let broadcast = Broadcast::<u32>::new();
   let early = StdArc::new(Counts(AtomicUsize::new(0)));
   let later = StdArc::new(Counts(AtomicUsize::new(0)));

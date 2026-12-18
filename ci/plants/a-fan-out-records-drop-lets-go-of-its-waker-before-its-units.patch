@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..01c0090 100644
+index 12b1af7..2dd618c 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1148,6 +1148,15 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Record<T, L, Y> {
-     };
+@@ -1708,6 +1708,15 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Drop for Reco
+     }
      let index = self.index;
      let mut staged = Staged::new();
 +    if let Some(entry) = list.get(self.held) {

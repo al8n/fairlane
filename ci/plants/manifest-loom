@@ -43,3 +43,7 @@ a-commit-reads-no-receive-in-line.patch models::channel::ma11_a_commit_and_a_rec
 a-join-does-not-publish-its-place.patch models::channel::ma11_a_commit_and_a_receive_about_to_sleep a receive sleeps beside an item, and nobody woke it
 a-receive-waits-without-its-look-again.patch models::channel::ma11_a_commit_and_a_receive_about_to_sleep a receive sleeps beside an item, and nobody woke it
 a-receive-of-one-lane-drops-its-notice.patch models::channel::ma13_a_receive_of_one_lane_dropped_with_its_notice_passes_it_on a notice dropped with its receive went to nobody
+a-mark-is-set-before-the-version-is-withdrawn.patch models::broadcast::mf13_a_commit_that_passes_a_subscriber_over_finds_the_version_withdrawn a reserve that never waits answered `Full` of a channel that a commit had passed over
+a-handle-drops-the-pointer-it-replaces-under-its-lock.patch models::broadcast::mf10_a_send_through_a_handle_whose_list_is_stale a subscriber's sender was let go under a handle's lock
+a-departure-is-marked-before-it-is-counted.patch models::broadcast::mf11_a_commit_that_passes_a_subscriber_over_reads_its_departure_counted a commit passed a subscriber over, and its departure was not counted
+a-trim-takes-a-name-off-the-count-before-it-counts-it.patch models::broadcast::mf12_a_name_dropped_untaken_is_counted_before_it_leaves_the_count a name left the count before it was counted as missed

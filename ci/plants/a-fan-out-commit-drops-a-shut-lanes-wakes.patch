@@ -1,13 +1,13 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..bb51c8c 100644
+index 12b1af7..f373b05 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1114,7 +1114,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
-     staged.wake_into(&mut wakes);
-     for (entry, slot) in paired(entries(&self.snapshot), &mut slots) {
+@@ -1968,7 +1968,7 @@ impl<T, L: Lane, Y: Policy<L>> Owed<'_, T, L, Y> {
+         channel.lane_at(index).dispatch_granted(&mut wakes);
+       }
        if let Some(shut) = slot.shut.take() {
--        entry.sender.shared().dispatch_lane(shut, &mut wakes);
+-        channel.dispatch_lane(shut, &mut wakes);
 +        drop(shut);
        }
-     }
-     // Where no push landed, every copy is still in its slot, and the last subscriber's is the
+     });
+     Some(wakes)

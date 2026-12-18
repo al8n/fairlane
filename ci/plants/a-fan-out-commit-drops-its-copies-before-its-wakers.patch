@@ -1,14 +1,12 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..927b281 100644
+index 12b1af7..0ff795f 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1102,6 +1102,9 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1653,6 +1653,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
        None
      };
+     owed.installed = replaced.is_some();
++    owed.each(|_, _, slot| drop(slot.item.take()));
  
-+    for slot in slots.inline.iter_mut().flatten().chain(slots.more.iter_mut()) {
-+      drop(slot.item.take());
-+    }
-     // Afterwards, every state change is made, and the caller's code runs again. The wakers
-     // first, each under its own catch: what the marks left owed to the sends that wait, right
-     // after their lock; then the receives the landings notified, and the reserves the units
+     // Afterwards, every state change is made, and the caller's code runs again: the wake step,
+     // which is the guard's. The wakers first, each under its own catch, where any is owed.

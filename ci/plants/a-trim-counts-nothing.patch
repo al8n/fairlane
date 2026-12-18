@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/broadcast/shared/hold.rs b/fairlane/src/broadcast/shared/hold.rs
+index 4aa6ed0..12690b8 100644
+--- a/fairlane/src/broadcast/shared/hold.rs
++++ b/fairlane/src/broadcast/shared/hold.rs
+@@ -277,7 +277,6 @@ fn trim<T, L: Lane, Y: Policy<L>>(
+   bound: usize,
+ ) {
+   while departed.len() > bound && departed.pop_front().is_some() {
+-    set.missed.add(1);
+     set.recorded.sub(1);
+   }
+ }

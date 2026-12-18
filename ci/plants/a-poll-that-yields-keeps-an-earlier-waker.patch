@@ -1,0 +1,22 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 0ae4447..d83577c 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1543,17 +1543,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+   /// before the wake. A drop that panics unwinds out of the poll, with the record whole: its place
+   /// holds this poll's waker.
+   fn yielded<R>(&self, cx: &Context<'_>) -> Poll<R> {
+-    if matches!(self.wait, Wait::Waiting { .. })
+-      && let Some(entry) = entries(&self.snapshot).get(self.held)
+-    {
+-      let mut spare = Spare::new();
+-      entry
+-        .sender
+-        .shared()
+-        .lane_at(self.index)
+-        .rewake_reserve(&self.wait, cx.waker(), &mut spare);
+-      drop(spare);
+-    }
+     cx.waker().wake_by_ref();
+     Poll::Pending
+   }
