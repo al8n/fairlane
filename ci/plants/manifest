@@ -270,3 +270,4 @@ a-send-out-of-retries-leaves-a-closed-subscriber.patch broadcast::tests::doors::
 a-send-out-of-retries-leaves-a-closed-subscriber.patch broadcast::tests::doors::a_poll_with_no_retry_left_still_records_a_departure_it_found
 a-poll-that-yields-keeps-an-earlier-waker.patch broadcast::tests::doors::a_grant_after_a_poll_that_yields_wakes_that_polls_waker
 a-refresh-of-a-waker-waits-for-the-lines-lock.patch broadcast::tests::doors::a_poll_that_yields_does_not_wait_for_a_paused_sealer
+a-refresh-takes-the-waker-of-a-closed-place.patch broadcast::tests::doors::a_refresh_leaves_a_closed_place_and_its_wake_to_the_closer

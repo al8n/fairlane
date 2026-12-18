@@ -223,20 +223,27 @@ impl<X> Waiters<X> {
     entry.waker.replace(waker)
   }
 
-  /// Whether a waker is stored for the waiter of `key`: one in line, or one whose wake a notice
-  /// left owed in its place. A notice that took the waker out leaves none.
+  /// Whether a waker is stored for the waiter of `key` in an open place: one `Queued`, in line, or
+  /// one `Notified` whose wake its notice left owed there. A notice that took the waker out leaves
+  /// none. A `Closed` place answers false whatever it holds: the place, and the wake its close left
+  /// owed in it, are the closer's, and no other call takes either.
   #[inline]
   pub(crate) fn stores_waker(&self, key: &Key) -> bool {
-    self.entry(key).waker.is_some()
+    let entry = self.entry(key);
+    entry.state != State::Closed && entry.waker.is_some()
   }
 
-  /// Stores `waker` for the waiter of `key` in place of the waker stored for it, in line or owed,
-  /// and answers that one, for the caller to drop after the lock. The place keeps its state, its
-  /// list and its turn: an owed wake goes to `waker`.
+  /// Stores `waker` for the waiter of `key` in place of the waker stored for it, in an open place
+  /// that stores one ([`stores_waker`](Self::stores_waker)), and answers that one, for the caller
+  /// to drop after the lock. The place keeps its state, its list and its turn: an owed wake goes
+  /// to `waker`.
   #[inline]
   pub(crate) fn replace_waker(&mut self, key: &Key, waker: Waker) -> Option<Waker> {
     let entry = self.entry_mut(key);
-    debug_assert!(entry.waker.is_some(), "the waiter's place stores a waker");
+    debug_assert!(
+      entry.state != State::Closed && entry.waker.is_some(),
+      "the waiter's place is open, and stores a waker"
+    );
     entry.waker.replace(waker)
   }
 

@@ -357,6 +357,11 @@ impl Reserves {
   /// closer's, which may be paused inside the lock. The reserve's next poll, or its drop, reads
   /// the seal too, and ends its wait with no lock.
   ///
+  /// **And under the lock it reads the place's state before its waker.** A read of the seal before
+  /// the lock is not enough alone: a close can come between, and close the place, leaving the
+  /// wake owed in it, before this call takes the lock. A place found `Closed` is left as it is,
+  /// with that wake, which its closer delivers; a clone this call made goes back through `spare`.
+  ///
   /// The clone is made with the lock let go, as [`again`](Self::again) makes it. The waker
   /// replaced, and a clone that was not stored, go to `spare`, for the caller to drop once every
   /// lock is let go. A reserve in no line returns at once.
@@ -370,10 +375,15 @@ impl Reserves {
         spare.keep(fresh);
         return;
       }
+      #[cfg(all(test, not(loom)))]
+      if fresh.is_some() {
+        run_before_a_relock();
+      }
       {
         counters::hit(Event::ReserveLineLock);
         let mut line = lock(&self.line);
-        if !line.stores_waker(key) || line.will_wake(key, waker) {
+        if line.state(key) == State::Closed || !line.stores_waker(key) || line.will_wake(key, waker)
+        {
           self.check(&line);
           spare.keep(fresh);
           return;
@@ -841,6 +851,32 @@ impl Reserves {
 fn done(wait: &mut Wait, verdict: Result<(), Sealed>) -> Poll<Result<(), Sealed>> {
   *wait = Wait::Done;
   Poll::Ready(verdict)
+}
+
+#[cfg(all(test, not(loom)))]
+std::thread_local! {
+  /// Set by a law to run once, on this thread, in a refresh of a waker ([`Reserves::rewake`]):
+  /// right after the read of the seal that comes with its clone in hand, and before it takes the
+  /// line's lock again. How a law lands a close between that read and that lock.
+  static BEFORE_A_RELOCK: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    const { core::cell::RefCell::new(None) };
+}
+
+/// Sets `hook` to run once, on this thread, in the next refresh of a waker that reads the seal
+/// with its clone in hand, right before it takes the line's lock again.
+#[cfg(all(test, not(loom)))]
+pub(crate) fn before_a_relock(hook: impl FnOnce() + 'static) {
+  BEFORE_A_RELOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Runs the hook of [`before_a_relock`], where one is set on this thread. It is taken out of its
+/// place before it runs: it runs once.
+#[cfg(all(test, not(loom)))]
+fn run_before_a_relock() {
+  let hook = BEFORE_A_RELOCK.with(|slot| slot.borrow_mut().take());
+  if let Some(hook) = hook {
+    hook();
+  }
 }
 
 #[cfg(test)]

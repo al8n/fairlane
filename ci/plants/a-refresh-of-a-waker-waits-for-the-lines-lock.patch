@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
-index cc98de0..313e055 100644
+index e979785..e72d3dd 100644
 --- a/fairlane/src/reserves/mod.rs
 +++ b/fairlane/src/reserves/mod.rs
-@@ -366,10 +366,6 @@ impl Reserves {
+@@ -371,10 +371,6 @@ impl Reserves {
      };
      let mut fresh: Option<Waker> = None;
      loop {
@@ -10,6 +10,6 @@ index cc98de0..313e055 100644
 -        spare.keep(fresh);
 -        return;
 -      }
-       {
-         counters::hit(Event::ReserveLineLock);
-         let mut line = lock(&self.line);
+       #[cfg(all(test, not(loom)))]
+       if fresh.is_some() {
+         run_before_a_relock();

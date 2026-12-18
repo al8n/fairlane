@@ -2726,3 +2726,57 @@ fn a_poll_that_yields_does_not_wait_for_a_paused_sealer() {
   );
   assert_eq!(reading(&x).3, 0, "the door left X's line");
 }
+
+/// A refresh of a waker never touches a place that a close has closed: the place, and the wake owed
+/// in it, are the closer's, which delivers that wake. X is full, and Y and Z, later in the order,
+/// have room. A reserve polled with a waker A waits in X's line. Y unsubscribes. Polled with a
+/// waker B, the reserve goes back for the set with its one retry, and keeps its place at X; a hook
+/// right after that reconcile unsubscribes Z, so the poll may go back no more, and yields. Its
+/// refresh finds A in the place, clones B with the lock let go, and reads the seal clear again.
+/// Right then, before it takes the lock, a closer seals X's room, which closes the place with A's
+/// wake owed in it, and lets the lock go, its delivery still to come. Under the lock the refresh
+/// finds the place closed, and leaves it: the poll answers `Pending`, having woken B. The closer
+/// then delivers what it owes: A is woken, and B is not.
+#[cfg(not(loom))]
+#[test]
+fn a_refresh_leaves_a_closed_place_and_its_wake_to_the_closer() {
+  let mut channels = by_address(3).into_iter();
+  let broadcast = Broadcast::<Job>::new();
+  let [x, y, z] = [(); 3].map(|()| subscribed(&broadcast, channels.next().unwrap()));
+  x.tx.try_send(Single, Job(0)).unwrap();
+  let mut reserve = broadcast.reserve(Single);
+  let (a, waker_a) = Probe::new();
+  let (b, waker_b) = Probe::new();
+  assert!(
+    poll_with(&mut reserve, &waker_a).is_pending(),
+    "the reserve waits at X"
+  );
+  assert!(broadcast.unsubscribe(y.id), "Y was a subscriber");
+  let (handle, z_id) = (broadcast.clone(), z.id);
+  broadcast.after_a_reconcile(move || assert!(handle.unsubscribe(z_id), "Z was a subscriber"));
+  let closer = x.tx.clone();
+  crate::reserves::before_a_relock(move || {
+    assert!(
+      closer.shared().lane_at(0).seal_by_hand(),
+      "this close sealed X's room"
+    );
+  });
+  assert!(
+    poll_with(&mut reserve, &waker_b).is_pending(),
+    "the poll that went back no more yields"
+  );
+  assert!(b.take(), "the poll that yielded woke its own waker");
+  // A may have been woken by Y's unsubscribe, before B's poll: only the closer's delivery counts.
+  a.take();
+  x.tx.shared().lane_at(0).deliver_by_hand();
+  assert!(
+    a.take(),
+    "the closer delivered the wake owed in the closed place to its waker, A"
+  );
+  assert!(
+    !b.take(),
+    "the closer's wake went to the waker that the refresh put in a closed place"
+  );
+  drop(reserve);
+  assert_eq!(reading(&x).3, 0, "the reserve left X's line");
+}

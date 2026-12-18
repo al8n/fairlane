@@ -227,6 +227,23 @@ impl<T, S> LaneState<T, S> {
     self.reserves.rewake(&self.grants, wait, waker, spare);
   }
 
+  /// Seals the lane's room as a close does, and lets the line's lock go with the wakes the seal
+  /// left owed still in their places: the first half of a closer, whose delivery comes later
+  /// ([`deliver_by_hand`](Self::deliver_by_hand)). Answers whether this call sealed the room.
+  #[cfg(all(test, not(loom)))]
+  pub(crate) fn seal_by_hand(&self) -> bool {
+    self.reserves.close(&self.grants).1
+  }
+
+  /// The second half of the closer that sealed the lane's room: every wake owed in its reserve
+  /// line, delivered, a chunk at a time, each after the line's lock.
+  #[cfg(all(test, not(loom)))]
+  pub(crate) fn deliver_by_hand(&self) {
+    let mut wakes = Wakes::new();
+    self.reserves.dispatch(&mut wakes);
+    wakes.finish();
+  }
+
   /// Seals the lane's room as a close does, then holds its reserve line's lock: a closer paused
   /// inside its hold, its seal set and its ring not marked yet. How a law stands a call beside a
   /// closer that has not let the lock go; the lock is let go with the guard.
