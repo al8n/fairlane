@@ -234,6 +234,7 @@ fn a_dropped_lane_sink_gives_back_what_it_holds() {
 #[test]
 fn a_lane_sink_that_waits_holds_what_it_took() {
   let (broadcast, subs) = two_of(|| bounded::<u32>(cap(1)).unwrap());
+  let _hooks = crate::testing::Disarm(&broadcast);
   subs[1].tx.try_send(Single, 0).unwrap();
   let competitor = Arc::new(Mutex::new(subs[0].tx.reserve_owned(Single)));
   let (competitor_probe, competitor_waker) = Probe::new();

@@ -869,6 +869,16 @@ pub(crate) fn before_a_relock(hook: impl FnOnce() + 'static) {
   BEFORE_A_RELOCK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
+/// Takes out this thread's hook of [`before_a_relock`], where one is armed still, and drops it.
+#[cfg(all(test, not(loom)))]
+pub(crate) fn disarm_relock() {
+  let hook = BEFORE_A_RELOCK
+    .try_with(|slot| slot.borrow_mut().take())
+    .ok()
+    .flatten();
+  drop(hook);
+}
+
 /// Runs the hook of [`before_a_relock`], where one is set on this thread. It is taken out of its
 /// place before it runs: it runs once.
 #[cfg(all(test, not(loom)))]

@@ -126,6 +126,24 @@ impl Probe {
   }
 }
 
+/// Every law's hook on a broadcast, and on this thread, disarmed when this is dropped: at the law's
+/// end, on its passing path and on an unwind alike. A law that arms a hook holds one from before
+/// it arms the first, so that no hook outlives the law, nor a handle of the broadcast that a hook
+/// holds, which would keep the broadcast alive from inside its own state, and leak it.
+#[cfg(not(loom))]
+pub(crate) struct Disarm<'a, T, L: Lane, Y: crate::Policy<L>>(
+  pub(crate) &'a crate::Broadcast<T, L, Y>,
+);
+
+#[cfg(not(loom))]
+impl<T, L: Lane, Y: crate::Policy<L>> Drop for Disarm<'_, T, L, Y> {
+  fn drop(&mut self) {
+    self.0.disarm();
+    crate::reserves::disarm_relock();
+    crate::channel::disarm_snooze();
+  }
+}
+
 /// Polls `future` once with `waker`.
 pub(crate) fn poll_with<F: core::future::Future + Unpin>(
   future: &mut F,

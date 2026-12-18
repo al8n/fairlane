@@ -484,6 +484,7 @@ fn holds_its_first_walk<F: Future + Unpin>(door: &str, mut wait: F, competitor: 
 fn a_door_with_a_limit_holds_what_its_first_walk_took_awaited() {
   for door in ["reserve_until", "send_until", "route_until"] {
     let (broadcast, subs, competitor) = Competitor::behind_a_first_walk();
+    let _hooks = Disarm(&broadcast);
     let tally = Tally::default();
     let never = Scripted::never(&tally);
     match door {
@@ -555,6 +556,7 @@ fn blocks_holding_its_first_walk<R: Send>(
 fn a_blocking_door_holds_what_its_first_walk_took() {
   for door in ["reserve_blocking", "send_blocking", "route_blocking"] {
     let (broadcast, subs, competitor) = Competitor::behind_a_first_walk();
+    let _hooks = Disarm(&broadcast);
     let granted = blocks_holding_its_first_walk(door, &subs, &competitor, || match door {
       "reserve_blocking" => broadcast.reserve_blocking(Single).map(drop).is_ok(),
       "send_blocking" => broadcast.send_blocking(Single, Job(1)).is_ok(),
@@ -575,6 +577,7 @@ fn a_timed_reserve_holds_what_its_first_walk_took() {
   let far = Duration::from_secs(3600);
   for door in ["reserve_deadline_blocking", "reserve_timeout_blocking"] {
     let (broadcast, subs, competitor) = Competitor::behind_a_first_walk();
+    let _hooks = Disarm(&broadcast);
     let granted = blocks_holding_its_first_walk(door, &subs, &competitor, || match door {
       "reserve_deadline_blocking" => broadcast
         .reserve_deadline_blocking(Single, Instant::now() + far)
@@ -599,6 +602,7 @@ fn a_timed_send_holds_what_its_first_walk_took() {
   let far = Duration::from_secs(3600);
   for door in ["send_deadline_blocking", "route_deadline_blocking"] {
     let (broadcast, subs, competitor) = Competitor::behind_a_first_walk();
+    let _hooks = Disarm(&broadcast);
     let sent = blocks_holding_its_first_walk(door, &subs, &competitor, || match door {
       "send_deadline_blocking" => broadcast
         .send_deadline_blocking(Single, Job(1), Instant::now() + far)
@@ -620,6 +624,7 @@ fn a_timed_send_holds_what_its_first_walk_took() {
 fn a_limit_that_has_come_gives_back_what_the_first_walk_took() {
   for door in ["reserve_until", "reserve_parked", "send_parked"] {
     let (broadcast, _subs, competitor) = Competitor::behind_a_first_walk();
+    let _hooks = Disarm(&broadcast);
     let tally = Tally::default();
     let come = Scripted::at(&tally, 1);
     let timed_out = match door {
@@ -1766,6 +1771,7 @@ fn a_walk_that_spins_is_one_backoff_whatever_the_set_does() {
 
   for record in ["reserve", "sending"] {
     let (broadcast, later, a, b) = before_a_full_subscriber(3);
+    let _hooks = Disarm(&broadcast);
     let runs = StdArc::new(AtomicUsize::new(0));
     arm_changes(&broadcast, later, runs.clone());
     let mut reserve = broadcast.reserve(Single);
@@ -1797,6 +1803,7 @@ fn a_walk_that_spins_is_one_backoff_whatever_the_set_does() {
 
   for door in ["reserve_blocking", "send_blocking"] {
     let (broadcast, later, _a, b) = before_a_full_subscriber(3);
+    let _hooks = Disarm(&broadcast);
     let runs = StdArc::new(AtomicUsize::new(0));
     arm_changes(&broadcast, later, runs.clone());
     let (snoozed, granted, waited, drained) = std::thread::scope(|scope| {
@@ -1854,6 +1861,7 @@ fn a_timed_door_waits_out_its_deadline_while_the_set_changes() {
   let timeout = Duration::from_millis(300);
   for door in ["reserve_timeout_blocking", "send_timeout_blocking"] {
     let (broadcast, later, a, b) = before_a_full_subscriber(3);
+    let _hooks = Disarm(&broadcast);
     let runs = StdArc::new(AtomicUsize::new(0));
     arm_changes(&broadcast, later, runs);
     let (snoozed, timed_out, took, waited) = std::thread::scope(|scope| {
@@ -1958,6 +1966,7 @@ fn a_doors_first_walk_reads_its_deadline_whatever_the_set_does() {
       free: z,
       open: _open,
     } = a_full_subscriber_beside(Free::First);
+    let _hooks = Disarm(&broadcast);
     let stop = StdArc::new(AtomicBool::new(false));
     arm_toggles(&broadcast, z, None, stop.clone());
     let (timed_out, took) = std::thread::scope(|scope| {
@@ -2149,6 +2158,7 @@ fn a_change_after_each_reconcile_keeps_no_door_from_its_deadline() {
       free: z,
       open: _open,
     } = a_full_subscriber_beside(Free::First);
+    let _hooks = Disarm(&broadcast);
     let runs = StdArc::new(AtomicUsize::new(0));
     arm_toggles_at(Hook::AfterAReconcile, &broadcast, z, None, runs.clone(), 8);
     let tally = Tally::default();
@@ -2225,6 +2235,7 @@ fn a_change_before_each_listen_keeps_no_wait_from_its_deadline() {
       free: c,
       open: _open,
     } = a_full_subscriber_beside(Free::Last);
+    let _hooks = Disarm(&broadcast);
     let runs = StdArc::new(AtomicUsize::new(0));
     arm_toggles_at(Hook::BeforeAListen, &broadcast, c, None, runs.clone(), 8);
     let tally = Tally::default();
@@ -2383,6 +2394,7 @@ fn a_try_answers_full_only_of_a_subscriber_whatever_the_set_does() {
       free: z,
       open: z_rx,
     } = a_full_subscriber_beside(Free::First);
+    let _hooks = Disarm(&broadcast);
     let handle = broadcast.clone();
     let b_id = b.id;
     broadcast.after_a_take(move || {
@@ -2515,6 +2527,7 @@ fn a_walk_with_no_retry_left_still_records_a_departure_it_found() {
     a,
     later,
   } = one_subscriber_before_two_closed();
+  let _hooks = Disarm(&broadcast);
   // The door's walk begins with the set its handle saw, with no reconcile: its first is A's
   // departure.
   assert_eq!(broadcast.try_send(Single, Job(0)), Ok(()));
@@ -2551,6 +2564,7 @@ fn a_poll_with_no_retry_left_still_records_a_departure_it_found() {
     a,
     later,
   } = one_subscriber_before_two_closed();
+  let _hooks = Disarm(&broadcast);
   a.tx.try_send(Single, Job(0)).unwrap();
   let tally = Tally::default();
   let mut door = broadcast.reserve_until(Single, Scripted::never(&tally));
@@ -2589,6 +2603,7 @@ fn a_grant_after_a_poll_that_yields_wakes_that_polls_waker() {
   for arm in ["collected", "cancelled"] {
     let mut channels = by_address(3).into_iter();
     let broadcast = Broadcast::<Job>::new();
+    let _hooks = Disarm(&broadcast);
     let [a, b, c] = [(); 3].map(|()| subscribed(&broadcast, channels.next().unwrap()));
     a.tx.try_send(Single, Job(0)).unwrap();
     let mut reserve = broadcast.reserve(Single);
@@ -2678,6 +2693,7 @@ impl Future for ComesSecond {
 fn a_poll_that_yields_does_not_wait_for_a_paused_sealer() {
   let mut channels = by_address(3).into_iter();
   let broadcast = Broadcast::<Job>::new();
+  let _hooks = Disarm(&broadcast);
   let [a, x, y] = [(); 3].map(|()| subscribed(&broadcast, channels.next().unwrap()));
   x.tx.try_send(Single, Job(0)).unwrap();
   let mut door = broadcast.reserve_until(Single, ComesSecond(0));
@@ -2742,6 +2758,7 @@ fn a_poll_that_yields_does_not_wait_for_a_paused_sealer() {
 fn a_refresh_leaves_a_closed_place_and_its_wake_to_the_closer() {
   let mut channels = by_address(3).into_iter();
   let broadcast = Broadcast::<Job>::new();
+  let _hooks = Disarm(&broadcast);
   let [x, y, z] = [(); 3].map(|()| subscribed(&broadcast, channels.next().unwrap()));
   x.tx.try_send(Single, Job(0)).unwrap();
   let mut reserve = broadcast.reserve(Single);
@@ -2798,6 +2815,7 @@ fn a_walk_that_spins_spins_at_a_subscriber_once_whatever_it_reconciles() {
   for record in ["reserve", "sending"] {
     let mut channels = by_address(3).into_iter();
     let broadcast = Broadcast::<Job>::new();
+    let _hooks = Disarm(&broadcast);
     let (a_tx, _a_rx) = channels.next().unwrap();
     let [b, c] = [(); 2].map(|()| subscribed(&broadcast, channels.next().unwrap()));
     // The handle sees the set, and B and C are full.
@@ -2874,6 +2892,7 @@ fn a_timed_door_stopped_by_its_budget_goes_straight_to_its_wait() {
   for door in ["send_parked", "reserve_parked"] {
     let mut channels = by_address(10).into_iter();
     let broadcast = Broadcast::<Job>::new();
+    let _hooks = Disarm(&broadcast);
     let a = subscribed(&broadcast, channels.next().unwrap());
     // B to J, with their receivers, which keep D, the one left open, open.
     let others: Vec<(Sender<Job>, Receiver<Job>)> = channels.collect();

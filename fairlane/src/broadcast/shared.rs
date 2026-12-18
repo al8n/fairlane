@@ -1162,6 +1162,24 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   pub(crate) fn before_a_listen(&self, hook: impl FnOnce() + Send + 'static) {
     *lock(&self.shared.before_a_listen) = Some(Box::new(hook));
   }
+
+  /// Takes out every law's hook still armed on this broadcast, and drops each with no lock held,
+  /// as a law's [`Disarm`](crate::testing::Disarm) does when the law ends. A hook may hold a
+  /// handle of this broadcast: armed still, it would keep the broadcast alive from inside its own
+  /// state.
+  #[cfg(not(loom))]
+  pub(crate) fn disarm(&self) {
+    let shared = &*self.shared;
+    for place in [
+      &shared.after_a_take,
+      &shared.after_a_reconcile,
+      &shared.before_a_reconcile,
+      &shared.before_a_listen,
+    ] {
+      let hook = lock(place).take();
+      drop(hook);
+    }
+  }
 }
 
 // A `Broadcast` crosses `catch_unwind` under either lock. What the two impls claim: a panic that

@@ -1366,6 +1366,16 @@ pub(crate) fn after_a_snooze(hook: impl FnOnce() + 'static) {
   AFTER_A_SNOOZE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
 }
 
+/// Takes out this thread's hook of [`after_a_snooze`], where one is armed still, and drops it.
+#[cfg(all(test, not(loom)))]
+pub(crate) fn disarm_snooze() {
+  let hook = AFTER_A_SNOOZE
+    .try_with(|slot| slot.borrow_mut().take())
+    .ok()
+    .flatten();
+  drop(hook);
+}
+
 /// Runs the hook of [`after_a_snooze`], where one is set on this thread. It is taken out of its
 /// place before it runs: it runs once.
 #[cfg(all(test, not(loom)))]

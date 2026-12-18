@@ -28,6 +28,9 @@ use crate::{
   testing::{Faults, Probe, Three, poll_with},
 };
 
+#[cfg(not(loom))]
+use crate::testing::Disarm;
+
 mod departures;
 mod differential;
 mod doors;
@@ -2023,6 +2026,7 @@ fn a_handle_learns_the_set_its_send_reconciles_to() {
 #[test]
 fn a_send_that_begins_after_a_leave_takes_nothing_in_the_channel_that_left() {
   let (broadcast, subs) = fanout::<u32>(&[2]);
+  let _hooks = Disarm(&broadcast);
   let permit = broadcast.try_reserve(Single).unwrap();
   assert!(broadcast.unsubscribe(subs[0].id));
   let raised = StdArc::new(AtomicBool::new(false));
