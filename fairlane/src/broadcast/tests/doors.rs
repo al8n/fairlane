@@ -2780,3 +2780,77 @@ fn a_refresh_leaves_a_closed_place_and_its_wake_to_the_closer() {
   drop(reserve);
   assert_eq!(reading(&x).3, 0, "the reserve left X's line");
 }
+
+/// A walk that spins spins at a subscriber once at most in one call, whatever it reconciles: once
+/// it goes back for the present set, it takes as a try does. A, B and C in the order of their
+/// addresses. B and C subscribe, and a send through the handle fills both; then C closes. The walk
+/// starts at B, full: its first snooze runs a hook that subscribes A, below B, and receives B's
+/// item, so the spin ends with B's unit taken. At C, closed, the walk takes C out, a free
+/// departure, and takes the set that left: A leads it now, so B's unit goes back, and a hook right
+/// after that reconcile fills B again. The walk goes on over A and B as a try does: it takes A's
+/// unit, and answers `Full` at B, with no second spin there. One snooze in the whole call, the
+/// first spin's. Both records: a reserve's, and a direct door's.
+#[cfg(not(loom))]
+#[test]
+fn a_walk_that_spins_spins_at_a_subscriber_once_whatever_it_reconciles() {
+  use crate::broadcast::shared::{Direct, Retries, Take};
+
+  for record in ["reserve", "sending"] {
+    let mut channels = by_address(3).into_iter();
+    let broadcast = Broadcast::<Job>::new();
+    let (a_tx, _a_rx) = channels.next().unwrap();
+    let [b, c] = [(); 2].map(|()| subscribed(&broadcast, channels.next().unwrap()));
+    // The handle sees the set, and B and C are full.
+    assert_eq!(broadcast.try_send(Single, Job(0)), Ok(()));
+    assert!(c.rx.close(), "C was open");
+    let (handle, joins, receiver) = (broadcast.clone(), a_tx.clone(), b.rx.clone());
+    crate::channel::after_a_snooze(move || {
+      handle.subscribe(joins).unwrap();
+      assert_eq!(
+        receiver
+          .try_recv()
+          .unwrap()
+          .map(|received| received.into_item()),
+        Some(Job(0)),
+        "B held its item"
+      );
+    });
+    let fills = b.tx.clone();
+    broadcast.after_a_reconcile(move || fills.try_send(Single, Job(1)).unwrap());
+    let mut reserve = broadcast.reserve(Single);
+    let mut direct = Direct::new(&broadcast, 0, Single);
+    let before = crate::channel::snoozes();
+    let walked = match record {
+      "reserve" => reserve
+        .try_now(Take::Spinning, &mut Retries::new())
+        .map(drop),
+      _ => direct.try_now(Take::Spinning, &mut Retries::new()),
+    };
+    let snoozed = crate::channel::snoozes() - before;
+    assert_eq!(
+      walked,
+      Err(TryReserveError::Full),
+      "{record}: the walk ended at B, full"
+    );
+    assert_eq!(
+      snoozed, 1,
+      "{record}: the walk spun at B again, after its reconcile"
+    );
+    assert_eq!(
+      a_tx.snapshot().reserved(Single),
+      1,
+      "{record}: the walk holds A's unit"
+    );
+    assert_eq!(
+      broadcast.take_departed(),
+      Some(c.id),
+      "{record}: C departed"
+    );
+    drop((reserve, direct));
+    assert_eq!(
+      a_tx.snapshot().reserved(Single),
+      0,
+      "{record}: A's unit is back"
+    );
+  }
+}
