@@ -1,14 +1,14 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index d5baeed..82721bd 100644
+index 066210c..48cfaed 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -622,7 +622,8 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
-       if !subscribers.take_out(shared, id) {
-         return false;
-       }
--      subscribers.shed(shared)
-+      drop(subscribers.shed(shared));
-+      sync::arc_slice(Vec::new())
-     };
-     shared.changed(old);
+@@ -545,7 +545,8 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+     }
+     // The list without it is installed at the hold's end, which lets the lock go before it
+     // answers the list it replaced.
+-    if let Some(old) = hold.end() {
++    drop(hold.install());
++    if let Some(old) = hold.end().or(Some(crate::sync::arc_slice(Vec::new()))) {
+       shared.changed(old);
+     }
      true

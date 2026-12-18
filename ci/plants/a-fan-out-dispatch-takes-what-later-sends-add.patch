@@ -1,10 +1,10 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index bad21a3..32f33e2 100644
+index 066210c..19cc4a2 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -577,7 +577,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
-       || SendsWaiting(lock(&self.subscribers)),
-       Some(Event::BroadcastLock),
+@@ -401,7 +401,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+       || self.sends_waiting(),
+       None,
        || false,
 -      Reach::Seen,
 +      Reach::All,

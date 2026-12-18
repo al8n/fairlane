@@ -1,0 +1,22 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 066210c..fec10e4 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -479,8 +479,6 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+       // be let go, and the panic waits for the lock to be let go.
+       None => hold.admit(fresh, sender).map_err(Ok),
+     };
+-    // A join withdraws nothing, so the hold's end installs nothing more.
+-    let ended = hold.end();
+     let old = match joined {
+       Ok(old) => old,
+       Err(Err(refused)) => return Err(refused),
+@@ -489,6 +487,8 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+         panic!("a broadcast has no room for one more subscriber's departure");
+       }
+     };
++    // A join withdraws nothing, so the hold's end installs nothing more.
++    let ended = hold.end();
+     shared.changed(old);
+     drop(ended);
+     Ok(fresh)

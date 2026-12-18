@@ -1,12 +1,12 @@
-diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..2336d3b 100644
---- a/fairlane/src/broadcast/shared.rs
-+++ b/fairlane/src/broadcast/shared.rs
-@@ -324,7 +324,6 @@ impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
-     shared
-       .version
-       .store(version_of(&self.list), Ordering::SeqCst);
--    self.waiting.notify_all();
+diff --git a/fairlane/src/broadcast/shared/hold.rs b/fairlane/src/broadcast/shared/hold.rs
+index 70889c7..24867e5 100644
+--- a/fairlane/src/broadcast/shared/hold.rs
++++ b/fairlane/src/broadcast/shared/hold.rs
+@@ -388,7 +388,6 @@ impl<T, L: Lane, Y: Policy<L>> Hold<'_, T, L, Y> {
+       .expect("a hold reaches its guard until it ends");
+     let old = mem::replace(&mut subscribers.list, next);
+     shared.set.version.store(version_of(&subscribers.list));
+-    subscribers.waiting.notify_all();
+     *withdrawn = false;
      old
    }
- 

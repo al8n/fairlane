@@ -1,28 +1,13 @@
-diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index d5baeed..8450d48 100644
---- a/fairlane/src/broadcast/shared.rs
-+++ b/fairlane/src/broadcast/shared.rs
-@@ -616,13 +616,19 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
-   /// taken out.
-   pub fn unsubscribe(&self, id: SubscriberId) -> bool {
-     let shared = &*self.shared;
--    let old = {
--      counters::hit(Event::BroadcastLock);
--      let mut subscribers = lock(&shared.subscribers);
-+    counters::hit(Event::BroadcastLock);
-+    let stale = {
-+      let subscribers = lock(&shared.subscribers);
-       if !subscribers.take_out(shared, id) {
-         return false;
-       }
--      subscribers.shed(shared)
-+      subscribers.list.clone()
-+    };
-+    let old = {
-+      let next = remaining(&stale);
-+      counters::hit(Event::BroadcastLock);
-+      let mut subscribers = lock(&shared.subscribers);
-+      subscribers.install(shared, next)
-     };
-     shared.changed(old);
-     true
+diff --git a/fairlane/src/broadcast/shared/hold.rs b/fairlane/src/broadcast/shared/hold.rs
+index 70889c7..136ec56 100644
+--- a/fairlane/src/broadcast/shared/hold.rs
++++ b/fairlane/src/broadcast/shared/hold.rs
+@@ -378,6 +378,8 @@ impl<T, L: Lane, Y: Policy<L>> Hold<'_, T, L, Y> {
+ 
+   fn install_with(&mut self, newcomer: Option<Entry<T, L, Y>>) -> List<T, L, Y> {
+     let next = built(&self.guard().list, newcomer);
++    self.subscribers = None;
++    self.subscribers = Some(lock(&self.shared.set.subscribers));
+     let Self {
+       subscribers,
+       shared,

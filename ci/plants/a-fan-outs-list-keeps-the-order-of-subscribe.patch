@@ -1,16 +1,16 @@
-diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..25429a5 100644
---- a/fairlane/src/broadcast/shared.rs
-+++ b/fairlane/src/broadcast/shared.rs
-@@ -290,10 +290,7 @@ fn joined<T, L: Lane, Y: Policy<L>>(
-   entry: Entry<T, L, Y>,
- ) -> List<T, L, Y> {
-   let address = entry.address();
--  let before = list
--    .iter()
--    .take_while(|present| present.address() < address)
--    .count();
-+  let before = list.len();
-   let mut next = Vec::with_capacity(list.len() + 1);
-   next.extend(list.iter().take(before).cloned());
-   next.push(entry);
+diff --git a/fairlane/src/broadcast/shared/hold.rs b/fairlane/src/broadcast/shared/hold.rs
+index 70889c7..067087c 100644
+--- a/fairlane/src/broadcast/shared/hold.rs
++++ b/fairlane/src/broadcast/shared/hold.rs
+@@ -220,10 +220,7 @@ fn built<T, L: Lane, Y: Policy<L>>(
+   next.extend(list.iter().filter(|entry| !entry.left.is_set()).cloned());
+   if let Some(newcomer) = newcomer {
+     let address = newcomer.address();
+-    let before = next
+-      .iter()
+-      .take_while(|present| present.address() < address)
+-      .count();
++    let before = next.len();
+     next.insert(before, newcomer);
+   }
+   sync::arc_slice(next)

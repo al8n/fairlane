@@ -215,6 +215,8 @@ pub(crate) fn pair_fence() {
 
 pub(crate) use cell::UnsafeCell;
 
+pub(crate) mod seq;
+
 #[cfg(not(loom))]
 mod cell {
   /// `core::cell::UnsafeCell` with loom's access API, so one body of code runs under both.
