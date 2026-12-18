@@ -1014,9 +1014,10 @@ enum Found {
 /// - **A count, `Arc<Shared>`** ([`Owned`]): the record of `try_reserve`, of `reserve` with its
 ///   limited, timed and blocking forms, and of a sink's wait. Its permit leaves the call that made
 ///   it, so it borrows nothing.
-/// - **A borrow, `&Shared`** ([`Borrowed`], held by [`Direct`]): the record of a door that sends in one call, or in a
-///   future that borrows its broadcast. It never leaves that borrow, so it moves no count of the
-///   state that every producer shares: a count's two moves for each send are spared.
+/// - **A borrow, `&Shared`** ([`Borrowed`], held by [`Direct`]): the record of a door that sends
+///   in one call, or in a future that borrows its broadcast. It never leaves that borrow, so it
+///   moves no count of the state that every producer shares: a count's two moves for each send
+///   are spared.
 ///
 /// No record changes its form: one made over a count keeps it to its end, and so does one made
 /// over a borrow.
@@ -1145,10 +1146,10 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
   ///
   /// - **A try,** the walk of a door that never waits: its record is dropped with its answer, and
   ///   its drop gives back what the walk took.
-  /// - **A door's first walk,** a blocking door's, or a door's with a limit or a deadline: this walk
-  ///   too, and the door keeps the record as its wait, holding what the walk took, and waits at the
-  ///   subscriber that refused it ([`Reserve::try_now`]). A blocking door's first walk takes as a
-  ///   channel's blocking door does ([`Take::Spinning`]), and may spin at each subscriber.
+  /// - **A door's first walk,** a blocking door's, or a door's with a limit or a deadline: this
+  ///   walk too, and the door keeps the record as its wait, holding what the walk took, and waits
+  ///   at the subscriber that refused it ([`Reserve::try_now`]). A blocking door's first walk takes
+  ///   as a channel's blocking door does ([`Take::Spinning`]), and may spin at each subscriber.
   /// - **A wait's own walk** ([`poll`](Self::poll)): it holds what it took, and joins the line of
   ///   the subscriber that refused it.
   ///
@@ -1811,10 +1812,11 @@ impl<T, L: Lane, Y: Policy<L>> Unpin for Reserve<'_, T, L, Y> {}
 
 impl<T, L: Lane, Y: Policy<L>> Reserve<'_, T, L, Y> {
   /// A door's first walk, on the reserve's own record, joining no line, taking at each subscriber
-  /// as `take` says: a [`Permit`] where every subscriber has room. Where one has none, `Full`, and the reserve keeps what the walk took,
-  /// one unit in each subscriber before that one: the door waits there, by polling this same
-  /// reserve, or drops it, which gives those units back. `NoSubscribers` where the broadcast has
-  /// none. A reserve that has answered holds no record, and answers `NoSubscribers`.
+  /// as `take` says: a [`Permit`] where every subscriber has room. Where one has none, `Full`, and
+  /// the reserve keeps what the walk took, one unit in each subscriber before that one: the door
+  /// waits there, by polling this same reserve, or drops it, which gives those units back.
+  /// `NoSubscribers` where the broadcast has none. A reserve that has answered holds no record,
+  /// and answers `NoSubscribers`.
   ///
   /// Between this walk and the reserve's first poll, the record is in no line and in no list: it
   /// holds its units as a permit does. That poll reads the set's version before anything else, so
@@ -2022,7 +2024,8 @@ impl<T, L: Lane, Y: Policy<L>> Permit<T, L, Y> {
   /// The caller's code runs first, while the send holds room in every subscriber: the item's
   /// `Clone`, once for each subscriber that has not left but the last of them, and then the
   /// `stamp` of each such subscriber's policy. A subscriber that has left by then takes no copy,
-  /// and its policy is asked for no stamp. Neither must block on anyone who waits for that room. Every copy and every stamp is made before the item is committed anywhere.
+  /// and its policy is asked for no stamp. Neither must block on anyone who waits for that room.
+  /// Every copy and every stamp is made before the item is committed anywhere.
   ///
   /// # Errors
   ///
