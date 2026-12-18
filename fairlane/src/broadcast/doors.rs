@@ -247,7 +247,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     deadline: &impl Deadline,
   ) -> Result<Permit<T, L, Y>, ReserveTimeoutError> {
     let mut reserve = self.reserve_at(index_of(lane), lane);
-    match reserve.try_now(Take::Once) {
+    match reserve.try_now(Take::First) {
       Ok(permit) => return Ok(permit),
       Err(TryReserveError::NoSubscribers) => return Err(ReserveTimeoutError::NoSubscribers),
       Err(TryReserveError::Full) => {}
@@ -656,7 +656,7 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     deadline: &impl Deadline,
   ) -> Result<(), SendTimeoutError<T>> {
     let mut direct = Direct::new(self, index_of(lane), lane);
-    match direct.try_now(Take::Once) {
+    match direct.try_now(Take::First) {
       Ok(()) => return direct.send(item).map_err(SendTimeoutError::from),
       Err(TryReserveError::NoSubscribers) => return Err(SendTimeoutError::NoSubscribers(item)),
       Err(TryReserveError::Full) => {}
@@ -1139,7 +1139,7 @@ impl<'a, T, L: Lane, Y: Policy<L>> Door for ReserveDoor<'a, T, L, Y> {
   /// took, is the door's wait.
   fn try_once(&self, stage: &mut Stage<(), Reserve<'a, T, L, Y>>) -> Option<Self::Output> {
     let mut reserve = self.broadcast.reserve_at(self.index, self.lane);
-    match reserve.try_now(Take::Once) {
+    match reserve.try_now(Take::First) {
       Ok(permit) => {
         *stage = Stage::Answered;
         Some(Ok(permit))
@@ -1219,7 +1219,7 @@ impl<'a, T: Clone, L: Lane, Y: Policy<L>> Door for SendDoor<'a, T, L, Y> {
       return None;
     };
     let mut direct = Direct::new(self.broadcast, self.index, self.lane);
-    match direct.try_now(Take::Once) {
+    match direct.try_now(Take::First) {
       Ok(()) => Some(direct.send(item).map_err(SendTimeoutError::from)),
       Err(TryReserveError::NoSubscribers) => Some(Err(SendTimeoutError::NoSubscribers(item))),
       Err(TryReserveError::Full) => {

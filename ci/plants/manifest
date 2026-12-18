@@ -259,3 +259,4 @@ a-discarded-departure-is-not-counted.patch broadcast::tests::departures::discard
 a-trim-leaves-the-count-of-names-as-it-was.patch broadcast::tests::departures::a_trim_lowers_the_count_that_answers_none
 a-discarded-departure-trims-nothing.patch broadcast::tests::departures::a_departure_under_discard_drops_the_names_an_earlier_setting_kept
 a-walk-that-spins-is-walked-again.patch broadcast::tests::doors::a_walk_that_spins_is_one_backoff_whatever_the_set_does
+a-doors-first-walk-walks-again-without-end.patch broadcast::tests::doors::a_doors_first_walk_reads_its_deadline_whatever_the_set_does

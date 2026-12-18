@@ -1892,3 +1892,104 @@ fn a_timed_door_waits_out_its_deadline_while_the_set_changes() {
     assert_eq!(reading(&b).3, 0, "{door}: the door left B's line");
   }
 }
+
+/// Arms the hook of a walk's take on `broadcast`, until `stop` reads true: each run takes `z` into
+/// the set or out of it, by turns, and arms the hook again. `z` sorts before every subscriber, so a
+/// walk that goes back for the present set walks from the front, and its first take runs the hook
+/// again: under such a walk, every walk changes the set.
+#[cfg(not(loom))]
+fn arm_toggles(
+  broadcast: &Broadcast<Job>,
+  z: Sender<Job>,
+  subscribed: Option<SubscriberId>,
+  stop: StdArc<AtomicBool>,
+) {
+  let handle = broadcast.clone();
+  broadcast.after_a_take(move || {
+    if stop.load(SeqCst) {
+      return;
+    }
+    let subscribed = match subscribed {
+      Some(id) => {
+        handle.unsubscribe(id);
+        None
+      }
+      None => handle.subscribe(z.clone()).ok(),
+    };
+    arm_toggles(&handle, z, subscribed, stop);
+  });
+}
+
+/// A door with a deadline or a limit looks at it whatever the set does: its first walk goes back
+/// for the present set once at most. B stays full; the hook of every take of a walk that joins no
+/// line takes a channel that sorts before every subscriber into the set or out of it, by turns, so
+/// a walk that went back for every change would never end. Each door, on a thread:
+///
+/// - `reserve_timeout_blocking` and `send_timeout_blocking`, with 200 ms, answer `Timeout` within
+///   a margin of their deadline: their first walk ended, the door read its deadline, spun at B
+///   once, and waited there.
+/// - `reserve_until` and `send_until`, whose limit is complete already, answer `Timeout` at their
+///   first poll.
+///
+/// A watchdog stops the changes two seconds past the deadline, so a door whose first walk would not
+/// end still returns, and the law fails by its own assertion.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_doors_first_walk_reads_its_deadline_whatever_the_set_does() {
+  let timeout = Duration::from_millis(200);
+  for door in [
+    "reserve_timeout_blocking",
+    "send_timeout_blocking",
+    "reserve_until",
+    "send_until",
+  ] {
+    let (broadcast, mut later, a, b) = before_a_full_subscriber(1);
+    let z = later.pop().unwrap();
+    let stop = StdArc::new(AtomicBool::new(false));
+    arm_toggles(&broadcast, z, None, stop.clone());
+    let (timed_out, took) = std::thread::scope(|scope| {
+      let timed = scope.spawn(|| {
+        let start = Instant::now();
+        let timed_out = match door {
+          "reserve_timeout_blocking" => matches!(
+            broadcast.reserve_timeout_blocking(Single, timeout),
+            Err(ReserveTimeoutError::Timeout)
+          ),
+          "send_timeout_blocking" => matches!(
+            broadcast.send_timeout_blocking(Single, Job(1), timeout),
+            Err(SendTimeoutError::Timeout(Job(1)))
+          ),
+          "reserve_until" => matches!(
+            poll_with(
+              &mut broadcast.reserve_until(Single, core::future::ready(())),
+              Waker::noop()
+            ),
+            Poll::Ready(Err(ReserveTimeoutError::Timeout))
+          ),
+          _ => matches!(
+            poll_with(
+              &mut broadcast.send_until(Single, Job(1), core::future::ready(())),
+              Waker::noop()
+            ),
+            Poll::Ready(Err(SendTimeoutError::Timeout(Job(1))))
+          ),
+        };
+        (timed_out, start.elapsed())
+      });
+      let watchdog = Instant::now() + timeout + Duration::from_secs(2);
+      while !timed.is_finished() && Instant::now() < watchdog {
+        std::thread::sleep(Duration::from_millis(1));
+      }
+      stop.store(true, SeqCst);
+      timed.join().unwrap()
+    });
+    assert!(
+      took < timeout + Duration::from_secs(1),
+      "{door}: the door read its deadline only after {took:?}"
+    );
+    assert!(timed_out, "{door}: the door answered `Timeout`");
+    assert_eq!(reading(&a).1, 0, "{door}: A's unit is back");
+    assert_eq!(reading(&b).3, 0, "{door}: the door left B's line");
+  }
+}

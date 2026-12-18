@@ -1148,11 +1148,20 @@ fn entries<T, L: Lane, Y: Policy<L>>(snapshot: &Option<List<T, L, Y>>) -> &[Entr
   list
 }
 
-/// How a walk that joins no line takes a unit in a subscriber.
+/// How a walk that joins no line takes a unit in a subscriber, and how often it may go back for the
+/// present set and walk again ([`Record::try_now`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Take {
-  /// The lane's take that never waits: a try's, an awaited door's, and a timed door's first walk.
+  /// The lane's take that never waits, by a try: `try_reserve`, `try_send` and `try_route`. Its walk
+  /// goes back for the present set as often as the set changes under it. It has no deadline or
+  /// limit to hold: each walk costs one pass over the subscribers and waits for nobody, and each
+  /// walk again needs another change of the set.
   Once,
+  /// The lane's take that never waits, by the first walk of a door with a limit or a deadline,
+  /// which waits on its record where the walk ends without a grant. Its walk goes back for the
+  /// present set and walks again once at most: so the door looks at its limit or its deadline
+  /// after two walks at most, whatever the set does meanwhile.
+  First,
   /// The lane's blocking take, the one a channel's blocking door makes: made again under one
   /// bounded backoff while a reserve in line refuses it, or while the lane is nearly full, and
   /// then made with the truth, whose answer is the take's. Under loom it is the take that never
@@ -1168,6 +1177,19 @@ pub(crate) enum Take {
   /// set does meanwhile, the door's call spins at a subscriber once at most. Where it ends without
   /// a grant, the door waits on the same record ([`Record::try_now`]).
   Spinning,
+}
+
+impl Take {
+  /// How many times a walk of this take may go back for the present set and walk again: with no
+  /// bound for a try, once for a door's first walk, and never for a walk that spins.
+  #[inline]
+  fn walks_again(self) -> Option<usize> {
+    match self {
+      Self::Once => None,
+      Self::First => Some(1),
+      Self::Spinning => Some(0),
+    }
+  }
 }
 
 /// What a walk over a send's subscribers found.
@@ -1341,19 +1363,42 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
   /// anything that the mark let happen, such as a fill that came after a commit passed the
   /// channel over and answered, is followed by a read of the version that finds it moved.
   ///
-  /// **A walk that spins is never walked again.** Its `Full` is no answer: the door waits on this
-  /// record, whose poll reads the version before anything else, takes the present set where it has
-  /// moved, and walks as a wait does, joining the line of a subscriber that is full. So it ends at
-  /// its first full subscriber, whatever the version reads; and where it goes back for the present
-  /// set, at a departure it found or at a grant whose version moved, it ends there too, with what
-  /// it holds, and the door waits. A change of the set during its spin therefore never starts a
-  /// second spin at the same subscriber: the door's call spins at each subscriber once at most,
-  /// and a door with a deadline looks at it again after that one backoff.
+  /// **How often a walk walks again** is its take's ([`Take::walks_again`]). It goes back for the
+  /// present set where a lane read `Full` and the version has moved, where it met a subscriber
+  /// closed, and where the version moved before its grant.
+  ///
+  /// - **A try walks again as often as the set changes.** It has no deadline to hold: each walk is
+  ///   one pass that waits for nobody, and each walk again needs another change of the set.
+  /// - **A door's first walk, before its limit or its deadline, walks again once at most.** Where
+  ///   it would go back a second time, it answers `Full` with what it holds, and the door looks at
+  ///   its limit or its deadline, and waits on this record, whose poll takes the present set. So a
+  ///   stream of changes of the set keeps no such door from its deadline.
+  /// - **A walk that spins is never walked again.** Its `Full` is no answer: the door waits on this
+  ///   record, whose poll reads the version before anything else, takes the present set where it
+  ///   has moved, and walks as a wait does, joining the line of a subscriber that is full. So a
+  ///   change of the set during its spin never starts a second spin at the same subscriber: the
+  ///   door's call spins at each subscriber once at most, and a door with a deadline looks at it
+  ///   again after that one backoff.
+  ///
+  /// A `Full` that ends a walk which may walk no more is no answer either: its door waits on the
+  /// record. Only a try's `Full` is an answer, and it is given only where the version still reads
+  /// the snapshot's. A walk that may walk no more, and whose reconcile of a departure took an empty
+  /// set, answers that the broadcast has no subscriber, as that hold of the lock found it.
   fn try_now(
     &mut self,
     take: Take,
     handle: Option<&Broadcast<T, L, Y>>,
   ) -> Result<(), TryReserveError> {
+    let mut again = take.walks_again();
+    // Whether the walk may go back for the present set: one walk again is spent where it may.
+    let mut may_walk_again = || match &mut again {
+      None => true,
+      Some(0) => false,
+      Some(left) => {
+        *left -= 1;
+        true
+      }
+    };
     'walk: loop {
       if !self.current(handle) {
         continue;
@@ -1368,13 +1413,13 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
         };
         let lane = entry.sender.shared().lane_at(self.index);
         let taken = match take {
-          Take::Once => lane.try_reserve(),
+          Take::Once | Take::First => lane.try_reserve(),
           Take::Spinning => lane.reserve_behind_a_line(),
         };
         match taken {
           Ok(()) => self.held += 1,
           Err(error::TryReserveError::Full) => {
-            if take == Take::Spinning || self.taken_at(self.shared.set.version()) {
+            if self.taken_at(self.shared.set.version()) || !may_walk_again() {
               return Err(TryReserveError::Full);
             }
             continue 'walk;
@@ -1390,9 +1435,13 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
       } else if self.granted() {
         return Ok(());
       }
-      // The walk goes back for the present set. A walk that spins does not walk again: its door
-      // waits on this record from here.
-      if take == Take::Spinning {
+      // The walk goes back for the present set, where it may. Otherwise it answers that the
+      // broadcast has no subscriber where the reconcile of a departure took an empty set, under the
+      // lock; and else its door waits on this record from here.
+      if !may_walk_again() {
+        if closed && entries(&self.snapshot).is_empty() {
+          return Err(TryReserveError::NoSubscribers);
+        }
         return Err(TryReserveError::Full);
       }
     }
