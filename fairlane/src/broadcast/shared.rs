@@ -1701,24 +1701,27 @@ struct Slots<T, S> {
 
 impl<T, S> Slots<T, S> {
   /// Slots for a commit to `subscribers` subscribers: the first few inline, and the rest on the
-  /// heap.
+  /// heap, which are made only where there are more subscribers than inline slots.
   fn new(subscribers: usize) -> Self {
+    let more = if subscribers > SLOTS_INLINE {
+      (SLOTS_INLINE..subscribers).map(|_| Slot::new()).collect()
+    } else {
+      Vec::new()
+    };
     Self {
       inline: core::array::from_fn(|_| Slot::new()),
-      more: (SLOTS_INLINE..subscribers).map(|_| Slot::new()).collect(),
+      more,
       len: subscribers,
       last: None,
       own: None,
     }
   }
 
-  /// Every slot, in the order of the subscribers.
+  /// Every slot, in the order of the subscribers: the inline slots that the commit uses, as one
+  /// slice, and then the rest.
   fn iter_mut(&mut self) -> impl Iterator<Item = &mut Slot<T, S>> {
-    self
-      .inline
-      .iter_mut()
-      .take(self.len)
-      .chain(self.more.iter_mut())
+    let inline = self.len.min(SLOTS_INLINE);
+    self.inline[..inline].iter_mut().chain(self.more.iter_mut())
   }
 
   /// The slot of the last subscriber that the prepare found not left, where there is one.
