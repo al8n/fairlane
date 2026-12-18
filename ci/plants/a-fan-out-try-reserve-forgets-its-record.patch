@@ -1,8 +1,28 @@
+diff --git a/fairlane/src/broadcast/doors.rs b/fairlane/src/broadcast/doors.rs
+index 518caf9..50b4ee4 100644
+--- a/fairlane/src/broadcast/doors.rs
++++ b/fairlane/src/broadcast/doors.rs
+@@ -368,8 +368,13 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+       Ok(()) => direct
+         .send(item)
+         .map_err(|SendError(item)| TrySendError::NoSubscribers(item)),
+-      Err(TryReserveError::Full) => Err(TrySendError::Full(item)),
+-      Err(TryReserveError::NoSubscribers) => Err(TrySendError::NoSubscribers(item)),
++      Err(refused) => {
++        core::mem::forget(direct);
++        Err(match refused {
++          TryReserveError::Full => TrySendError::Full(item),
++          TryReserveError::NoSubscribers => TrySendError::NoSubscribers(item),
++        })
++      }
+     }
+   }
+ 
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index e34be5e..0ed529b 100644
+index 95532c2..6d1e284 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -696,8 +696,10 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+@@ -847,8 +847,10 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
      lane: L,
    ) -> Result<Permit<T, L, Y>, TryReserveError> {
      let mut record = Record::new(self.shared.clone(), index, lane);
