@@ -2642,3 +2642,87 @@ fn a_grant_after_a_poll_that_yields_wakes_that_polls_waker() {
     );
   }
 }
+
+/// A limit that has come at its second poll, and nothing else: one that a door can carry to
+/// another thread.
+#[cfg(not(loom))]
+struct ComesSecond(usize);
+
+#[cfg(not(loom))]
+impl Future for ComesSecond {
+  type Output = ();
+
+  fn poll(mut self: core::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+    self.0 += 1;
+    if self.0 >= 2 {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  }
+}
+
+/// A poll that yields takes no lock of a line whose room a close has sealed: it does not wait for
+/// that closer, which may be paused inside the lock. A has room, X is full, and Y, later in the
+/// order, has room. `reserve_until`, whose limit comes at its second poll, takes A's unit and waits
+/// in X's line. Then a closer seals X's room and stays inside X's line's lock, on this thread; a
+/// second close marks X, and returns. Y unsubscribes. On another thread, the door is polled again.
+/// It goes back for the set with its one retry, and keeps its place at X; a hook that runs right
+/// after that reconcile subscribes Y again, so the poll may go back no more, and yields. It reads
+/// X's seal, and leaves its place, with the wake owed in it, to the closer. Its limit has come: it
+/// answers `Timeout`, and its drop gives A's unit back and leaves X's line, with no lock of X's
+/// line. All of it before the closer lets the lock go, under a bound of five seconds.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_poll_that_yields_does_not_wait_for_a_paused_sealer() {
+  let mut channels = by_address(3).into_iter();
+  let broadcast = Broadcast::<Job>::new();
+  let [a, x, y] = [(); 3].map(|()| subscribed(&broadcast, channels.next().unwrap()));
+  x.tx.try_send(Single, Job(0)).unwrap();
+  let mut door = broadcast.reserve_until(Single, ComesSecond(0));
+  assert!(
+    poll_with(&mut door, Waker::noop()).is_pending(),
+    "the door waits at X"
+  );
+  assert_eq!(reading(&a).1, 1, "the door holds A's unit");
+  assert_eq!(reading(&x).3, 1, "the door stands in X's line");
+  // The closer: X's room sealed, and X's line's lock held on this thread from here on, as by a
+  // closer paused before it lets the lock go.
+  let paused = x.tx.shared().lane_at(0).seal_and_hold();
+  assert!(x.rx.close(), "a second close marks X, and returns");
+  assert!(broadcast.unsubscribe(y.id), "Y was a subscriber");
+  let (handle, again) = (broadcast.clone(), y.tx.clone());
+  broadcast.after_a_reconcile(move || {
+    handle.subscribe(again).unwrap();
+  });
+  let a_tx = a.tx.clone();
+  let (timed_out, held, waited) = std::thread::scope(|scope| {
+    let running = scope.spawn(|| {
+      let timed_out = matches!(
+        poll_with(&mut door, Waker::noop()),
+        Poll::Ready(Err(ReserveTimeoutError::Timeout))
+      );
+      (timed_out, a_tx.snapshot().reserved(Single))
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !running.is_finished() && Instant::now() < deadline {
+      std::thread::sleep(Duration::from_millis(1));
+    }
+    let waited = !running.is_finished();
+    // Let go, so that a poll that did wait can end, and the scope can join it.
+    drop(paused);
+    let (timed_out, held) = running.join().unwrap();
+    (timed_out, held, waited)
+  });
+  assert!(
+    !waited,
+    "the poll that yielded waited for the lock of a line whose room was sealed"
+  );
+  assert!(timed_out, "the door answered `Timeout`");
+  assert_eq!(
+    held, 0,
+    "A's unit was back before the closer let the lock go"
+  );
+  assert_eq!(reading(&x).3, 0, "the door left X's line");
+}

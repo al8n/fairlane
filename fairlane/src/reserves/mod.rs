@@ -48,11 +48,12 @@
 //!   comes after. So a reserve that finds the room sealed does not answer `Closed` itself: it
 //!   answers with the proof, a [`Sealed`], and its lane marks the ring before it says `Closed`.
 //! - **Every path of a reserve reads the seal before it takes the lock:** its first poll, its
-//!   join, a later poll and its drop. Where the seal reads set, the path takes no lock: a reserve
-//!   that reads the seal never waits for the closer that set it, which may be paused before it
-//!   lets the lock go. A reserve in line then leaves its place where it is. The close closed that
-//!   place and settled a grant it held, so nothing of the lane's rests on it; the place, and the
-//!   wake owed in it, are the closer's, in a line that takes no waiter again.
+//!   join, a later poll, its drop, and a refresh of its waker ([`rewake`](Reserves::rewake)).
+//!   Where the seal reads set, the path takes no lock: a reserve that reads the seal never waits
+//!   for the closer that set it, which may be paused before it lets the lock go. A reserve in line
+//!   then leaves its place where it is. The close closed that place and settled a grant it held,
+//!   so nothing of the lane's rests on it; the place, and the wake owed in it, are the closer's, in
+//!   a line that takes no waiter again.
 //! - **A reserve never frees a place that a close has closed.** Its read of the seal can come
 //!   before the seal, and its lock after it: a later poll or its drop then finds its place closed
 //!   under the lock, and leaves it where it is, as a reserve that read the seal does. Freed, the
@@ -350,15 +351,25 @@ impl Reserves {
   /// line or with a wake owed in it, a clone of `waker` takes its place. Where a notice took the
   /// place's waker out, nothing is stored: that notice's wake is on its way already.
   ///
+  /// **It reads the seal before each taking of the lock,** as every path of a reserve does, the
+  /// first and the one after the clone. Where the room reads sealed it takes no lock, and changes
+  /// nothing: the close closed the place, and the place, with the wake owed in it, is the
+  /// closer's, which may be paused inside the lock. The reserve's next poll, or its drop, reads
+  /// the seal too, and ends its wait with no lock.
+  ///
   /// The clone is made with the lock let go, as [`again`](Self::again) makes it. The waker
   /// replaced, and a clone that was not stored, go to `spare`, for the caller to drop once every
   /// lock is let go. A reserve in no line returns at once.
-  pub(crate) fn rewake(&self, wait: &Wait, waker: &Waker, spare: &mut Spare) {
+  pub(crate) fn rewake(&self, grants: &Grants, wait: &Wait, waker: &Waker, spare: &mut Spare) {
     let Wait::Waiting { key, .. } = wait else {
       return;
     };
     let mut fresh: Option<Waker> = None;
     loop {
+      if grants.sealed().is_some() {
+        spare.keep(fresh);
+        return;
+      }
       {
         counters::hit(Event::ReserveLineLock);
         let mut line = lock(&self.line);

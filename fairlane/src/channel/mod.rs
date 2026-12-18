@@ -218,12 +218,22 @@ impl<T, S> LaneState<T, S> {
   }
 
   /// The waker of the reserve at `wait`, where it waits in the lane's line, made `waker`: its most
-  /// recent poll's. A grant in its place is not collected, and its turn in line is kept. It runs no
-  /// waker: the one replaced, and a clone not stored, go to `spare`, for the caller to drop once
-  /// every lock is let go.
+  /// recent poll's. A grant in its place is not collected, and its turn in line is kept. Where the
+  /// lane's room reads sealed, it takes no lock and changes nothing. It runs no waker: the one
+  /// replaced, and a clone not stored, go to `spare`, for the caller to drop once every lock is let
+  /// go.
   #[inline]
   pub(crate) fn rewake_reserve(&self, wait: &Wait, waker: &Waker, spare: &mut Spare) {
-    self.reserves.rewake(wait, waker, spare);
+    self.reserves.rewake(&self.grants, wait, waker, spare);
+  }
+
+  /// Seals the lane's room as a close does, then holds its reserve line's lock: a closer paused
+  /// inside its hold, its seal set and its ring not marked yet. How a law stands a call beside a
+  /// closer that has not let the lock go; the lock is let go with the guard.
+  #[cfg(all(test, not(loom)))]
+  pub(crate) fn seal_and_hold(&self) -> crate::sync::MutexGuard<'_, crate::waiters::Waiters> {
+    let _sealed = self.reserves.close(&self.grants);
+    self.reserves.hold()
   }
 
   /// Wakes the reserves whose wakes are owed in the lane's line, a chunk at a time, each chunk
