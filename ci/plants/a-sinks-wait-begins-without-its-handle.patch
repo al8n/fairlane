@@ -1,0 +1,15 @@
+diff --git a/fairlane/src/sink/broadcast.rs b/fairlane/src/sink/broadcast.rs
+index 2c2bc8a..dbb6fac 100644
+--- a/fairlane/src/sink/broadcast.rs
++++ b/fairlane/src/sink/broadcast.rs
+@@ -54,9 +54,7 @@ impl<T, L: Lane, Y: Policy<L>> Target for Broadcast<T, L, Y> {
+     wait: &mut OwnedReserve<T, L, Y>,
+     cx: &mut Context<'_>,
+   ) -> Poll<Result<Permit<T, L, Y>, Refused>> {
+-    wait
+-      .poll_from(self, cx)
+-      .map(|granted| granted.map_err(|_| Refused))
++    wait.poll(cx).map(|granted| granted.map_err(|_| Refused))
+   }
+ 
+   #[inline]

@@ -1713,7 +1713,8 @@ fn the_merge_keeps_what_the_scan_keeps() {
 }
 
 thread_local! {
-  /// What the spies of this thread's law ask: whether the fan-out's lock is free now.
+  /// What the spies of this thread's law ask: whether the fan-out's lock is free now, and the own
+  /// lock of the handle the law sends through.
   static LOCK_IS_FREE: RefCell<Option<Ask>> = const { RefCell::new(None) };
 }
 
@@ -1729,8 +1730,8 @@ impl Drop for Asked {
   }
 }
 
-/// What the spies saw: each piece of the caller's code that ran, with whether the fan-out's lock
-/// was free then.
+/// What the spies saw: each piece of the caller's code that ran, with whether the locks the law
+/// asks of were free then.
 type Seen = StdArc<StdMutex<Vec<(&'static str, bool)>>>;
 
 fn note(seen: &Seen, what: &'static str) {
@@ -1838,18 +1839,197 @@ fn spied(seen: &Seen) -> Spied {
   channel_with(options, SpyPolicy(seen.clone())).unwrap()
 }
 
-/// None of the caller's code runs under the fan-out's lock. An item's `Clone` and
-/// `Drop`, a waker's `wake`, `clone` and `drop`, and a policy's `stamp` each write down whether
-/// the lock is free when they run. They run over: a reserve that waits; a `subscribe` and an
-/// `unsubscribe` with a send waiting; a departure at a reserve, and one at a commit; and an
-/// `unsubscribe` that drops a channel's last sender, whose close wakes a receive. Every one of
-/// them found the lock free.
+/// A send through a handle that has seen the set takes no lock of the fan-out's. Two subscribers
+/// with room for four items, and one `try_send` through a handle, which takes the set under the
+/// lock and tells the handle. Then, beside a held lock, through that handle: a `try_send`, a
+/// `try_reserve` with its permit's `send`, and a `send` future polled to its answer. All three
+/// finish while the lock is held, and each subscriber holds the four items.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_send_through_a_handle_that_has_seen_the_set_takes_no_lock() {
+  let (broadcast, subs) = fanout::<u32>(&[4, 4]);
+  assert!(broadcast.try_send(Single, 0).is_ok());
+  let (beside, sent) = crate::testing::beside_a_held_lock(&broadcast, || {
+    let tried = broadcast.try_send(Single, 1).is_ok();
+    let reserved = broadcast
+      .try_reserve(Single)
+      .is_ok_and(|permit| permit.send(2).is_ok());
+    let mut send = broadcast.send(Single, 3);
+    let awaited = matches!(
+      poll_with(&mut send, core::task::Waker::noop()),
+      Poll::Ready(Ok(()))
+    );
+    [tried, reserved, awaited]
+  });
+  assert!(
+    beside,
+    "a send through a handle that had seen the set waited for the fan-out's lock"
+  );
+  assert_eq!(
+    sent, [true; 3],
+    "each of the three sends took room in both subscribers"
+  );
+  for sub in &subs {
+    let items: Vec<u32> = core::iter::from_fn(|| take(sub)).collect();
+    assert_eq!(items, [0, 1, 2, 3], "each subscriber holds the four items");
+  }
+}
+
+/// A handle learns the set that a send through it reconciles to. A send waits at a full
+/// subscriber, and a third channel subscribes. The send, woken and polled again, takes the new set
+/// under the lock, and tells its handle. Then, beside a held lock, a `try_reserve` through the
+/// same handle begins with that set, and answers `Full`: the send holds the room of each subscriber
+/// before the full one, and the full one is still full.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_handle_learns_the_set_its_send_reconciles_to() {
+  let (broadcast, subs) = fanout::<u32>(&[1, 1]);
+  subs[1].tx.try_send(Single, 0).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut send = broadcast.send(Single, 1);
+  assert!(
+    poll_with(&mut send, &waker).is_pending(),
+    "the send waits at the second subscriber, which is full"
+  );
+  let third = join(&broadcast, 1);
+  assert!(probe.take(), "the change woke the send");
+  let reconciled = broadcast.reconciles();
+  assert!(
+    poll_with(&mut send, &waker).is_pending(),
+    "the send waits on"
+  );
+  assert_eq!(
+    broadcast.reconciles(),
+    reconciled + 1,
+    "the send took the new set"
+  );
+  let (beside, reserved) =
+    crate::testing::beside_a_held_lock(&broadcast, || broadcast.try_reserve(Single).map(drop));
+  assert!(
+    beside,
+    "a send through a handle whose send had reconciled to the set waited for the fan-out's lock"
+  );
+  assert_eq!(reserved, Err(TryReserveError::Full));
+  drop(send);
+  assert_eq!(broadcast.waiting(), 0);
+  for sub in subs.iter().chain([&third]) {
+    assert_eq!(reading(sub).1, 0, "a unit is still held");
+  }
+}
+
+/// A send that begins after a leave takes nothing in the channel that left. One subscriber of
+/// capacity 2. A permit through the handle is granted and kept, so that the list the handle saw
+/// stays alive. The subscriber is taken out, and the hook of a walk's take is set to raise a flag.
+/// A `try_reserve` through the handle pins that list, finds it unequal to the set's version, and
+/// takes the present set: it answers `NoSubscribers`, and the flag is not raised.
+#[cfg(not(loom))]
+#[test]
+fn a_send_that_begins_after_a_leave_takes_nothing_in_the_channel_that_left() {
+  let (broadcast, subs) = fanout::<u32>(&[2]);
+  let permit = broadcast.try_reserve(Single).unwrap();
+  assert!(broadcast.unsubscribe(subs[0].id));
+  let raised = StdArc::new(AtomicBool::new(false));
+  let flag = raised.clone();
+  broadcast.after_a_take(move || flag.store(true, SeqCst));
+  assert_eq!(
+    broadcast.try_reserve(Single).map(drop),
+    Err(TryReserveError::NoSubscribers)
+  );
+  assert!(
+    !raised.load(SeqCst),
+    "a send that began after a leave took a unit in the channel that left"
+  );
+  drop(permit);
+  assert_eq!(
+    reading(&subs[0]),
+    (0, 0, 2, 0),
+    "the channel's units are back"
+  );
+}
+
+/// A handle whose list is gone begins under the lock. A handle sends, and a third channel
+/// subscribes: nothing holds the list the handle saw any more, and its weak pointer pins nothing.
+/// The handle's next send takes the present set under the lock, once, and lands in all three.
+#[cfg(not(loom))]
+#[test]
+fn a_handle_whose_list_is_gone_begins_under_the_lock() {
+  let (broadcast, subs) = fanout::<u32>(&[2, 2]);
+  assert!(broadcast.try_send(Single, 1).is_ok());
+  let third = join(&broadcast, 2);
+  let reconciled = broadcast.reconciles();
+  assert!(broadcast.try_send(Single, 2).is_ok());
+  assert_eq!(
+    broadcast.reconciles(),
+    reconciled + 1,
+    "the send took the present set under the lock, once"
+  );
+  for sub in &subs {
+    assert_eq!((take(sub), take(sub)), (Some(1), Some(2)));
+  }
+  assert_eq!(
+    take(&third),
+    Some(2),
+    "the send landed in the subscriber that joined"
+  );
+}
+
+/// An idle handle keeps no subscriber's sender. A handle sends to a subscriber whose only sender
+/// is the broadcast's, and so has seen the list that holds it. Once `unsubscribe` returns, that
+/// channel reads closed: the handle's weak pointer holds no entry and no sender.
+#[cfg(not(loom))]
+#[test]
+fn an_idle_handle_keeps_no_subscribers_sender() {
+  let broadcast = Broadcast::<u32>::new();
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let id = broadcast.subscribe(tx).unwrap();
+  assert!(broadcast.try_send(Single, 1).is_ok());
+  assert!(broadcast.unsubscribe(id));
+  assert!(
+    rx.is_closed(),
+    "an idle handle kept the sender of a subscriber that had left"
+  );
+}
+
+/// A clone of a handle begins with what its source saw. A handle sends, and is cloned. The clone,
+/// which has sent nothing, sends beside a held lock, and lands in both subscribers.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_clone_of_a_handle_begins_with_what_its_source_saw() {
+  let (broadcast, subs) = fanout::<u32>(&[2, 2]);
+  assert!(broadcast.try_send(Single, 1).is_ok());
+  let clone = broadcast.clone();
+  let (beside, sent) =
+    crate::testing::beside_a_held_lock(&broadcast, || clone.try_send(Single, 2).is_ok());
+  assert!(
+    beside,
+    "a clone of a handle that had seen the set waited for the fan-out's lock"
+  );
+  assert!(sent, "the clone's send took room in both subscribers");
+  for sub in &subs {
+    assert_eq!((take(sub), take(sub)), (Some(1), Some(2)));
+  }
+}
+
+/// None of the caller's code runs under the fan-out's lock, or under the own lock of a handle. An
+/// item's `Clone` and `Drop`, a waker's `wake`, `clone` and `drop`, and a policy's `stamp` each
+/// write down whether both locks are free when they run. They run over: a reserve that waits; a
+/// `subscribe` and an `unsubscribe` with a send waiting; a departure at a reserve, and one at a
+/// commit; and an `unsubscribe` that drops a channel's last sender, whose close wakes a receive.
+/// Every one of them found the fan-out's lock free, and the own lock of the handle that every send
+/// went through.
 #[test]
 fn none_of_the_callers_code_runs_under_the_lock() {
   let seen = Seen::default();
-  let broadcast = Broadcast::<Spy, Three, SpyPolicy>::new();
+  let broadcast = StdArc::new(Broadcast::<Spy, Three, SpyPolicy>::new());
   let asked = broadcast.clone();
-  LOCK_IS_FREE.with(|ask| *ask.borrow_mut() = Some(Box::new(move || asked.lock_is_free())));
+  LOCK_IS_FREE.with(|ask| {
+    *ask.borrow_mut() = Some(Box::new(move || {
+      asked.lock_is_free() && asked.handle_is_free()
+    }))
+  });
   let _asked = Asked;
   let tap = StdArc::new(wiretap::Wiretap(seen.clone()));
   let waker = wiretap::waker(&tap);
@@ -1921,7 +2101,7 @@ fn none_of_the_callers_code_runs_under_the_lock() {
     );
   }
   for (what, free) in notes {
-    assert!(free, "{what} ran under the fan-out's lock");
+    assert!(free, "{what} ran under the fan-out's lock, or its handle's");
   }
 }
 
