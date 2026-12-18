@@ -1,13 +1,13 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..94c780d 100644
+index ae7646d..ca338a0 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1035,7 +1035,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
-     for _ in 1..list.len() {
-       slots.push(item.clone());
+@@ -1450,7 +1450,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+         slot.item = Some(item.clone());
+       }
      }
 -    for (entry, slot) in paired(list, slots) {
 +    for (entry, slot) in list.iter().rev().zip(slots.iter_mut()) {
-       slot.stamp = entry.sender.shared().stamp(self.index);
-     }
-   }
+       if !slot.passed {
+         slot.stamp = entry.sender.shared().stamp(self.index);
+       }

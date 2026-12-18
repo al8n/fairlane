@@ -649,16 +649,83 @@ fn a_stamp_that_panics_commits_nothing() {
   );
 }
 
+/// A commit copies its item for no subscriber that has left, and reads no stamp for one. A permit
+/// over four subscribers, the second and the fourth unsubscribed after the grant: its send runs
+/// `Clone` once and reads two stamps, the first's and the third's, and those two hold the item,
+/// the third the original. Then a permit whose four subscribers have all left: its send runs no
+/// `Clone`, reads no stamp, and its error carries the original.
+#[test]
+fn a_commit_copies_for_no_subscriber_that_has_left() {
+  let four = || {
+    let broadcast = Broadcast::<Tracked, Three, Stamper>::new();
+    let mut subs: Vec<_> = (0..4).map(|_| join_three(&broadcast, 0)).collect();
+    in_order(&broadcast, &mut subs);
+    (broadcast, subs)
+  };
+  let stamps = |subs: &[Sub<Tracked, Three, Stamper>]| -> Vec<usize> {
+    subs
+      .iter()
+      .map(|sub| sub.tx.policy().stamps.load(SeqCst))
+      .collect()
+  };
+
+  let (broadcast, subs) = four();
+  let permit = broadcast.try_reserve(Three::B).unwrap();
+  assert!(broadcast.unsubscribe(subs[1].id));
+  assert!(broadcast.unsubscribe(subs[3].id));
+  let book = StdArc::new(Book::default());
+  assert!(permit.send(Tracked::original(&book)).is_ok());
+  assert_eq!(
+    book.clones.load(SeqCst),
+    1,
+    "a commit copied its item for a subscriber that had left"
+  );
+  assert_eq!(
+    stamps(&subs),
+    [1, 0, 1, 0],
+    "a commit read a stamp for a subscriber that had left"
+  );
+  let held: Vec<Option<usize>> = subs
+    .iter()
+    .map(|sub| {
+      sub
+        .rx
+        .try_recv()
+        .unwrap()
+        .map(|received| received.into_item().copy)
+    })
+    .collect();
+  assert_eq!(
+    held,
+    [Some(1), None, Some(0), None],
+    "the first holds the copy, and the third the original"
+  );
+
+  let (broadcast, subs) = four();
+  let permit = broadcast.try_reserve(Three::B).unwrap();
+  for sub in &subs {
+    assert!(broadcast.unsubscribe(sub.id));
+  }
+  let book = StdArc::new(Book::default());
+  let Err(SendError(item)) = permit.send(Tracked::original(&book)) else {
+    panic!("a commit whose subscribers have all left landed somewhere");
+  };
+  assert_eq!(item.copy, 0, "the error carries the original");
+  assert_eq!(book.clones.load(SeqCst), 0, "a commit copied its item");
+  assert_eq!(stamps(&subs), [0; 4], "a commit read a stamp");
+}
+
 type TrackedPermit = super::Permit<Tracked, Single, DefaultPolicy<Single>>;
 
 /// The set of the three tests that follow: three subscribers and a permit, whose first two
-/// subscribers are unsubscribed. A send delivers the original to the third, and the two copies
-/// come back.
+/// subscribers' channels close after the grant. A send copies the item for those two, which have
+/// not left yet, delivers the original to the third, and the two copies come back: each closed
+/// channel refuses its push.
 fn two_copies_come_back() -> (Broadcast<Tracked>, Vec<Sub<Tracked>>, TrackedPermit) {
   let (broadcast, subs) = fanout::<Tracked>(&[1, 1, 1]);
   let permit = broadcast.try_reserve(Single).unwrap();
-  assert!(broadcast.unsubscribe(subs[0].id));
-  assert!(broadcast.unsubscribe(subs[1].id));
+  assert!(subs[0].rx.close());
+  assert!(subs[1].rx.close());
   (broadcast, subs, permit)
 }
 
@@ -1022,7 +1089,7 @@ fn a_commit_that_shuts_a_lane_wakes_its_waiters() {
 
 /// No subscriber. `try_reserve` and `reserve` are refused by name, and that reserve, polled
 /// once more, answers `Pending`. A permit whose subscribers have all been unsubscribed hands back
-/// the item it was given, the original and no copy. And the refusal is not final: after a
+/// the item it was given, the original, and makes no copy. And the refusal is not final: after a
 /// `subscribe`, a send lands.
 #[test]
 fn a_broadcast_with_no_subscriber_refuses_by_name() {
@@ -1053,8 +1120,11 @@ fn a_broadcast_with_no_subscriber_refuses_by_name() {
     panic!("none of the permit's subscribers is left");
   };
   assert_eq!(back.copy, 0, "the item handed back is the original");
-  let copies: Vec<usize> = book.dropped().iter().map(|dropped| dropped.copy).collect();
-  assert_eq!(copies, [1], "the one copy made was dropped");
+  assert_eq!(
+    book.clones.load(SeqCst),
+    0,
+    "no copy was made for a subscriber that had left"
+  );
   drop(back);
   assert_eq!(reading(&first), (0, 0, 1, 0));
   assert_eq!(reading(&second), (0, 0, 1, 0));
@@ -1095,6 +1165,10 @@ fn a_subscriber_that_joins_after_the_grant_is_not_reached() {
 
 /// A subscriber unsubscribed after the grant is passed over. A permit over A and B;
 /// `unsubscribe(B)`; the send. B holds nothing, and its unit is back.
+///
+/// Then the same, with B unsubscribed while the send's own `Clone` runs: after its prepare read
+/// the marks, so that the push's own read of B's mark is what passes B over. B holds nothing,
+/// and its unit is back.
 #[test]
 fn a_subscriber_unsubscribed_after_the_grant_is_passed_over() {
   let (broadcast, subs) = fanout::<u32>(&[1, 1]);
@@ -1117,6 +1191,53 @@ fn a_subscriber_unsubscribed_after_the_grant_is_passed_over() {
     None,
     "an `unsubscribe` is not a departure"
   );
+
+  let (broadcast, subs) = fanout::<Hooked>(&[1, 1]);
+  let permit = broadcast.try_reserve(Single).unwrap();
+  let left = StdArc::new(AtomicBool::new(false));
+  let item = {
+    let (broadcast, id, left) = (broadcast.clone(), subs[1].id, left.clone());
+    Hooked::new(7, move || left.store(broadcast.unsubscribe(id), SeqCst))
+  };
+  assert!(permit.send(item).is_ok());
+  assert!(left.load(SeqCst), "B was unsubscribed inside the send");
+  assert_eq!(take(&subs[0]).map(|item| item.value), Some(7));
+  assert_eq!(
+    reading(&subs[1]),
+    (0, 0, 1, 0),
+    "a subscriber that left while the send's `Clone` ran holds nothing, and its unit is back"
+  );
+}
+
+/// The hook of a [`Hooked`] item: run once, by the first `Clone` of any of its copies.
+type CloneHook = StdArc<StdMutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+/// An item whose first `Clone` runs a hook: the caller's code, inside a commit's prepare.
+struct Hooked {
+  value: u32,
+  hook: CloneHook,
+}
+
+impl Hooked {
+  fn new(value: u32, hook: impl FnOnce() + Send + 'static) -> Self {
+    Self {
+      value,
+      hook: StdArc::new(StdMutex::new(Some(Box::new(hook)))),
+    }
+  }
+}
+
+impl Clone for Hooked {
+  fn clone(&self) -> Self {
+    let hook = self.hook.lock().unwrap().take();
+    if let Some(hook) = hook {
+      hook();
+    }
+    Self {
+      value: self.value,
+      hook: self.hook.clone(),
+    }
+  }
 }
 
 /// The grant is the last read of the version. A and B, with B full. The reserve's waker,
