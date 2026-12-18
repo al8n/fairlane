@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index db8d287..7150f20 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1437,7 +1437,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+     cx: &mut Context<'_>,
+     handle: Option<&Broadcast<T, L, Y>>,
+   ) -> Poll<Result<(), NoSubscribers>> {
+-    let mut retries = Retries::new();
++    let mut retries = Retries::unbounded();
+     loop {
+       // The send begins here, or the set changed since its snapshot was taken.
+       match self.refresh(&mut retries, handle) {
