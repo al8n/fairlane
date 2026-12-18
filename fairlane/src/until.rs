@@ -14,14 +14,16 @@ use core::{
 };
 
 /// Where a door with a limit is: before its first poll, with what its try takes; waiting, in its
-/// door's own future, which joins nothing until it is polled; or answered, with nothing.
+/// door's own wait, which may hold what the door's try took, and joins no line until it is polled;
+/// or answered, with nothing.
 ///
 /// The wait is the door's own future, untouched, so a door with a limit reaches no line but
 /// through it and the `try_` door. Dropping it is the leave that every dropped wait runs.
 pub(crate) enum Stage<S, W> {
   /// Not polled yet.
   Start(S),
-  /// The door's own future, made by the first poll.
+  /// The door's own wait, made by the first poll's try: it may hold what that try took, and is in
+  /// no line until it is polled.
   Waiting(W),
   /// The door has answered: polled again, it answers `Pending`, and polls no limit.
   Answered,
@@ -76,9 +78,10 @@ pub(crate) trait Door {
   type Wait;
   type Output;
 
-  /// The `try_` door, once, at the first poll, with the stage at `Start`. It answers, and leaves
-  /// the stage `Answered`; or it puts the door's own wait in the stage, made and not yet polled,
-  /// and answers `None`. Where the try unwinds, the stage is as the door left it.
+  /// The door's try, once, at the first poll, with the stage at `Start`. It answers, and leaves the
+  /// stage `Answered`; or it puts the door's own wait in the stage, not yet polled, which may hold
+  /// what the try took, and answers `None`. Where the try unwinds, the stage is as the door left
+  /// it.
   fn try_once(&self, stage: &mut Stage<Self::Start, Self::Wait>) -> Option<Self::Output>;
 
   /// Polls the door's own wait.

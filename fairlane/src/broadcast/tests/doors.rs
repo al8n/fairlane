@@ -402,6 +402,250 @@ fn a_door_with_a_limit_gives_up_and_holds_nothing_awaited() {
   drop(send);
 }
 
+/// A reserve of a subscriber's own channel, which the law stands in that subscriber's line: a
+/// door's competitor for the unit that its first walk took there.
+#[cfg(not(loom))]
+struct Competitor {
+  reserve: StdArc<StdMutex<crate::sender::ReserveOwned<Job, Single, DefaultPolicy<Single>>>>,
+  probe: StdArc<Probe>,
+  waker: Waker,
+}
+
+#[cfg(not(loom))]
+impl Competitor {
+  /// Two subscribers of one unit each, in the fan-out's order, the first empty and the second
+  /// full; and a competitor at the first. A hook stands it in the first subscriber's line, once,
+  /// right after the next walk that joins no line takes that subscriber's unit.
+  fn behind_a_first_walk() -> (Broadcast<Job>, Vec<Sub<Job>>, Self) {
+    let (broadcast, subs) = fanout::<Job>(&[1, 1]);
+    subs[1].tx.try_send(Single, Job(0)).unwrap();
+    let (probe, waker) = Probe::new();
+    let reserve = StdArc::new(StdMutex::new(subs[0].tx.reserve_owned(Single)));
+    let (in_hook, hook_waker) = (reserve.clone(), waker.clone());
+    broadcast.after_a_take(move || {
+      assert!(
+        poll_with(&mut *in_hook.lock().unwrap(), &hook_waker).is_pending(),
+        "the competitor waits in the first subscriber's line"
+      );
+    });
+    (
+      broadcast,
+      subs,
+      Self {
+        reserve,
+        probe,
+        waker,
+      },
+    )
+  }
+
+  /// Whether the competitor still waits: polled once more, it is not granted.
+  fn waits(&self) -> bool {
+    poll_with(&mut *self.reserve.lock().unwrap(), &self.waker).is_pending()
+  }
+}
+
+/// What a door with a limit holds while it waits: polled twice, it is `Pending`, and each time its
+/// competitor at the first subscriber is not granted the unit there; once the door is dropped, that
+/// unit goes back, to the competitor.
+#[cfg(not(loom))]
+fn holds_its_first_walk<F: Future + Unpin>(door: &str, mut wait: F, competitor: &Competitor) {
+  let (_, waker) = Probe::new();
+  assert!(
+    poll_with(&mut wait, &waker).is_pending(),
+    "{door}: the door waits at the second subscriber"
+  );
+  assert!(
+    competitor.waits(),
+    "{door}: the door gave back what its first walk took before it waited"
+  );
+  assert!(poll_with(&mut wait, &waker).is_pending());
+  assert!(
+    competitor.waits(),
+    "{door}: the competitor was granted the unit while the door waited"
+  );
+  drop(wait);
+  assert!(
+    competitor.probe.take(),
+    "{door}: the door's unit went back, to the competitor"
+  );
+  assert!(!competitor.waits(), "{door}: the competitor holds the unit");
+}
+
+/// A door with a limit keeps what its first walk took, and waits there. Two subscribers of one
+/// unit each, the first empty and the second full. For `reserve_until`, `send_until` and
+/// `route_until`, each with a limit that never comes, the door's first walk takes the first
+/// subscriber's unit, a competitor of that subscriber's own channel joins its line behind the
+/// door, and the walk finds the second full. The door waits; the competitor is not granted the
+/// unit while it waits; once the door is dropped, the competitor is, and the door has left the
+/// second subscriber's line.
+#[cfg(not(loom))]
+#[test]
+fn a_door_with_a_limit_holds_what_its_first_walk_took_awaited() {
+  for door in ["reserve_until", "send_until", "route_until"] {
+    let (broadcast, subs, competitor) = Competitor::behind_a_first_walk();
+    let tally = Tally::default();
+    let never = Scripted::never(&tally);
+    match door {
+      "reserve_until" => {
+        holds_its_first_walk(door, broadcast.reserve_until(Single, never), &competitor);
+      }
+      "send_until" => {
+        holds_its_first_walk(
+          door,
+          broadcast.send_until(Single, Job(1), never),
+          &competitor,
+        );
+      }
+      _ => holds_its_first_walk(door, broadcast.route_until(Job(1), never), &competitor),
+    }
+    assert_eq!(
+      reading(&subs[1]).3,
+      0,
+      "{door}: the door left the second subscriber's line"
+    );
+  }
+}
+
+/// Runs a blocking door on a thread of its own, on the set of [`Competitor::behind_a_first_walk`].
+/// The law waits, under a bound, until the second subscriber's line holds one sender, and polls
+/// the competitor then; then a receive from the second subscriber frees the door. Every reading
+/// is made before the door's thread is joined, and asserted after it, so that a door that waits
+/// anywhere else is freed all the same. Answers what `run` answered.
+#[cfg(not(loom))]
+fn blocks_holding_its_first_walk<R: Send>(
+  door: &str,
+  subs: &[Sub<Job>],
+  competitor: &Competitor,
+  run: impl FnOnce() -> R + Send,
+) -> R {
+  std::thread::scope(|scope| {
+    let blocking = scope.spawn(run);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while reading(&subs[1]).3 == 0 && Instant::now() < deadline {
+      std::thread::sleep(Duration::from_millis(1));
+    }
+    let waited_there = reading(&subs[1]).3 == 1;
+    let competitor_waits = competitor.waits();
+    let freed = take(&subs[1]);
+    let answer = blocking.join().unwrap();
+    assert!(
+      competitor_waits,
+      "{door}: the door gave back what its first walk took before it waited"
+    );
+    assert!(
+      waited_there,
+      "{door}: the door waited at the second subscriber"
+    );
+    assert_eq!(
+      freed,
+      Some(Job(0)),
+      "{door}: the second subscriber was full"
+    );
+    answer
+  })
+}
+
+/// A blocking door keeps what its first walk took, and waits there: `reserve_blocking`,
+/// `send_blocking` and `route_blocking`, each on a thread, as `blocks_holding_its_first_walk` has
+/// it. Each is granted once the second subscriber has room.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_blocking_door_holds_what_its_first_walk_took() {
+  for door in ["reserve_blocking", "send_blocking", "route_blocking"] {
+    let (broadcast, subs, competitor) = Competitor::behind_a_first_walk();
+    let granted = blocks_holding_its_first_walk(door, &subs, &competitor, || match door {
+      "reserve_blocking" => broadcast.reserve_blocking(Single).map(drop).is_ok(),
+      "send_blocking" => broadcast.send_blocking(Single, Job(1)).is_ok(),
+      _ => broadcast.route_blocking(Job(1)).is_ok(),
+    });
+    assert!(granted, "{door}: the door was granted");
+  }
+}
+
+/// A timed reserve keeps what its first walk took, and waits there: the body that both timed
+/// reserves run, through `reserve_deadline_blocking` with a far deadline and
+/// `reserve_timeout_blocking` with a long timeout, each on a thread, as
+/// `blocks_holding_its_first_walk` has it.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_timed_reserve_holds_what_its_first_walk_took() {
+  let far = Duration::from_secs(3600);
+  for door in ["reserve_deadline_blocking", "reserve_timeout_blocking"] {
+    let (broadcast, subs, competitor) = Competitor::behind_a_first_walk();
+    let granted = blocks_holding_its_first_walk(door, &subs, &competitor, || match door {
+      "reserve_deadline_blocking" => broadcast
+        .reserve_deadline_blocking(Single, Instant::now() + far)
+        .map(drop)
+        .is_ok(),
+      _ => broadcast
+        .reserve_timeout_blocking(Single, far)
+        .map(drop)
+        .is_ok(),
+    });
+    assert!(granted, "{door}: the door was granted");
+  }
+}
+
+/// A timed send keeps what its first walk took, and waits there: the body that the timed sends
+/// and routes run, through `send_deadline_blocking` and `route_deadline_blocking`, each with a far
+/// deadline, on a thread, as `blocks_holding_its_first_walk` has it.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_timed_send_holds_what_its_first_walk_took() {
+  let far = Duration::from_secs(3600);
+  for door in ["send_deadline_blocking", "route_deadline_blocking"] {
+    let (broadcast, subs, competitor) = Competitor::behind_a_first_walk();
+    let sent = blocks_holding_its_first_walk(door, &subs, &competitor, || match door {
+      "send_deadline_blocking" => broadcast
+        .send_deadline_blocking(Single, Job(1), Instant::now() + far)
+        .is_ok(),
+      _ => broadcast
+        .route_deadline_blocking(Job(1), Instant::now() + far)
+        .is_ok(),
+    });
+    assert!(sent, "{door}: the door committed its item");
+  }
+}
+
+/// A limit that has come gives back what the door's first walk took, with the door's answer. A
+/// limit ready at the door's first look, on `reserve_until`; and a deadline that has passed, on a
+/// timed reserve and on a timed send. Each door looks once and answers `Timeout`, a send's with its
+/// item; and its competitor was woken by then, and is granted the unit.
+#[cfg(not(loom))]
+#[test]
+fn a_limit_that_has_come_gives_back_what_the_first_walk_took() {
+  for door in ["reserve_until", "reserve_parked", "send_parked"] {
+    let (broadcast, _subs, competitor) = Competitor::behind_a_first_walk();
+    let tally = Tally::default();
+    let come = Scripted::at(&tally, 1);
+    let timed_out = match door {
+      "reserve_until" => matches!(
+        poll_with(&mut broadcast.reserve_until(Single, come), Waker::noop()),
+        Poll::Ready(Err(ReserveTimeoutError::Timeout))
+      ),
+      "reserve_parked" => matches!(
+        broadcast.reserve_parked(Single, &come),
+        Err(ReserveTimeoutError::Timeout)
+      ),
+      _ => matches!(
+        broadcast.send_parked(Single, Job(1), &come),
+        Err(SendTimeoutError::Timeout(Job(1)))
+      ),
+    };
+    assert!(timed_out, "{door}: the door answers `Timeout`");
+    assert_eq!(tally.looks.get(), 1, "{door}: the door looked once");
+    assert!(
+      competitor.probe.take(),
+      "{door}: the unit its walk took went back, to the competitor"
+    );
+    assert!(!competitor.waits(), "{door}: the competitor holds the unit");
+  }
+}
+
 /// A door with a limit that has answered polls nothing more. A reserve that its wait answered,
 /// once a receive granted it, and a send that its try answered: each, polled once more, answers
 /// `Pending`, and its limit's looks stay as they were.
