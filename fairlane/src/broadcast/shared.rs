@@ -159,10 +159,11 @@ fn next_id() -> SubscriberId {
 /// part that leads the new walk, and gives the rest back.
 ///
 /// **A handle for each producer.** A send through a handle begins with the set that handle last
-/// saw, and takes the broadcast's lock only where the set has changed since, or where the handle
-/// has seen none yet. Producers that share one handle by reference meet on that handle's own small
-/// lock at the start of each send. So each producer should keep a clone of its own: a clone begins
-/// with what its source saw, and no two clones share a lock.
+/// saw: it takes the broadcast's lock to begin only where the set has changed since, or where the
+/// handle has seen none yet. A send that waits still takes that lock to wait, and at its grant.
+/// Producers that share one handle by reference meet on that handle's own small lock at the start
+/// of each send. So each producer should keep a clone of its own: a clone begins with what its
+/// source saw, and no two clones share a lock.
 ///
 /// **Holding while waiting.** While a send through a broadcast waits, it holds a unit of its lane
 /// in the subscribers before it. So a task on which any subscriber's progress depends, directly or
