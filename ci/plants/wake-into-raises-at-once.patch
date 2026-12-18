@@ -1,12 +1,12 @@
 diff --git a/fairlane/src/wake/mod.rs b/fairlane/src/wake/mod.rs
-index aeac574..ec0da10 100644
+index d9af63f..a15c2ab 100644
 --- a/fairlane/src/wake/mod.rs
 +++ b/fairlane/src/wake/mod.rs
-@@ -160,6 +160,7 @@ impl Staged {
+@@ -196,6 +196,7 @@ impl Staged {
      for waker in self.more.drain(..) {
        wakes.wake(Some(waker));
      }
 +    core::mem::replace(wakes, Wakes::new()).finish();
    }
  
-   /// Wakes every waker kept, each under its own catch, and raises the first panic again once all
+   /// Whether it keeps no waker.

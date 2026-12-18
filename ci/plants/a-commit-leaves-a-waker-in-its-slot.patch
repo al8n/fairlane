@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 12b1af7..3812e83 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1961,7 +1961,7 @@ impl<T, L: Lane, Y: Policy<L>> Owed<'_, T, L, Y> {
+       self.shared.dispatch(&mut wakes);
+     }
+     let index = self.index;
+-    each(self.list, &mut self.slots, |_, entry, slot| {
++    each(&self.list[..self.list.len().min(SLOTS_INLINE)], &mut self.slots, |_, entry, slot| {
+       wakes.wake(slot.waker.take());
+       let channel = entry.sender.shared();
+       if mem::take(&mut slot.more) {
