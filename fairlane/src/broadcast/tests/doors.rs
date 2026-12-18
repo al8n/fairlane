@@ -2570,3 +2570,75 @@ fn a_poll_with_no_retry_left_still_records_a_departure_it_found() {
   drop(door);
   every_closure_found_is_recorded("the poll", &broadcast, a.id, &joined);
 }
+
+/// A poll that yields keeps its place in line with its own waker in it: a grant that comes before
+/// the next poll wakes the waker of the poll that yielded, and no earlier one. A is full, and B and
+/// C, later in the order, have room. A reserve polled with a first waker, W1, waits in A's line. B
+/// unsubscribes. Polled with a second waker, W2, the reserve goes back for the set with its one
+/// retry, and keeps its place at A; a hook that runs right after that reconcile unsubscribes C, so
+/// the poll may go back no more, and yields, still in A's line. A receive from A then grants the
+/// place: W2 is woken, and W1 is not.
+///
+/// - Polled again, the reserve collects the grant: a permit, whose drop gives the unit back.
+/// - Dropped instead, the reserve gives back the unit granted to its place.
+///
+/// Either way, A has its one unit of room again, once, and nobody waits in its line.
+#[cfg(not(loom))]
+#[test]
+fn a_grant_after_a_poll_that_yields_wakes_that_polls_waker() {
+  for arm in ["collected", "cancelled"] {
+    let mut channels = by_address(3).into_iter();
+    let broadcast = Broadcast::<Job>::new();
+    let [a, b, c] = [(); 3].map(|()| subscribed(&broadcast, channels.next().unwrap()));
+    a.tx.try_send(Single, Job(0)).unwrap();
+    let mut reserve = broadcast.reserve(Single);
+    let (first, w1) = Probe::new();
+    let (second, w2) = Probe::new();
+    assert!(
+      poll_with(&mut reserve, &w1).is_pending(),
+      "{arm}: the reserve waits at A"
+    );
+    assert_eq!(reading(&a).3, 1, "{arm}: the reserve stands in A's line");
+    assert!(broadcast.unsubscribe(b.id), "B was a subscriber");
+    let (handle, c_id) = (broadcast.clone(), c.id);
+    broadcast.after_a_reconcile(move || assert!(handle.unsubscribe(c_id), "C was a subscriber"));
+    assert!(
+      poll_with(&mut reserve, &w2).is_pending(),
+      "{arm}: the poll that went back no more yields"
+    );
+    assert!(
+      second.take(),
+      "{arm}: the poll that yielded woke its own waker"
+    );
+    assert_eq!(
+      reading(&a).3,
+      1,
+      "{arm}: the reserve kept its place in A's line"
+    );
+    // W1 may have been woken by B's unsubscribe, before W2's poll: only what follows counts.
+    first.take();
+    assert_eq!(take(&a), Some(Job(0)), "{arm}: A held its item");
+    assert!(
+      second.take(),
+      "{arm}: the grant woke the waker of the poll that yielded"
+    );
+    assert!(
+      !first.take(),
+      "{arm}: the grant woke the waker of an earlier poll"
+    );
+    match arm {
+      "collected" => {
+        let Poll::Ready(Ok(permit)) = poll_with(&mut reserve, &w2) else {
+          panic!("{arm}: the reserve did not collect its grant");
+        };
+        drop(permit);
+      }
+      _ => drop(reserve),
+    }
+    assert_eq!(
+      reading(&a),
+      (0, 0, 1, 0),
+      "{arm}: A's unit is back, once, and nobody waits in its line"
+    );
+  }
+}

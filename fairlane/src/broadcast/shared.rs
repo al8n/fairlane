@@ -1222,14 +1222,6 @@ fn entries<T, L: Lane, Y: Policy<L>>(snapshot: &Option<List<T, L, Y>>) -> &[Entr
   list
 }
 
-/// A poll that may not go back for the present set: it wakes its own waker, with no lock held, and
-/// answers `Pending`. So its driver reads its deadline, or polls its limit, and only then polls
-/// again, with a budget of its own ([`Retries`]).
-fn yielded<R>(cx: &Context<'_>) -> Poll<R> {
-  cx.waker().wake_by_ref();
-  Poll::Pending
-}
-
 /// How a walk that joins no line takes a unit in a subscriber ([`Record::try_now`]): whether its
 /// take spins. How often the walk goes back for the present set is its send's [`Retries`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1476,7 +1468,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
       match self.refresh(&mut retries, handle) {
         Refresh::Current => {}
         Refresh::Taken => continue,
-        Refresh::Spent => return yielded(cx),
+        Refresh::Spent => return self.yielded(cx),
       }
       let list = entries(&self.snapshot);
       if list.is_empty() {
@@ -1526,7 +1518,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
           let goes_on = retries.may(Back::Departed);
           self.reconcile(true, handle);
           if !goes_on {
-            return yielded(cx);
+            return self.yielded(cx);
           }
         }
         Found::Waiting => {
@@ -1538,6 +1530,32 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
         }
       }
     }
+  }
+
+  /// A poll that may not go back for the present set. The place it keeps in a line, where it keeps
+  /// one, is given this poll's waker, and nothing else of it changes: a grant in it is not
+  /// collected, and it keeps its turn ([`Reserves::rewake`](crate::reserves::Reserves::rewake)).
+  /// So a grant that comes before the next poll wakes this poll's waker, and no earlier one. Then
+  /// the poll wakes its own waker, with no lock held, and answers `Pending`: its driver reads its
+  /// deadline, or polls its limit, before it polls again, with a budget of its own ([`Retries`]).
+  ///
+  /// The waker the place held, and a clone it did not store, are dropped after the line's lock,
+  /// before the wake. A drop that panics unwinds out of the poll, with the record whole: its place
+  /// holds this poll's waker.
+  fn yielded<R>(&self, cx: &Context<'_>) -> Poll<R> {
+    if matches!(self.wait, Wait::Waiting { .. })
+      && let Some(entry) = entries(&self.snapshot).get(self.held)
+    {
+      let mut spare = Spare::new();
+      entry
+        .sender
+        .shared()
+        .lane_at(self.index)
+        .rewake_reserve(&self.wait, cx.waker(), &mut spare);
+      drop(spare);
+    }
+    cx.waker().wake_by_ref();
+    Poll::Pending
   }
 
   /// The walk that joins no line. It is never in the list of waiting sends. Refused as `Full`, it

@@ -344,6 +344,41 @@ impl Reserves {
     polled
   }
 
+  /// The waker of the reserve at `wait` made `waker`, its most recent poll's, and nothing else of
+  /// it changed: a grant in its place is not collected, a place in line keeps its turn, and no
+  /// reentry is checked, since the reserve does not wait anew. Where its place stores a waker, in
+  /// line or with a wake owed in it, a clone of `waker` takes its place. Where a notice took the
+  /// place's waker out, nothing is stored: that notice's wake is on its way already.
+  ///
+  /// The clone is made with the lock let go, as [`again`](Self::again) makes it. The waker
+  /// replaced, and a clone that was not stored, go to `spare`, for the caller to drop once every
+  /// lock is let go. A reserve in no line returns at once.
+  pub(crate) fn rewake(&self, wait: &Wait, waker: &Waker, spare: &mut Spare) {
+    let Wait::Waiting { key, .. } = wait else {
+      return;
+    };
+    let mut fresh: Option<Waker> = None;
+    loop {
+      {
+        counters::hit(Event::ReserveLineLock);
+        let mut line = lock(&self.line);
+        if !line.stores_waker(key) || line.will_wake(key, waker) {
+          self.check(&line);
+          spare.keep(fresh);
+          return;
+        }
+        if let Some(new) = fresh.take() {
+          spare.keep(line.replace_waker(key, new));
+          self.check(&line);
+          return;
+        }
+        self.check(&line);
+      }
+      // The waker changed. Its clone is user code: it is made with the lock let go.
+      fresh = Some(waker.clone());
+    }
+  }
+
   /// A reserve in the line, polled again: its verdict, read from its own state, or its waker kept
   /// up to date. The collect.
   ///

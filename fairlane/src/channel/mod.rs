@@ -217,6 +217,15 @@ impl<T, S> LaneState<T, S> {
     self.reserves.leave(&self.grants, wait)
   }
 
+  /// The waker of the reserve at `wait`, where it waits in the lane's line, made `waker`: its most
+  /// recent poll's. A grant in its place is not collected, and its turn in line is kept. It runs no
+  /// waker: the one replaced, and a clone not stored, go to `spare`, for the caller to drop once
+  /// every lock is let go.
+  #[inline]
+  pub(crate) fn rewake_reserve(&self, wait: &Wait, waker: &Waker, spare: &mut Spare) {
+    self.reserves.rewake(wait, waker, spare);
+  }
+
   /// Wakes the reserves whose wakes are owed in the lane's line, a chunk at a time, each chunk
   /// after the line's lock: what a pass that granted more than one reserve left for its caller. It
   /// is the delivery of a call that did not seal the lane's room, and it stops at the seal: from
