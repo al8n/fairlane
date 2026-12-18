@@ -15,7 +15,7 @@
 //! Under loom a cell wraps loom's atomic, as every atomic of the crate does there. loom's `new` is
 //! no `const fn`, so a cell's is none either.
 
-use super::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use super::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 
 /// A `usize` whose every access is `SeqCst`.
 pub(crate) struct SeqUsize(AtomicUsize);
@@ -44,6 +44,26 @@ impl SeqUsize {
   #[inline]
   pub(crate) fn sub(&self, fewer: usize) {
     self.0.fetch_sub(fewer, SeqCst);
+  }
+}
+
+/// A `u64` whose every access is `SeqCst`.
+pub(crate) struct SeqU64(AtomicU64);
+
+impl SeqU64 {
+  #[inline]
+  pub(crate) fn new(value: u64) -> Self {
+    Self(AtomicU64::new(value))
+  }
+
+  #[inline]
+  pub(crate) fn load(&self) -> u64 {
+    self.0.load(SeqCst)
+  }
+
+  #[inline]
+  pub(crate) fn add(&self, more: u64) {
+    self.0.fetch_add(more, SeqCst);
   }
 }
 

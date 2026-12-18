@@ -27,16 +27,23 @@
 //! - **Nothing between a withdrawal and its install can unwind.** A hold that let the lock go with
 //!   zero in the version would send every send back for the present set for ever. A departure's
 //!   push never grows the queue: every subscriber's room there was made when it joined
-//!   ([`Hold::admit`]). The list without those that left is built in room the size of the present
-//!   one, so no size that it asks for can overflow. An allocation that fails aborts the process:
-//!   it does not unwind. The hold's drop is a second barrier behind that argument, not a reason to
-//!   let a step that can unwind in.
+//!   ([`Hold::admit`]), whatever the departures' setting read then. A trim only pops. The list
+//!   without those that left is built in room the size of the present one, so no size that it
+//!   asks for can overflow. An allocation that fails aborts the process: it does not unwind. The
+//!   hold's drop is a second barrier behind that argument, not a reason to let a step that can
+//!   unwind in.
+//! - **A departure is counted before its mark can be read,** recorded or missed, and so is each
+//!   name that a trim drops before it leaves the count of those that can be taken. A call that
+//!   follows a commit's answer, which read the mark with no lock, then finds the departure in one
+//!   of the two counts; and `take_departed`'s `None`, decided by the count of those that can be
+//!   taken with no lock, is never read beside a name that is neither kept nor counted missed.
 //!
-//! What is private here: the lock and what it guards, the version's word, the count of the
-//! departures that can be taken, a mark's flag with its one store and its maker, a hold's fields,
-//! [`withdraw`], [`mark`] and [`built`]. Each of those has no `pub`, and this module has no child,
-//! so no other code can reach them. Each word is a cell whose every access is `SeqCst`
-//! (`sync::seq`), so no access here is weaker either.
+//! What is private here: the lock and what it guards, the version's word, the departures' setting,
+//! the count of the departures that can be taken and the count of those dropped untaken, a mark's
+//! flag with its one store and its maker, a hold's fields, [`withdraw`], [`mark`], [`trim`] and
+//! [`built`]. Each of those has no `pub`, and this module has no child, so no other code can reach
+//! them. Each word is a cell whose every access is `SeqCst` (`sync::seq`), so no access here is
+//! weaker either.
 
 use core::{
   mem,
@@ -52,7 +59,7 @@ use crate::{
   sender::Sender,
   sync::{
     self, Arc, Mutex, MutexGuard, lock,
-    seq::{SeqBool, SeqUsize},
+    seq::{SeqBool, SeqU64, SeqUsize},
   },
   waiters::Waiters,
   wake::Wakes,
@@ -88,7 +95,8 @@ struct Subscribers<T, L: Lane, Y: Policy<L>> {
   /// The present subscribers, in the order of their channels' addresses.
   list: List<T, L, Y>,
   /// The subscribers that left because their channel was found closed, oldest first, until
-  /// `take_departed` takes them.
+  /// `take_departed` takes them or a trim drops them: no more than the setting keeps, at the end of
+  /// a departure's hold and of a take's.
   departed: VecDeque<SubscriberId>,
   /// The sends that sleep in a subscriber's line: their wakers, and nothing else. A change of the
   /// set notifies every one of them.
@@ -103,13 +111,22 @@ pub(super) struct Set<T, L: Lane, Y: Policy<L>> {
   /// the lock to its install. Stored by a hold alone, and read without the lock.
   version: SeqUsize,
   /// The departures nobody has taken yet: `take_departed`'s first read, which answers `None` where
-  /// it reads none. Raised in the hold that records a departure, before its mark, and lowered in
-  /// the hold that takes one.
+  /// it reads none. Raised in the hold that records a departure, before its mark; lowered in the
+  /// hold that takes one, and for each name a trim drops, after that name was counted missed.
   recorded: SeqUsize,
+  /// The departures' setting, as one word: zero keeps none, `usize::MAX` keeps every one, and any
+  /// other value is the most names kept. Stored with no lock, by `set_departures` alone; read once
+  /// by each departure and each take, which act on what they read, and by `departures`.
+  departures: SeqUsize,
+  /// The names dropped untaken: one for a departure under the setting that keeps none, and one for
+  /// each name a trim drops. Raised in a hold, before that departure's mark, or before that name
+  /// leaves `recorded`. Read with no lock, by `missed_departures`.
+  missed: SeqU64,
 }
 
 impl<T, L: Lane, Y: Policy<L>> Set<T, L, Y> {
-  pub(super) fn new() -> Self {
+  /// A set with no subscriber, under the setting whose word is `departures`.
+  pub(super) fn new(departures: usize) -> Self {
     let list: List<T, L, Y> = sync::arc_slice(Vec::new());
     let version = SeqUsize::new(version_of(&list));
     Self {
@@ -120,6 +137,8 @@ impl<T, L: Lane, Y: Policy<L>> Set<T, L, Y> {
       }),
       version,
       recorded: SeqUsize::new(0),
+      departures: SeqUsize::new(departures),
+      missed: SeqU64::new(0),
     }
   }
 
@@ -133,6 +152,25 @@ impl<T, L: Lane, Y: Policy<L>> Set<T, L, Y> {
   #[inline]
   pub(super) fn recorded(&self) -> usize {
     self.recorded.load()
+  }
+
+  /// The departures' setting, read with no lock: its word, as `set_departures` last stored it.
+  #[inline]
+  pub(super) fn departures(&self) -> usize {
+    self.departures.load()
+  }
+
+  /// The setting's one store, with no lock: it trims nothing. A departure or a take that has read
+  /// the setting already acts on what it read; the next acts on this.
+  #[inline]
+  pub(super) fn set_departures(&self, departures: usize) {
+    self.departures.store(departures);
+  }
+
+  /// The names dropped untaken so far, read with no lock.
+  #[inline]
+  pub(super) fn missed(&self) -> u64 {
+    self.missed.load()
   }
 
   /// Whether the fan-out's lock is free at this instant: a lock that a panic poisoned, and that
@@ -229,10 +267,25 @@ fn built<T, L: Lane, Y: Policy<L>>(
   sync::arc_slice(next)
 }
 
+/// Drops the oldest names in `departed` beyond `bound`, each counted missed before it leaves the
+/// count of those that can be taken. So that count reads one too many for an instant, which sends
+/// a take to the lock, where the queue decides; it never reads too few beside a name that is
+/// neither kept nor counted. A trim only pops: it grows nothing, and cannot unwind.
+fn trim<T, L: Lane, Y: Policy<L>>(
+  set: &Set<T, L, Y>,
+  departed: &mut VecDeque<SubscriberId>,
+  bound: usize,
+) {
+  while departed.len() > bound && departed.pop_front().is_some() {
+    set.missed.add(1);
+    set.recorded.sub(1);
+  }
+}
+
 /// Makes room in the departures for one more subscriber's departure, beside the room of every
 /// subscriber in the list and of every departure not taken yet. False where it cannot be made, and
 /// then nothing is changed. A join makes it before it adds its subscriber, whatever the departures'
-/// setting reads.
+/// setting reads: the setting can change, with no lock, before that subscriber leaves.
 ///
 /// So the queue always has room for the departure of each subscriber in the list: a departure
 /// moves one from the list to the queue, and a leave or a take only frees room. A hold that has
@@ -301,17 +354,21 @@ impl<T, L: Lane, Y: Policy<L>> Hold<'_, T, L, Y> {
     true
   }
 
-  /// The departure of the subscriber `id` of this hold's own list, found closed by a send: the
-  /// version withdrawn; the id queued, in the room its join made, and counted; and the mark last,
-  /// so that the departure is counted before its mark can be read. False, with nothing changed,
-  /// where the list holds no such subscriber that has not left: it has left already, as many sends
-  /// may find one dead subscriber, or `id` is no subscriber of this broadcast. The list without it
-  /// is installed at the hold's end.
+  /// The departure of the subscriber `id` of this hold's own list, found closed by a send, in this
+  /// order: the version withdrawn; the setting read, once; the departure counted, the id queued in
+  /// the room its join made and counted as one that can be taken, or, under the setting that keeps
+  /// none, counted missed; the names beyond the setting trimmed, under every setting; and the mark
+  /// last, after every count of this departure. False, with nothing changed, where the list holds
+  /// no such subscriber that has not left: it has left already, as many sends may find one dead
+  /// subscriber, or `id` is no subscriber of this broadcast. The list without it is installed at
+  /// the hold's end.
   ///
-  /// `SeqCst`, as every step of the count, which answers `take_departed`'s `None`: a send reads the
-  /// mark beside its push with no lock, so a send that passes this subscriber over reads a mark
-  /// that `S` places after the count's rise, and the call that follows its answer reads the
-  /// departure counted.
+  /// `SeqCst`, as every step of both counts: a send reads the mark beside its push with no lock, so
+  /// a send that passes this subscriber over reads a mark that `S` places after this departure's
+  /// count, and the call that follows its answer reads the departure counted, as one that can be
+  /// taken, or as missed. The trim follows the count under every setting, the one that keeps none
+  /// among them: so names that an earlier, larger setting kept are dropped at the next departure,
+  /// and counted there.
   pub(super) fn depart(&mut self, id: SubscriberId) -> bool {
     let Self {
       subscribers,
@@ -328,14 +385,20 @@ impl<T, L: Lane, Y: Policy<L>> Hold<'_, T, L, Y> {
       return false;
     };
     withdraw(&shared.set, withdrawn);
-    #[cfg(all(test, not(loom)))]
-    if departed.len() == departed.capacity() {
-      shared
-        .grown_withdrawn
-        .fetch_add(1, crate::sync::Ordering::SeqCst);
+    let bound = shared.set.departures.load();
+    if bound == 0 {
+      shared.set.missed.add(1);
+    } else {
+      #[cfg(all(test, not(loom)))]
+      if departed.len() == departed.capacity() {
+        shared
+          .grown_withdrawn
+          .fetch_add(1, crate::sync::Ordering::SeqCst);
+      }
+      departed.push_back(id);
+      shared.set.recorded.add(1);
     }
-    departed.push_back(id);
-    shared.set.recorded.add(1);
+    trim(&shared.set, departed, bound);
     mark(&shared.set, withdrawn, entry);
     true
   }
@@ -393,16 +456,27 @@ impl<T, L: Lane, Y: Policy<L>> Hold<'_, T, L, Y> {
     old
   }
 
-  /// A take: the oldest departure that nobody has taken, and the count lowered for it.
+  /// A take: the setting read, once, and the names beyond it trimmed, as a departure trims them;
+  /// then the oldest departure left, and the count lowered for it. So a smaller setting acts at
+  /// the next take, where no departure came first.
   pub(super) fn take(&mut self) -> Option<SubscriberId> {
     let Self {
       subscribers,
       shared,
       ..
     } = self;
-    let id = subscribers.as_deref_mut()?.departed.pop_front()?;
+    let departed = &mut subscribers.as_deref_mut()?.departed;
+    trim(&shared.set, departed, shared.set.departures.load());
+    let id = departed.pop_front()?;
     shared.set.recorded.sub(1);
     Some(id)
+  }
+
+  /// The names the departures' queue holds, and its room for names: for the laws.
+  #[cfg(all(test, not(loom)))]
+  pub(super) fn departed(&self) -> (usize, usize) {
+    let departed = &self.guard().departed;
+    (departed.len(), departed.capacity())
   }
 
   /// The end of a hold: a list installed where zero stands in the version; then the lock let go;

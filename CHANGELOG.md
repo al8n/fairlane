@@ -40,6 +40,11 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   by reference meet there, so each should keep a clone. A send that is just beginning can hold, for
   an instant, a set that an `unsubscribe` or a departure has replaced: it takes no room in the
   subscriber that left, and delivers nothing to it.
+- A broadcast keeps the departures that nobody has taken as the caller sets them: `Departures`,
+  with `All`, `Latest(n)` and `Discard`, and `Broadcast::with_departures`, `set_departures`,
+  `departures` and `missed_departures`. `Broadcast::new()` keeps the latest 1024 departures that
+  nobody has taken, where 0.1 kept every one: a departure past them drops the oldest, and counts
+  it in `missed_departures`.
 - A send through a broadcast's handle to more than five subscribers leaves the slots of the
   subscribers beyond the fifth in that handle, for its next send, where 0.1 allocated them at each
   send; and it keeps the wakers it takes out in those slots, where 0.1 allocated above eight. So a

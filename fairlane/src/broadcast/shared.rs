@@ -50,6 +50,7 @@ use core::{
   fmt,
   future::Future,
   mem,
+  num::NonZeroUsize,
   ops::Deref,
   pin::Pin,
   task::{Context, Poll, Waker},
@@ -88,6 +89,45 @@ const WITHDRAWN: usize = 0;
 /// share one: the id of a subscriber that has left, or of another broadcast, names nobody.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubscriberId(u64);
+
+/// What a [`Broadcast`] keeps of the departures that nobody has taken yet: the ids of the
+/// subscribers that left because a send found their channel closed, which
+/// [`take_departed`](Broadcast::take_departed) takes, oldest first. [`Broadcast::new`] keeps the
+/// latest 1024; [`with_departures`](Broadcast::with_departures) and
+/// [`set_departures`](Broadcast::set_departures) choose. Every name dropped untaken is counted, and
+/// [`missed_departures`](Broadcast::missed_departures) reads that count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Departures {
+  /// Every departure is kept until it is taken. Nothing is dropped, and nothing bounds the queue.
+  All,
+  /// The latest `n` departures that nobody has taken. Where one more comes, the oldest is dropped,
+  /// and counted.
+  Latest(NonZeroUsize),
+  /// None is kept. Each departure is counted, and `take_departed` answers `None`.
+  Discard,
+}
+
+/// The departures a new broadcast keeps: the latest 1024.
+const LATEST: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+
+/// The setting's one word: zero keeps none, `usize::MAX` keeps every one, and any other value is
+/// the most names kept. So `Latest(usize::MAX)` is the word of `All`.
+fn departures_word(departures: Departures) -> usize {
+  match departures {
+    Departures::All => usize::MAX,
+    Departures::Latest(bound) => bound.get(),
+    Departures::Discard => 0,
+  }
+}
+
+/// The setting a word stands for.
+fn departures_of(word: usize) -> Departures {
+  match NonZeroUsize::new(word) {
+    None => Departures::Discard,
+    Some(_) if word == usize::MAX => Departures::All,
+    Some(bound) => Departures::Latest(bound),
+  }
+}
 
 /// Takes the next id of `counter`, or none where the counter is spent. A spent counter stays
 /// spent: it never wraps onto an id that it gave before.
@@ -145,6 +185,22 @@ fn next_id() -> SubscriberId {
 /// polled promptly, or dropped. Behind a broadcast a breach costs more than one channel. A
 /// subscriber whose woken receive is left unpolled fills, and a full subscriber makes every
 /// producer of the broadcast wait.
+///
+/// # Departures
+///
+/// A subscriber whose channel a send finds closed leaves, and its id is kept for
+/// [`take_departed`](Self::take_departed) as the broadcast's [`Departures`] setting says. A new
+/// broadcast keeps the latest 1024 that nobody has taken. Under `Latest(n)` the queue holds `n`
+/// names at most at the end of each departure and of each take, and each name dropped untaken is
+/// counted ([`missed_departures`](Self::missed_departures)); under `All` it grows with every
+/// departure that nobody takes, by the caller's choice; under `Discard` it holds none. A
+/// [`set_departures`](Self::set_departures) trims nothing by itself: the next departure or take
+/// does.
+///
+/// The queue's room is never given back. Each join makes room for its own subscriber's departure,
+/// whatever the setting reads, and a smaller setting drops names and keeps their room. So the room
+/// follows the most names and subscribers the broadcast has held at once, and a period under `All`
+/// leaves its room behind.
 ///
 /// # Sending
 ///
@@ -400,9 +456,9 @@ pub(super) fn kept<E>(
 }
 
 impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
-  fn new() -> Self {
+  fn new(departures: Departures) -> Self {
     Self {
-      set: Set::new(),
+      set: Set::new(departures_word(departures)),
       #[cfg(all(test, not(loom)))]
       reconciles: AtomicUsize::new(0),
       #[cfg(all(test, not(loom)))]
@@ -455,14 +511,54 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
 }
 
 impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
-  /// A broadcast with no subscriber yet.
+  /// A broadcast with no subscriber yet. It keeps the latest 1024 departures that nobody has
+  /// taken ([`Departures::Latest`]).
   #[inline]
   pub fn new() -> Self {
+    Self::with_departures(Departures::Latest(LATEST))
+  }
+
+  /// A broadcast with no subscriber yet, which keeps the departures that nobody has taken as
+  /// `departures` says.
+  pub fn with_departures(departures: Departures) -> Self {
     Self {
-      shared: Arc::new(Shared::new()),
+      shared: Arc::new(Shared::new(departures)),
       seen: Mutex::new(None),
       spare: Mutex::new(Vec::new()),
     }
+  }
+
+  /// Sets what the broadcast keeps of the departures that nobody has taken: one store, with no
+  /// lock. `Latest(n)` with `n` at `usize::MAX` is `All`, and [`departures`](Self::departures)
+  /// reads it back so.
+  ///
+  /// The store trims nothing. A smaller setting drops the oldest names beyond it at the next
+  /// departure or the next [`take_departed`](Self::take_departed), whichever comes first, and
+  /// counts each there ([`missed_departures`](Self::missed_departures)).
+  /// A departure or a take that is under way, on another thread, acts on the setting it read
+  /// before this store: so a caller can read the new setting, and then see the count of missed
+  /// names rise by the old one's rule.
+  #[inline]
+  pub fn set_departures(&self, departures: Departures) {
+    self.shared.set.set_departures(departures_word(departures));
+  }
+
+  /// What the broadcast keeps of the departures that nobody has taken: the setting, as the last
+  /// [`set_departures`](Self::set_departures) stored it, read with no lock. It reads the setting,
+  /// and not what the departures' queue holds: names above a smaller setting stay there until the
+  /// next departure or take.
+  #[inline]
+  pub fn departures(&self) -> Departures {
+    departures_of(self.shared.set.departures())
+  }
+
+  /// The departures dropped untaken so far: each one under [`Departures::Discard`], and each name
+  /// that a bound dropped, oldest first. One load, with no lock. A name is counted here before it
+  /// leaves what [`take_departed`](Self::take_departed) can answer: a `None` from it is followed
+  /// by a count that holds every name dropped by then.
+  #[inline]
+  pub fn missed_departures(&self) -> u64 {
+    self.shared.set.missed()
   }
 
   /// The list this handle last saw, pinned, where it is still alive: the weak pointer, upgraded
@@ -545,9 +641,10 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// - Where the broadcast cannot make room to record this subscriber's departure, beside the
   ///   room of every subscriber and of every departure not taken yet with
   ///   [`take_departed`](Self::take_departed): its queue's size would overflow, or the memory is
-  ///   not there. Nothing of the broadcast is changed. The panic is raised once the lock is let go,
-  ///   and the sender given is let go first: where it was the last sender of its channel, that
-  ///   channel is closed.
+  ///   not there. The room is made whatever [`departures`](Self::departures) reads, since the
+  ///   setting can change before this subscriber leaves. Nothing of the broadcast is changed. The
+  ///   panic is raised once the lock is let go, and the sender given is let go first: where it was
+  ///   the last sender of its channel, that channel is closed.
   /// - A send that waits is woken right after the lock of the change that takes its waker from
   ///   the list of waiting sends: this call, or a change that overlaps it on another thread.
   ///   Changes coalesce until the send registers again: a send that waits is woken at least once
@@ -674,9 +771,15 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     self.shared.hold().list().len()
   }
 
-  /// Takes the oldest departure that nobody has taken yet: the id of a subscriber that left
+  /// Takes the oldest departure that the broadcast still keeps: the id of a subscriber that left
   /// because a send found its channel closed. `None` where there is none, which one load tells,
   /// with no lock: calling it after every send costs that load.
+  ///
+  /// What is kept is the setting's ([`Departures`]). Under `Latest(n)`, a departure past the `n`
+  /// latest untaken drops the oldest, and counts it in
+  /// [`missed_departures`](Self::missed_departures); a take that finds names above a smaller
+  /// setting drops them first, and counts them, before it answers. Under `Discard` none is kept,
+  /// each departure is counted, and this answers `None`.
   ///
   /// The subscriber has left by then, as after an [`unsubscribe`](Self::unsubscribe): a departure
   /// takes it out of the present set. A send that began before the departure, and is not granted
@@ -809,6 +912,12 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// nobody holds, reads free.
   pub(crate) fn lock_is_free(&self) -> bool {
     self.shared.set.is_free()
+  }
+
+  /// The names the departures' queue holds, and its room for names.
+  #[cfg(not(loom))]
+  pub(crate) fn departures_held(&self) -> (usize, usize) {
+    self.shared.hold().departed()
   }
 
   /// Whether this handle's own lock is free at this instant: a lock that a panic poisoned, and that
