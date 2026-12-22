@@ -237,3 +237,6 @@ a-refused-walk-gives-back-before-its-door-waits.patch broadcast::tests::doors::a
 a-refused-walk-gives-back-before-its-door-waits.patch broadcast::tests::doors::a_blocking_door_holds_what_its_first_walk_took
 a-refused-walk-gives-back-before-its-door-waits.patch broadcast::tests::doors::a_timed_reserve_holds_what_its_first_walk_took
 a-refused-walk-gives-back-before-its-door-waits.patch broadcast::tests::doors::a_timed_send_holds_what_its_first_walk_took
+a-broadcasts-blocking-door-takes-once.patch broadcast::tests::doors::a_blocking_door_of_a_broadcast_spins_behind_a_line_before_it_joins
+a-broadcasts-blocking-door-takes-once.patch broadcast::tests::doors::a_blocking_door_of_a_broadcast_waits_out_its_bound_at_a_full_subscriber
+a-broadcasts-timed-door-spins-before-its-deadline.patch broadcast::tests::doors::a_timed_door_of_a_broadcast_whose_deadline_has_passed_does_not_spin

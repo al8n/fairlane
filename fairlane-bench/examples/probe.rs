@@ -467,6 +467,35 @@ fn fan_out(items: u64, subscribers: usize, producers: u64) {
   });
 }
 
+/// A fan-out to four channels, fed by `producers` threads, the first of whose receivers does `work`
+/// for each item it takes: a producer waits at that subscriber while it holds room in the others.
+fn fan_out_slow_subscriber(items: u64, producers: u64) {
+  let broadcast = fairlane::Broadcast::<u64>::new();
+  thread::scope(|scope| {
+    for subscriber in 0..4 {
+      let (tx, rx) = fairlane::bounded::<u64>(capacity()).unwrap();
+      broadcast.subscribe(tx).unwrap();
+      scope.spawn(move || {
+        while let Ok(received) = rx.recv_blocking() {
+          black_box(received.into_item());
+          if subscriber == 0 {
+            work();
+          }
+        }
+      });
+    }
+    for _ in 0..producers {
+      let broadcast = broadcast.clone();
+      scope.spawn(move || {
+        for _ in 0..items / producers {
+          broadcast.send_blocking(Single, 0).unwrap();
+        }
+      });
+    }
+    drop(broadcast);
+  });
+}
+
 /// The smoke check: the takes and the pops of `s1 1:1` are each at least the items it sent, so
 /// that a hook lost in a later edit turns the job red. Returns whether it holds.
 fn check_hooks(outcome: &Outcome) -> bool {
@@ -572,6 +601,13 @@ fn main() {
     if want(name) {
       measure(name, items, plan.reps(2), false, &|| {
         fan_out(items, subscribers, producers);
+      });
+    }
+  }
+  for (name, producers) in [("fan slow 1:4", 1), ("fan slow 4:4", 4)] {
+    if want(name) {
+      measure(name, items, plan.reps(2), false, &|| {
+        fan_out_slow_subscriber(items, producers);
       });
     }
   }
