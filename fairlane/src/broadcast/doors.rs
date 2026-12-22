@@ -209,8 +209,10 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
 
   /// [`reserve_blocking`](Self::reserve_blocking), giving up at `deadline`: as
   /// [`reserve_timeout_blocking`](Self::reserve_timeout_blocking), with the instant given. A
-  /// deadline that has passed already makes it [`try_reserve`](Self::try_reserve), answering
-  /// `Timeout` where that answers `Full`, with no spin.
+  /// deadline that has passed already leaves it its first walk alone, with no spin and no wait: it
+  /// answers `Timeout` where a subscriber has no room. Where the subscribers change under that
+  /// walk, it starts over once at most, and answers `Timeout` at the next change, where
+  /// [`try_reserve`](Self::try_reserve) would start over again.
   ///
   /// Where other reserves are in line at a subscriber, or where that subscriber's lane is nearly
   /// full, its walk may spin there for a few microseconds before it parks, where its deadline has
@@ -602,8 +604,10 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
 
   /// [`send_blocking`](Self::send_blocking), giving up at `deadline`: as
   /// [`send_timeout_blocking`](Self::send_timeout_blocking), with the instant given. A deadline
-  /// that has passed already makes it [`try_send`](Self::try_send), answering `Timeout` where that
-  /// answers `Full`, with no spin. With time left, it may spin before it parks, as
+  /// that has passed already leaves it its first walk alone, as it leaves
+  /// [`reserve_deadline_blocking`](Self::reserve_deadline_blocking): it answers `Timeout` where a
+  /// subscriber has no room, or where the subscribers change under that walk more than once. With
+  /// time left, it may spin before it parks, as
   /// [`send_timeout_blocking`](Self::send_timeout_blocking) does:
   ///
   /// ```
