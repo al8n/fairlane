@@ -233,3 +233,7 @@ a-commit-copies-for-a-subscriber-that-left.patch broadcast::tests::a_commit_copi
 a-hold-that-unwinds-leaves-the-version-withdrawn.patch broadcast::tests::a_hold_that_unwinds_withdrawn_installs_a_list
 an-install-leaves-its-hold-withdrawn.patch broadcast::tests::paused::a_mark_after_an_install_withdraws_the_version_again
 a-refused-join-lets-its-sender-go-under-the-lock.patch broadcast::tests::a_join_with_no_room_for_its_departure_changes_nothing
+a-refused-walk-gives-back-before-its-door-waits.patch broadcast::tests::doors::a_door_with_a_limit_holds_what_its_first_walk_took_awaited
+a-refused-walk-gives-back-before-its-door-waits.patch broadcast::tests::doors::a_blocking_door_holds_what_its_first_walk_took
+a-refused-walk-gives-back-before-its-door-waits.patch broadcast::tests::doors::a_timed_reserve_holds_what_its_first_walk_took
+a-refused-walk-gives-back-before-its-door-waits.patch broadcast::tests::doors::a_timed_send_holds_what_its_first_walk_took

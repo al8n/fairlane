@@ -513,13 +513,14 @@ fn mf8_a_reserve_that_never_waits_answers_full_of_no_channel_that_left() {
   });
 }
 
-/// `mf2`'s race, through `send_blocking`: the door that reserves and commits in one call, trying
-/// first and waiting only where the try finds no room. A and B of capacity 1; the later one in the
-/// order is full. S sends 7; D drops the full subscriber's last receiver, which closes its channel.
-/// Wherever the close lands, before the try, between the try and the wait, or during the wait, the
-/// send answers `Ok`: the dead subscriber leaves, and never holds the producer. The other holds 7;
-/// the departure is named once; the survivor's unit is its item's room; and the list of waiting
-/// sends is empty.
+/// `mf2`'s race, through `send_blocking`: the door that reserves and commits in one call. Its
+/// first walk joins no line, and where a subscriber has no room, the door keeps what the walk took
+/// and waits there, on the same record. A and B of capacity 1; the later one in the order is full.
+/// S sends 7; D drops the full subscriber's last receiver, which closes its channel. Wherever the
+/// close lands, before the walk, between the walk and the wait, where the record holds the earlier
+/// subscriber's unit and is in no line, or during the wait, the send answers `Ok`: the dead
+/// subscriber leaves, and never holds the producer. The other holds 7; the departure is named
+/// once; the survivor's unit is its item's room; and the list of waiting sends is empty.
 ///
 /// S parks while it waits: D always closes the channel S waits in, and that close wakes it.
 #[test]

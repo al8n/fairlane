@@ -30,6 +30,9 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - A broadcast's commit makes a copy of its item, and reads a `stamp`, only for the subscribers
   that have not left by the time it begins, where 0.1 copied the item for every subscriber but the
   last, and read every subscriber's stamp.
+- A broadcast's blocking doors, its doors with a limit and its timed doors keep the room their
+  first walk took where a subscriber has none, and wait there, as `reserve` does. 0.1 tried once,
+  gave that room back, and took it again in its wait.
 
 ## 0.1.1 (2026-12-04)
 

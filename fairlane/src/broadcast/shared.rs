@@ -264,9 +264,9 @@ struct Shared<T, L: Lane, Y: Policy<L>> {
   /// subscriber's departure.
   #[cfg(all(test, not(loom)))]
   no_room: AtomicBool,
-  /// Set by a law to run once, in the walk of a reserve that never waits, right after it takes a
-  /// unit in a subscriber, with no lock held: how a law stands a reserve of that subscriber's own
-  /// channel in its line while the walk holds the unit
+  /// Set by a law to run once, in a walk that joins no line, right after it takes a unit in a
+  /// subscriber, with no lock held: how a law stands a reserve of that subscriber's own channel in
+  /// its line while the walk holds the unit
   /// ([`run_after_a_take`](Self::run_after_a_take)).
   #[cfg(all(test, not(loom)))]
   after_a_take: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -836,9 +836,9 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     self.shared.no_room.store(refused, Ordering::SeqCst);
   }
 
-  /// Sets `hook` to run once, in this broadcast's next walk of a reserve that never waits, right
-  /// after that walk takes a unit in a subscriber, with no lock held.
-  #[cfg(all(not(loom), feature = "futures-sink"))]
+  /// Sets `hook` to run once, in this broadcast's next walk that joins no line, right after that
+  /// walk takes a unit in a subscriber, with no lock held.
+  #[cfg(not(loom))]
   pub(crate) fn after_a_take(&self, hook: impl FnOnce() + Send + 'static) {
     *lock(&self.shared.after_a_take) = Some(Box::new(hook));
   }
@@ -1004,8 +1004,18 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
     }
   }
 
-  /// The walk of a reserve that never waits. It is never in the list of waiting sends. Refused,
-  /// it leaves what it took in the record, whose drop gives it back.
+  /// The walk that joins no line. It is never in the list of waiting sends. Refused as `Full`, it
+  /// leaves what it took in the record, one unit in each subscriber before the one that refused.
+  ///
+  /// A send makes one of three walks, and each says what it does where a subscriber is full:
+  ///
+  /// - **A try,** the walk of a door that never waits: its record is dropped with its answer, and
+  ///   its drop gives back what the walk took.
+  /// - **A door's first walk,** a blocking door's, or a door's with a limit or a deadline: this walk
+  ///   too, and the door keeps the record as its wait, holding what the walk took, and waits at the
+  ///   subscriber that refused it ([`Reserve::try_now`]).
+  /// - **A wait's own walk** ([`poll`](Self::poll)): it holds what it took, and joins the line of
+  ///   the subscriber that refused it.
   ///
   /// **`Full` is answered only of a channel that was a subscriber when it was read full.** The
   /// lane is read after the version, with no lock: a channel can leave the set in between, and
@@ -1572,6 +1582,27 @@ pub struct Reserve<'a, T, L: Lane, Y: Policy<L>> {
 
 /// No field is pinned.
 impl<T, L: Lane, Y: Policy<L>> Unpin for Reserve<'_, T, L, Y> {}
+
+impl<T, L: Lane, Y: Policy<L>> Reserve<'_, T, L, Y> {
+  /// A door's first walk, on the reserve's own record, joining no line: a [`Permit`] where every
+  /// subscriber has room. Where one has none, `Full`, and the reserve keeps what the walk took,
+  /// one unit in each subscriber before that one: the door waits there, by polling this same
+  /// reserve, or drops it, which gives those units back. `NoSubscribers` where the broadcast has
+  /// none. A reserve that has answered holds no record, and answers `NoSubscribers`.
+  ///
+  /// Between this walk and the reserve's first poll, the record is in no line and in no list: it
+  /// holds its units as a permit does. That poll reads the set's version before anything else, so
+  /// a change of the set in between is seen there.
+  pub(crate) fn try_now(&mut self) -> Result<Permit<T, L, Y>, TryReserveError> {
+    let record = self.record.as_mut().ok_or(TryReserveError::NoSubscribers)?;
+    record.try_now()?;
+    self
+      .record
+      .take()
+      .map(|record| Permit { record })
+      .ok_or(TryReserveError::NoSubscribers)
+  }
+}
 
 impl<T, L: Lane, Y: Policy<L>> Future for Reserve<'_, T, L, Y> {
   type Output = Result<Permit<T, L, Y>, NoSubscribers>;

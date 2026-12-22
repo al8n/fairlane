@@ -34,11 +34,11 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// [`reserve`](Self::reserve), parking this thread while it waits: a [`Permit`] that holds room
   /// in `lane` of every subscriber.
   ///
-  /// It tries once first, as [`try_reserve`](Self::try_reserve) does, and makes its thread's waker
-  /// only where a subscriber has no room: where every subscriber has room, it answers at once. It
-  /// then waits as `reserve` does, and polls as soon as it is woken. While it waits, it holds room
-  /// in the subscribers before the one it waits for (the type's documentation, "Holding while
-  /// waiting").
+  /// Its first walk takes room in each subscriber in turn, and makes its thread's waker only where
+  /// one has none: where every subscriber has room, it answers at once. Where one has none, it
+  /// keeps what it took, and waits there as `reserve` does, polling as soon as it is woken. While
+  /// it waits, it holds room in the subscribers before the one it waits for (the type's
+  /// documentation, "Holding while waiting").
   ///
   /// # Errors
   ///
@@ -53,20 +53,22 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// the panic unwinds out of this call with no unit lost: the reserve gives back the room it held
   /// as the unwind drops it.
   pub fn reserve_blocking(&self, lane: L) -> Result<Permit<T, L, Y>, NoSubscribers> {
-    let index = index_of(lane);
-    match self.try_reserve_at(index, lane) {
+    let mut reserve = self.reserve_at(index_of(lane), lane);
+    match reserve.try_now() {
       Ok(permit) => Ok(permit),
       Err(TryReserveError::NoSubscribers) => Err(NoSubscribers::new()),
-      Err(TryReserveError::Full) => park_on(self.reserve_at(index, lane)),
+      // The reserve keeps what its first walk took, and waits there.
+      Err(TryReserveError::Full) => park_on(reserve),
     }
   }
 
   /// [`reserve`](Self::reserve), until the future `limit` completes: a [`Permit`], or
   /// [`Timeout`](ReserveTimeoutError::Timeout) once the limit has completed.
   ///
-  /// It tries once, as [`try_reserve`](Self::try_reserve) does, then looks at the limit, and only
-  /// then waits: with room in every subscriber it answers at once, and with a limit that has come
-  /// already it answers `Timeout` and waits nowhere. Once it waits, each poll looks at the wait
+  /// Its first walk takes room in each subscriber in turn: where every one has room, it answers at
+  /// once. Where one has none, it keeps what it took, and looks at the limit before it waits there:
+  /// with a limit that has come already it answers `Timeout`, gives back what the walk took, and
+  /// waits nowhere. Once it waits, each poll looks at the wait
   /// before the limit, and answers `Timeout` only where the limit is then complete. A grant that
   /// came before that look at the wait wins; one that comes after it does not change the answer.
   /// The wait then gives back every unit it took, and leaves the line it waits in as a dropped
@@ -95,9 +97,10 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// answers `Pending` for ever. To share one deadline across doors, give each door its own timer
   /// to that deadline, as tokio's `sleep_until(deadline)` or async-io's `Timer::at(deadline)`.
   ///
-  /// The limit is polled inside this door's poll: at the first poll before the send waits
-  /// anywhere, and after that while the send holds room in the subscribers before the one it
-  /// waits at, and its place in that one's line. It is polled through a context of its own, made
+  /// The limit is polled inside this door's poll: at the first poll after the first walk, while
+  /// the send holds what that walk took and before it waits anywhere, and after that while the
+  /// send holds room in the subscribers before the one it waits at, and its place in that one's
+  /// line. It is polled through a context of its own, made
   /// from the caller's waker. It must not block, and must not call into the broadcast it limits,
   /// nor into a channel of its subscribers.
   ///
@@ -142,8 +145,11 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// [`reserve_blocking`](Self::reserve_blocking), giving up once `timeout` has passed: a
   /// [`Permit`], or [`Timeout`](ReserveTimeoutError::Timeout).
   ///
-  /// A nonzero timeout reads the clock once, at entry, to make its deadline. The door then tries
-  /// once, and parks against that deadline, polling its wait each time it is woken. It checks the
+  /// A nonzero timeout reads the clock once, at entry, to make its deadline. The door's first walk
+  /// then takes room in each subscriber in turn, and where every one has room it answers at once.
+  /// Where one has none, it keeps what it took, and parks against that deadline, waiting there and
+  /// polling its wait each time it is woken; a deadline that has passed by then is answered
+  /// `Timeout`, with what the walk took given back, and nothing waits. It checks the
   /// deadline only after a poll of the wait that found no grant, and answers `Timeout` only where
   /// the deadline has then passed. A grant that came before that poll wins; one that comes after
   /// it does not change the answer. The wait then gives back every unit it took, and leaves its
@@ -217,15 +223,17 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     self.reserve_parked(lane, &deadline)
   }
 
-  /// The blocking reserve with a deadline: the `try_` door once; then, where the deadline has not
-  /// passed, the reserve's own wait, parked against the deadline, and dropped where it passes.
+  /// The blocking reserve with a deadline: the reserve's first walk; then, where a subscriber had
+  /// no room and the deadline has not passed, the same reserve, waiting where the walk stopped,
+  /// parked against the deadline, and dropped where it passes. Where the deadline has passed, the
+  /// reserve is dropped with the answer, and gives back what its walk took.
   pub(crate) fn reserve_parked(
     &self,
     lane: L,
     deadline: &impl Deadline,
   ) -> Result<Permit<T, L, Y>, ReserveTimeoutError> {
-    let index = index_of(lane);
-    match self.try_reserve_at(index, lane) {
+    let mut reserve = self.reserve_at(index_of(lane), lane);
+    match reserve.try_now() {
       Ok(permit) => return Ok(permit),
       Err(TryReserveError::NoSubscribers) => return Err(ReserveTimeoutError::NoSubscribers),
       Err(TryReserveError::Full) => {}
@@ -233,7 +241,6 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     if deadline.left().is_none() {
       return Err(ReserveTimeoutError::Timeout);
     }
-    let mut reserve = self.reserve_at(index, lane);
     match park_on_until(&mut reserve, deadline) {
       Some(verdict) => verdict.map_err(ReserveTimeoutError::from),
       // The deadline was seen passed: the wait's drop, at the end of this call, gives back what
@@ -343,10 +350,10 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
 
   /// [`send`](Self::send), parking this thread while it waits.
   ///
-  /// It tries once first, as [`try_send`](Self::try_send) does: where every subscriber has room,
-  /// it commits at once, and makes no waker for its thread. It then waits as `send` does, and
-  /// polls as soon as it is woken. On a broadcast of routed messages, the lane given is used as it
-  /// is: the message's own lane is not read.
+  /// Its first walk takes room in each subscriber in turn: where every one has room, it commits at
+  /// once, and makes no waker for its thread. Where one has none, it keeps what it took, and waits
+  /// there as `send` does, polling as soon as it is woken. On a broadcast of routed messages, the
+  /// lane given is used as it is: the message's own lane is not read.
   ///
   /// # Errors
   ///
@@ -368,11 +375,16 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// every subscriber it could, and where the answer was an error, the item it was handing back is
   /// dropped by that unwind.
   pub fn send_blocking(&self, lane: L, item: T) -> Result<(), SendError<T>> {
-    let index = index_of(lane);
-    match self.try_send_at(index, lane, item) {
-      Ok(()) => Ok(()),
-      Err(TrySendError::NoSubscribers(item)) => Err(SendError(item)),
-      Err(TrySendError::Full(item)) => park_on(self.sending_at(index, lane, item)),
+    let mut reserve = self.reserve_at(index_of(lane), lane);
+    match reserve.try_now() {
+      Ok(permit) => permit.send(item),
+      Err(TryReserveError::NoSubscribers) => Err(SendError(item)),
+      // The send keeps what its first walk took, with its item, and waits there.
+      Err(TryReserveError::Full) => park_on(Sending {
+        reserve,
+        lane,
+        item: Some(item),
+      }),
     }
   }
 
@@ -385,8 +397,8 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// before it drops the wait, and the error carries the item. On a broadcast of routed messages,
   /// the lane given is used as it is: the message's own lane is not read.
   ///
-  /// The limit here is complete already, and the door is polled once by hand. It tries, finds the
-  /// subscriber full, and hands the item back:
+  /// The limit here is complete already, and the door is polled once by hand. Its first walk finds
+  /// the subscriber full, and the door hands the item back:
   ///
   /// ```
   /// use core::{
@@ -435,9 +447,10 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// answers `Pending` for ever. To share one deadline across doors, give each door its own timer
   /// to that deadline, as tokio's `sleep_until(deadline)` or async-io's `Timer::at(deadline)`.
   ///
-  /// The limit is polled inside this door's poll: at the first poll before the send waits
-  /// anywhere, and after that while the send holds room in the subscribers before the one it
-  /// waits at, and its place in that one's line. It is polled through a context of its own, made
+  /// The limit is polled inside this door's poll: at the first poll after the first walk, while
+  /// the send holds what that walk took and before it waits anywhere, and after that while the
+  /// send holds room in the subscribers before the one it waits at, and its place in that one's
+  /// line. It is polled through a context of its own, made
   /// from the caller's waker. It must not block, and must not call into the broadcast it limits,
   /// nor into a channel of its subscribers.
   ///
@@ -461,7 +474,7 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// `clone` or `drop` (the crate's documentation, "Wakers, policies and items"); here the channel
   /// is every subscriber's, and the broadcast with them. If one this send runs panics anyway, the
   /// panic unwinds out of the poll, as it does out of `send`'s. One that panics in the first poll's
-  /// try takes the item with the unwind where the try did not commit it, and the door answers
+  /// walk takes the item with the unwind where the walk did not commit it, and the door answers
   /// `Pending` from then on, with no unit lost. Where the door gives up and a waker that the wait's
   /// drop runs panics, the item goes with that unwind.
   ///
@@ -491,8 +504,9 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// [`send_blocking`](Self::send_blocking), giving up once `timeout` has passed: the item is
   /// committed to every subscriber, or handed back in [`Timeout`](SendTimeoutError::Timeout).
   ///
-  /// It makes its deadline, tries once, and then parks against the deadline, as
-  /// [`reserve_timeout_blocking`](Self::reserve_timeout_blocking) does, with the item in its wait.
+  /// It makes its deadline, then walks, keeps what it took where a subscriber has none, and parks
+  /// against the deadline, as [`reserve_timeout_blocking`](Self::reserve_timeout_blocking) does,
+  /// with the item in its wait.
   /// Where it gives up, it takes the item out of the wait before it drops the wait, and the error
   /// carries the item. A zero timeout makes it [`try_send`](Self::try_send), answering `Timeout`
   /// where that answers `Full`, and takes no deadline, so the door reads no clock for one; a
@@ -592,25 +606,32 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     self.send_parked(lane, item, &deadline)
   }
 
-  /// The blocking send with a deadline: the `try_` door once; then, where the deadline has not
-  /// passed, the send's own wait, holding the item, parked against the deadline. Where the
-  /// deadline is seen passed, the item is taken out of the wait, and only then is the wait dropped.
+  /// The blocking send with a deadline: the send's first walk; then, where a subscriber had no room
+  /// and the deadline has not passed, the same record, holding the item beside it, waiting where
+  /// the walk stopped, parked against the deadline. Where the deadline is seen passed, the walk's
+  /// record is dropped, giving back what it took, and the item comes back; once the send waits, the
+  /// item is taken out of the wait, and only then is the wait dropped.
   pub(crate) fn send_parked(
     &self,
     lane: L,
     item: T,
     deadline: &impl Deadline,
   ) -> Result<(), SendTimeoutError<T>> {
-    let index = index_of(lane);
-    let item = match self.try_send_at(index, lane, item) {
-      Ok(()) => return Ok(()),
-      Err(TrySendError::NoSubscribers(item)) => return Err(SendTimeoutError::NoSubscribers(item)),
-      Err(TrySendError::Full(item)) => item,
-    };
+    let mut reserve = self.reserve_at(index_of(lane), lane);
+    match reserve.try_now() {
+      Ok(permit) => return permit.send(item).map_err(SendTimeoutError::from),
+      Err(TryReserveError::NoSubscribers) => return Err(SendTimeoutError::NoSubscribers(item)),
+      Err(TryReserveError::Full) => {}
+    }
     if deadline.left().is_none() {
+      drop(reserve);
       return Err(SendTimeoutError::Timeout(item));
     }
-    let mut sending = self.sending_at(index, lane, item);
+    let mut sending = Sending {
+      reserve,
+      lane,
+      item: Some(item),
+    };
     match park_on_until(&mut sending, deadline) {
       Some(verdict) => verdict.map_err(SendTimeoutError::from),
       None => {
@@ -686,7 +707,7 @@ impl<T: Clone + Routed<Lane = L>, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   }
 
   /// [`route`](Self::route), parking this thread while it waits. The lane is read once, here,
-  /// before the first try: a wait after it is for room in the same lane.
+  /// before the first walk: a wait after it is for room in the same lane.
   ///
   /// # Errors
   ///
@@ -712,7 +733,7 @@ impl<T: Clone + Routed<Lane = L>, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   }
 
   /// [`send_until`](Self::send_until), to the lane `msg` names, until the future `limit`
-  /// completes. The lane is read once, here, before the first try: a wait after it is for room in
+  /// completes. The lane is read once, here, before the first walk: a wait after it is for room in
   /// the same lane.
   ///
   /// # Errors
@@ -739,9 +760,10 @@ impl<T: Clone + Routed<Lane = L>, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// answers `Pending` for ever. To share one deadline across doors, give each door its own timer
   /// to that deadline, as tokio's `sleep_until(deadline)` or async-io's `Timer::at(deadline)`.
   ///
-  /// The limit is polled inside this door's poll: at the first poll before the send waits
-  /// anywhere, and after that while the send holds room in the subscribers before the one it
-  /// waits at, and its place in that one's line. It is polled through a context of its own, made
+  /// The limit is polled inside this door's poll: at the first poll after the first walk, while
+  /// the send holds what that walk took and before it waits anywhere, and after that while the
+  /// send holds room in the subscribers before the one it waits at, and its place in that one's
+  /// line. It is polled through a context of its own, made
   /// from the caller's waker. It must not block, and must not call into the broadcast it limits,
   /// nor into a channel of its subscribers.
   ///
@@ -771,7 +793,7 @@ impl<T: Clone + Routed<Lane = L>, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   }
 
   /// [`send_timeout_blocking`](Self::send_timeout_blocking), to the lane `msg` names. The lane is
-  /// read once, here, before the first try: a wait after it is for room in the same lane. The
+  /// read once, here, before the first walk: a wait after it is for room in the same lane. The
   /// deadline is taken before the lane is read, so the time `lane` takes counts against the
   /// timeout. A zero timeout makes it [`try_route`](Self::try_route), answering `Timeout` where
   /// that answers `Full`, and takes no deadline.
@@ -815,7 +837,7 @@ impl<T: Clone + Routed<Lane = L>, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   }
 
   /// [`send_deadline_blocking`](Self::send_deadline_blocking), to the lane `msg` names. The lane
-  /// is read once, here, before the first try.
+  /// is read once, here, before the first walk.
   ///
   /// # Errors
   ///
@@ -1053,8 +1075,11 @@ impl<'a, T, L: Lane, Y: Policy<L>> Door for ReserveDoor<'a, T, L, Y> {
   type Wait = Reserve<'a, T, L, Y>;
   type Output = Result<Permit<T, L, Y>, ReserveTimeoutError>;
 
+  /// The reserve's first walk. Where a subscriber has no room, the reserve, holding what the walk
+  /// took, is the door's wait.
   fn try_once(&self, stage: &mut Stage<(), Reserve<'a, T, L, Y>>) -> Option<Self::Output> {
-    match self.broadcast.try_reserve_at(self.index, self.lane) {
+    let mut reserve = self.broadcast.reserve_at(self.index, self.lane);
+    match reserve.try_now() {
       Ok(permit) => {
         *stage = Stage::Answered;
         Some(Ok(permit))
@@ -1064,7 +1089,7 @@ impl<'a, T, L: Lane, Y: Policy<L>> Door for ReserveDoor<'a, T, L, Y> {
         Some(Err(ReserveTimeoutError::NoSubscribers))
       }
       Err(TryReserveError::Full) => {
-        *stage = Stage::Waiting(self.broadcast.reserve_at(self.index, self.lane));
+        *stage = Stage::Waiting(reserve);
         None
       }
     }
@@ -1125,17 +1150,24 @@ impl<'a, T: Clone, L: Lane, Y: Policy<L>> Door for SendDoor<'a, T, L, Y> {
   type Wait = Sending<'a, T, L, Y>;
   type Output = Result<(), SendTimeoutError<T>>;
 
-  /// The item goes into the try by need, as a send's does: the stage reads `Answered` while the try
-  /// runs, so a try that unwinds takes the item with it, and leaves a door that answers `Pending`.
+  /// The send's first walk. Where a subscriber has no room, the walk's record, holding what it
+  /// took, and the item beside it, are the door's wait. The item goes into the walk by need, as a
+  /// send's does: the stage reads `Answered` while the walk runs, so a walk that unwinds takes the
+  /// item with it, and leaves a door that answers `Pending`.
   fn try_once(&self, stage: &mut Stage<T, Sending<'a, T, L, Y>>) -> Option<Self::Output> {
     let Stage::Start(item) = mem::replace(stage, Stage::Answered) else {
       return None;
     };
-    match self.broadcast.try_send_at(self.index, self.lane, item) {
-      Ok(()) => Some(Ok(())),
-      Err(TrySendError::NoSubscribers(item)) => Some(Err(SendTimeoutError::NoSubscribers(item))),
-      Err(TrySendError::Full(item)) => {
-        *stage = Stage::Waiting(self.broadcast.sending_at(self.index, self.lane, item));
+    let mut reserve = self.broadcast.reserve_at(self.index, self.lane);
+    match reserve.try_now() {
+      Ok(permit) => Some(permit.send(item).map_err(SendTimeoutError::from)),
+      Err(TryReserveError::NoSubscribers) => Some(Err(SendTimeoutError::NoSubscribers(item))),
+      Err(TryReserveError::Full) => {
+        *stage = Stage::Waiting(Sending {
+          reserve,
+          lane: self.lane,
+          item: Some(item),
+        });
         None
       }
     }
