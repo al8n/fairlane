@@ -41,8 +41,10 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// documentation, "Holding while waiting").
   ///
   /// Where other reserves are in line at a subscriber, or where that subscriber's lane is nearly
-  /// full, it may spin for a few microseconds before it parks, at each subscriber of its first
-  /// walk, holding meanwhile the room it has taken in the subscribers before.
+  /// full, its walk may spin there for a few microseconds before it parks, once at most at each
+  /// subscriber in one call, holding meanwhile the room it has taken in the subscribers before.
+  /// While it waits behind other reserves in a subscriber's line, it may also spin for a few
+  /// microseconds before each park, as a channel's blocking door does.
   ///
   /// # Errors
   ///
@@ -150,9 +152,10 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// [`Permit`], or [`Timeout`](ReserveTimeoutError::Timeout).
   ///
   /// Where other reserves are in line at a subscriber, or where that subscriber's lane is nearly
-  /// full, it may spin for a few microseconds before it parks, where its deadline has not passed,
-  /// at each subscriber of its first walk, holding meanwhile the room it has taken in the
-  /// subscribers before.
+  /// full, its walk may spin there for a few microseconds before it parks, where its deadline has
+  /// not passed, once at most at each subscriber in one call, holding meanwhile the room it has
+  /// taken in the subscribers before. While it waits behind other reserves in a subscriber's line,
+  /// it may also spin for a few microseconds before each park, as a channel's blocking door does.
   ///
   /// A nonzero timeout reads the clock once, at entry, to make its deadline. The door's first walk
   /// then takes room in each subscriber in turn, and where every one has room it answers at once.
@@ -210,9 +213,10 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// `Timeout` where that answers `Full`, with no spin.
   ///
   /// Where other reserves are in line at a subscriber, or where that subscriber's lane is nearly
-  /// full, it may spin for a few microseconds before it parks, where its deadline has not passed,
-  /// at each subscriber of its first walk, holding meanwhile the room it has taken in the
-  /// subscribers before.
+  /// full, its walk may spin there for a few microseconds before it parks, where its deadline has
+  /// not passed, once at most at each subscriber in one call, holding meanwhile the room it has
+  /// taken in the subscribers before. While it waits behind other reserves in a subscriber's line,
+  /// it may also spin for a few microseconds before each park, as a channel's blocking door does.
   ///
   /// # Errors
   ///
@@ -241,7 +245,8 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// no room and the deadline has not passed, the same reserve, waiting where the walk stopped,
   /// parked against the deadline, and dropped where it passes. Where the deadline has passed, the
   /// reserve is dropped with the answer, and gives back what its walk took. Its two walks go back
-  /// for the present set by one budget, the call's ([`Retries`]).
+  /// for the present set by one budget, the call's ([`Retries`]): where the first stops for it,
+  /// the second walks not at all, and the reserve, with time left, goes straight to its wait.
   pub(crate) fn reserve_parked(
     &self,
     lane: L,
@@ -383,8 +388,10 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// lane given is used as it is: the message's own lane is not read.
   ///
   /// Where other reserves are in line at a subscriber, or where that subscriber's lane is nearly
-  /// full, it may spin for a few microseconds before it parks, at each subscriber of its first
-  /// walk, holding meanwhile the room it has taken in the subscribers before.
+  /// full, its walk may spin there for a few microseconds before it parks, once at most at each
+  /// subscriber in one call, holding meanwhile the room it has taken in the subscribers before.
+  /// While it waits behind other reserves in a subscriber's line, it may also spin for a few
+  /// microseconds before each park, as a channel's blocking door does.
   ///
   /// # Errors
   ///
@@ -539,9 +546,10 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// committed to every subscriber, or handed back in [`Timeout`](SendTimeoutError::Timeout).
   ///
   /// Where other reserves are in line at a subscriber, or where that subscriber's lane is nearly
-  /// full, it may spin for a few microseconds before it parks, where its deadline has not passed,
-  /// at each subscriber of its first walk, holding meanwhile the room it has taken in the
-  /// subscribers before.
+  /// full, its walk may spin there for a few microseconds before it parks, where its deadline has
+  /// not passed, once at most at each subscriber in one call, holding meanwhile the room it has
+  /// taken in the subscribers before. While it waits behind other reserves in a subscriber's line,
+  /// it may also spin for a few microseconds before each park, as a channel's blocking door does.
   ///
   /// It makes its deadline, then walks, keeps what it took where a subscriber has none, and parks
   /// against the deadline, as [`reserve_timeout_blocking`](Self::reserve_timeout_blocking) does,
@@ -651,7 +659,8 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// the walk stopped, parked against the deadline. Where the deadline is seen passed, the walk's
   /// record is dropped, giving back what it took, and the item comes back; once the send waits, the
   /// item is taken out of the wait, and only then is the wait dropped. Its two walks go back for
-  /// the present set by one budget, the call's ([`Retries`]).
+  /// the present set by one budget, the call's ([`Retries`]): where the first stops for it, the
+  /// second walks not at all, and the send, with time left, goes straight to its wait.
   pub(crate) fn send_parked(
     &self,
     lane: L,
