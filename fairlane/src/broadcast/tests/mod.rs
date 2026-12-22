@@ -2459,6 +2459,23 @@ fn the_handles_cross_threads_where_a_sender_does() {
   shows::<Reserve>();
 }
 
+/// A `Broadcast` crosses `catch_unwind` under either lock, as it did when std's lock was its only
+/// one. A law of the compiler's: for every item, lane vocabulary and policy, a function generic
+/// over them, with the struct's bounds and no other, asks for both traits of the broadcast, and it
+/// compiles. And the caller's own line: a `try_send` inside `catch_unwind`, on a broadcast with no
+/// subscriber, answers that error.
+#[test]
+fn a_broadcast_crosses_an_unwind_under_either_lock() {
+  fn both<X: core::panic::UnwindSafe + core::panic::RefUnwindSafe>() {}
+  fn for_every<T, L: Lane, Y: Policy<L>>() {
+    both::<Broadcast<T, L, Y>>();
+  }
+  for_every::<u32, Single, DefaultPolicy<Single>>();
+  let broadcast = Broadcast::<u32>::new();
+  let sent = catch_unwind(|| broadcast.try_send(Single, 7));
+  assert!(matches!(sent, Ok(Err(_))));
+}
+
 /// The fan-out's files reach a channel only through the channel's doors that answer their wakers,
 /// and give back through one `Drop`, the record's. Read from the text of `shared.rs` and of the
 /// hold's module: neither names the values whose drop runs a waker inside a give-back or a leave,
