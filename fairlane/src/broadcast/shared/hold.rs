@@ -17,13 +17,13 @@
 //!   again at a mark that follows an install of the same hold. No mark is ever stored beside a
 //!   list's address.
 //! - **A hold is given ids, and never an entry.** [`Hold::leave`] and [`Hold::depart`] find the
-//!   entry of their id in the hold's own list. No door of a hold takes an entry, and the hold's list
-//!   shares every present entry, each made by [`Hold::admit`], the one maker of a mark that is
+//!   entry of their id in the hold's own list. No door of a hold takes an entry, and the hold's
+//!   list shares every present entry, each made by [`Hold::admit`], the one maker of a mark that is
 //!   read. So a hold marks nothing but an entry of its own set: an id of another broadcast names
 //!   nobody here, as no two subscriptions of the process share an id.
-//! - **Every list a hold installs is built by one function,** [`built`], from the hold's own present
-//!   list, without the entries whose mark is set, and with a join's newcomer at its place. So no
-//!   list that holds a marked subscriber is installed, and none is built from a stale list.
+//! - **Every list a hold installs is built by one function,** [`built`], from the hold's own
+//!   present list, without the entries whose mark is set, and with a join's newcomer at its place.
+//!   So no list that holds a marked subscriber is installed, and none is built from a stale list.
 //! - **Nothing between a withdrawal and its install can unwind.** A hold that let the lock go with
 //!   zero in the version would send every send back for the present set for ever. A departure's
 //!   push never grows the queue: every subscriber's room there was made when it joined

@@ -360,8 +360,8 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
 
   /// [`try_send`](Self::try_send), for the lane at `index` as a door resolved it.
   ///
-  /// Its record borrows the broadcast, and commits through itself: no permit is made. Refused, it is
-  /// dropped with the answer, and gives back what its walk took.
+  /// Its record borrows the broadcast, and commits through itself: no permit is made. Refused, it
+  /// is dropped with the answer, and gives back what its walk took.
   fn try_send_at(&self, index: usize, lane: L, item: T) -> Result<(), TrySendError<T>> {
     let mut direct = Direct::new(self, index, lane);
     match direct.try_now(Take::Once) {

@@ -14,9 +14,10 @@
 //! - Two workloads allocate inside their region, and run the identical counting allocator on both
 //!   sides of every A/B comparison: `handoff_recv`, one allocation for each receive that waits, and
 //!   `broadcast_1_8`, one for each commit, for the slots of the subscribers beyond those a commit
-//!   keeps inline. Where both sides allocate alike, both carry that fixed bookkeeping equally. Where
-//!   one side allocates fewer times, its instruction count carries less of it: the allocations job
-//!   is then the exact reading, and the instruction counts are read with that said.
+//!   keeps inline. Where both sides allocate alike, both carry that fixed bookkeeping equally.
+//!   Where one side allocates fewer times, its instruction count carries less of it: the
+//!   allocations job is then the exact reading, and the instruction counts are read with that
+//!   said.
 //!
 //! # Modes
 //!
