@@ -355,6 +355,52 @@ fn remaining<T, L: Lane, Y: Policy<L>>(list: &[Entry<T, L, Y>]) -> List<T, L, Y>
   sync::arc_slice(next)
 }
 
+/// What a send keeps when it takes `present` as its own, holding one unit in each entry of
+/// `mine`: the length of the longest prefix of `present` whose every entry `mine` holds. Every
+/// other entry of `mine` goes to `give_back`, in `mine`'s order: one that has left, and one above
+/// a newcomer, which the send must not hold while it waits below that newcomer.
+///
+/// It is one pass over both lists, and rests on two facts of a fan-out's lists:
+///
+/// - **Each is in the order of its channels' addresses** (`address`), and neither holds a channel
+///   twice. So an entry of `mine` below the prefix's next entry is in no later place of `present`.
+/// - **Two entries are one only by identity** (`same`). A channel that left and subscribed again
+///   is at its old address under a new entry: the address matches and the identity does not, so
+///   the prefix ends there, and the old entry's unit goes back.
+///
+/// It runs under no lock, and reads nothing of a channel but its address.
+pub(super) fn kept<E>(
+  mine: &[E],
+  present: &[E],
+  address: impl Fn(&E) -> usize,
+  same: impl Fn(&E, &E) -> bool,
+  mut give_back: impl FnMut(&E),
+) -> usize {
+  // Every entry of `mine` before `at` is walked: kept, or given back.
+  let mut at = 0;
+  let mut keep = 0;
+  while let Some(next) = present.get(keep) {
+    while let Some(held) = mine.get(at)
+      && address(held) < address(next)
+    {
+      give_back(held);
+      at += 1;
+    }
+    match mine.get(at) {
+      Some(held) if same(held, next) => {
+        keep += 1;
+        at += 1;
+      }
+      // `next` is no entry of `mine`: the prefix ends before it.
+      _ => break,
+    }
+  }
+  for held in mine.iter().skip(at) {
+    give_back(held);
+  }
+  keep
+}
+
 impl<T, L: Lane, Y: Policy<L>> Subscribers<T, L, Y> {
   /// Installs `next` as the list, moves the version and notifies every send that waits: the last
   /// steps of a change, in the hold of the lock that checked it and built `next`. Answers the old
@@ -1287,7 +1333,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
   /// every other unit back: a subscriber's that left, and those above a newcomer, which it must
   /// not hold while it waits below them. It keeps its place in line where the entry it waits at
   /// is that prefix's next. Entries are compared by identity: a channel that left and subscribed
-  /// again is another subscriber.
+  /// again is another subscriber. One merge of the two lists finds what it keeps ([`kept`]).
   ///
   /// **The record switches after the give-back, and before any waker runs.** Nothing can unwind
   /// before the switch: no user code runs there. Switched after the wakers, a waker that panics
@@ -1325,30 +1371,20 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
 
     // State, by the old record: what the send keeps, what goes back, and its place in line.
     let before = entries(&self.snapshot);
-    let keep = present
-      .iter()
-      .take_while(|&entry| {
-        before
-          .iter()
-          .take(held)
-          .skip(from)
-          .any(|mine| Arc::ptr_eq(mine, entry))
-      })
-      .count();
     let mut staged = Staged::new();
-    for mine in before.iter().take(held).skip(from) {
-      let kept = present
-        .iter()
-        .take(keep)
-        .any(|entry| Arc::ptr_eq(entry, mine));
-      if !kept {
+    let keep = kept(
+      before.get(from..held).unwrap_or_default(),
+      &present,
+      |entry| entry.address(),
+      Arc::ptr_eq,
+      |mine| {
         mine
           .sender
           .shared()
           .lane_at(index)
           .release_into(&mut staged);
-      }
-    }
+      },
+    );
     let mut left = None;
     if let Some(at) = before.get(held) {
       let stays = present.get(keep).is_some_and(|next| Arc::ptr_eq(next, at));

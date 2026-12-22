@@ -1,13 +1,12 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 38fb4ab..1237617 100644
+index d22a584..42654e9 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1014,7 +1014,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
-     for mine in before.iter().take(held).skip(from) {
-       let kept = present
-         .iter()
--        .take(keep)
-+        .take(keep.saturating_sub(1))
-         .any(|entry| Arc::ptr_eq(entry, mine));
-       if !kept {
-         mine
+@@ -389,7 +389,6 @@ pub(super) fn kept<E>(
+     match mine.get(at) {
+       Some(held) if same(held, next) => {
+         keep += 1;
+-        at += 1;
+       }
+       // `next` is no entry of `mine`: the prefix ends before it.
+       _ => break,
