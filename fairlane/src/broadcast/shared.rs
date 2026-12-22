@@ -992,6 +992,23 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     Some(self.end_by_hand(hold, during))
   }
 
+  /// [`depart_by_hand`](Self::depart_by_hand), through the door that a send's departure takes: the
+  /// subscriber is found by its channel's `address`, and not by a scan.
+  #[cfg(not(loom))]
+  pub(crate) fn depart_at_by_hand<R>(
+    &self,
+    id: SubscriberId,
+    address: usize,
+    during: impl FnOnce() -> R,
+  ) -> Option<R> {
+    let mut hold = self.shared.hold();
+    if !hold.depart_at(id, address) {
+      return None;
+    }
+    let during = std::panic::catch_unwind(core::panic::AssertUnwindSafe(during));
+    Some(self.end_by_hand(hold, during))
+  }
+
   /// An `unsubscribe` of `id`, by hand, paused inside its hold while `during` runs: the subscriber
   /// taken out as `unsubscribe` takes it, and `during` run before the list without it is
   /// installed. The rest is [`depart_by_hand`](Self::depart_by_hand)'s.
@@ -1755,7 +1772,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
       // Installed before the present list is read, so that the send takes the set its own change
       // left.
       let replaced = match departing {
-        Some(entry) if hold.depart(entry.id) => Some(hold.install()),
+        Some(entry) if hold.depart_at(entry.id, entry.address()) => Some(hold.install()),
         _ => None,
       };
       let present = hold.list().clone();
@@ -1956,7 +1973,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
       let mut hold = self.shared.hold();
       owed.each(|_, entry, slot| {
         if slot.refused {
-          hold.depart(entry.id);
+          hold.depart_at(entry.id, entry.address());
         }
       });
       hold.end()

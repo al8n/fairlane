@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/broadcast/shared/hold.rs b/fairlane/src/broadcast/shared/hold.rs
-index 4aa6ed0..44c1ec1 100644
+index d81243e..ba2290f 100644
 --- a/fairlane/src/broadcast/shared/hold.rs
 +++ b/fairlane/src/broadcast/shared/hold.rs
-@@ -398,7 +398,9 @@ impl<T, L: Lane, Y: Policy<L>> Hold<'_, T, L, Y> {
-       departed.push_back(id);
+@@ -392,7 +392,9 @@
+       departed.push_back(entry.id);
        shared.set.recorded.add(1);
      }
 -    trim(&shared.set, departed, bound);

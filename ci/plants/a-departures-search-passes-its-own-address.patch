@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/broadcast/shared/hold.rs b/fairlane/src/broadcast/shared/hold.rs
+index d81243e..e1cf685 100644
+--- a/fairlane/src/broadcast/shared/hold.rs
++++ b/fairlane/src/broadcast/shared/hold.rs
+@@ -226,7 +226,7 @@
+   id: SubscriberId,
+   address: usize,
+ ) -> Option<&Entry<T, L, Y>> {
+-  let from = list.partition_point(|present| present.address() < address);
++  let from = list.partition_point(|present| present.address() <= address);
+   list
+     .iter()
+     .skip(from)
