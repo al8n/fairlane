@@ -1,7 +1,8 @@
 //! Linearizability: concurrent histories on real threads, each checked for an order of the model's
-//! steps that keeps real time and gives every operation its answer. `Strict` and `PassLimit` only:
-//! their choice reads no stamp. A choice reads its lanes as one instant (`choice::Cut`), so each
-//! choice is one step of the model.
+//! steps that keeps real time and gives every operation its answer. The model keeps no stamp, so the
+//! policies are `Strict` and `PassLimit`, whose choice reads none, and a stamped policy that never
+//! owes, checked against the model's `Strict`. A choice reads its lanes as one instant
+//! (`choice::Cut`), so each choice is one step of the model.
 
 use std::sync::{
   Barrier,
@@ -10,7 +11,7 @@ use std::sync::{
 
 use super::*;
 use crate::{
-  PassLimit, Policy, Quota, Strict,
+  LaneView, PassLimit, Policy, Quota, Strict,
   model::check::{Answer, Event, Held, Op, linearizable, perform, perform_held},
   testing::{Rng, Three},
 };
@@ -34,7 +35,49 @@ fn random_op(rng: &mut Rng, item: u64) -> Op<Three> {
   }
 }
 
-fn history<Y: Policy<Three, Stamp = ()>>(seed: u64, options: &Options<Three>, policy: Y) {
+/// Three lanes of capacity 1 or 2; lane A express in one shape of three.
+fn random_options(rng: &mut Rng) -> Options<Three> {
+  let capacity = 1 + rng.below(2);
+  let express = rng.one_in(3);
+  Options::from_fn(|lane| {
+    let options = LaneOptions::new(cap(capacity));
+    if lane == Three::A {
+      options.with_express(express)
+    } else {
+      options
+    }
+  })
+}
+
+/// Two passes: the limit of both the channel's `PassLimit` and the model's.
+fn two_passes() -> PassLimit<Three> {
+  PassLimit::new(core::num::NonZeroU32::MIN.saturating_add(1))
+}
+
+/// A policy that needs stamps, of one byte, and never owes: it chooses as `Strict` does, and its
+/// lanes look ahead.
+struct Stamped;
+
+impl Policy<Three> for Stamped {
+  type Stamp = u8;
+
+  fn stamp(&self) -> u8 {
+    0
+  }
+
+  fn owed(&self, _: &LaneView<Three, u8>) -> Option<Three> {
+    None
+  }
+}
+
+/// A history of three threads, three operations each, on a channel under `policy`, checked against
+/// the model under `model`.
+fn history<Y: Policy<Three>, M: Policy<Three, Stamp = ()>>(
+  seed: u64,
+  options: &Options<Three>,
+  policy: Y,
+  model: &M,
+) {
   let mut rng = Rng::new(seed);
   let threads: Vec<Vec<Op<Three>>> = (0..3_u64)
     .map(|thread| {
@@ -76,7 +119,7 @@ fn history<Y: Policy<Three, Stamp = ()>>(seed: u64, options: &Options<Three>, po
       .collect()
   });
   assert!(
-    linearizable(options, tx.policy(), &events),
+    linearizable(options, model, &events),
     "seed {seed}: no order of the model explains {events:#?}"
   );
 }
@@ -86,25 +129,22 @@ fn history<Y: Policy<Three, Stamp = ()>>(seed: u64, options: &Options<Three>, po
 fn x2_histories_are_linearizable() {
   for seed in 0..400 {
     let mut rng = Rng::new(seed ^ 0x5eed);
-    let capacity = 1 + rng.below(2);
-    let express = rng.one_in(3);
-    let options = Options::from_fn(|lane| {
-      let options = LaneOptions::new(cap(capacity));
-      if lane == Three::A {
-        options.with_express(express)
-      } else {
-        options
-      }
-    });
+    let options = random_options(&mut rng);
     if rng.one_in(2) {
-      history(seed, &options, Strict);
+      history(seed, &options, Strict, &Strict);
     } else {
-      history(
-        seed,
-        &options,
-        PassLimit::<Three>::new(core::num::NonZeroU32::MIN.saturating_add(1)),
-      );
+      history(seed, &options, two_passes(), &two_passes());
     }
+  }
+}
+
+/// The histories of `x2_histories_are_linearizable`, on lanes that look ahead.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn x2_stamped_histories_are_linearizable() {
+  for seed in 0..400 {
+    let options = random_options(&mut Rng::new(seed ^ 0x5eed));
+    history(seed, &options, Stamped, &Strict);
   }
 }
 
@@ -121,11 +161,13 @@ fn random_op_with_holds(rng: &mut Rng, thread: usize, item: u64) -> Op<Three> {
 }
 
 /// A history of three threads, four operations each, where a thread keeps what it holds between
-/// its operations: a permit, or a reserve that waits.
-fn history_with_holds<Y: Policy<Three, Stamp = ()>>(
+/// its operations: a permit, or a reserve that waits. The channel is under `policy`, and the model
+/// under `model`.
+fn history_with_holds<Y: Policy<Three>, M: Policy<Three, Stamp = ()>>(
   seed: u64,
   options: &Options<Three>,
   policy: Y,
+  model: &M,
 ) {
   let mut rng = Rng::new(seed);
   let threads: Vec<Vec<Op<Three>>> = (0..3_usize)
@@ -175,7 +217,7 @@ fn history_with_holds<Y: Policy<Three, Stamp = ()>>(
       .collect()
   });
   assert!(
-    linearizable(options, tx.policy(), &events),
+    linearizable(options, model, &events),
     "seed {seed}: no order of the model explains {events:#?}"
   );
 }
@@ -185,25 +227,23 @@ fn history_with_holds<Y: Policy<Three, Stamp = ()>>(
 fn x2_histories_with_permits_and_waits_are_linearizable() {
   for seed in 0..300 {
     let mut rng = Rng::new(seed ^ 0x401d);
-    let capacity = 1 + rng.below(2);
-    let express = rng.one_in(3);
-    let options = Options::from_fn(|lane| {
-      let options = LaneOptions::new(cap(capacity));
-      if lane == Three::A {
-        options.with_express(express)
-      } else {
-        options
-      }
-    });
+    let options = random_options(&mut rng);
     if rng.one_in(2) {
-      history_with_holds(seed, &options, Strict);
+      history_with_holds(seed, &options, Strict, &Strict);
     } else {
-      history_with_holds(
-        seed,
-        &options,
-        PassLimit::<Three>::new(core::num::NonZeroU32::MIN.saturating_add(1)),
-      );
+      history_with_holds(seed, &options, two_passes(), &two_passes());
     }
+  }
+}
+
+/// The histories of `x2_histories_with_permits_and_waits_are_linearizable`, on lanes that look
+/// ahead.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn x2_stamped_histories_with_permits_and_waits_are_linearizable() {
+  for seed in 0..300 {
+    let options = random_options(&mut Rng::new(seed ^ 0x401d));
+    history_with_holds(seed, &options, Stamped, &Strict);
   }
 }
 
