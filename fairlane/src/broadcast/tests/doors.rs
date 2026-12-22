@@ -1687,3 +1687,731 @@ fn the_doors_futures_need_no_pin_and_show_themselves() {
   shows::<ReserveUntil<'static, PhantomPinned, Single, DefaultPolicy<Single>, Limit>>();
   shows::<SendingUntil<'static, PhantomPinned, Single, DefaultPolicy<Single>, Limit>>();
 }
+
+/// A fan-out whose subscriber B stays full, beside channels that subscribe during a walk: in the
+/// order of their addresses, `later` channels, then A, which has room, then B, which holds an item.
+/// A and B are subscribers. Answers the broadcast, the later channels' senders, the highest last,
+/// and A and B.
+#[cfg(not(loom))]
+fn before_a_full_subscriber(
+  later: usize,
+) -> (Broadcast<Job>, Vec<Sender<Job>>, Sub<Job>, Sub<Job>) {
+  let mut channels: Vec<(Sender<Job>, Receiver<Job>)> = (0..later + 2)
+    .map(|_| bounded::<Job>(cap(1)).unwrap())
+    .collect();
+  channels.sort_by_key(|(tx, _)| tx.shared().address());
+  let broadcast = Broadcast::<Job>::new();
+  let mut join = |(tx, rx): (Sender<Job>, Receiver<Job>)| Sub {
+    id: broadcast.subscribe(tx.clone()).unwrap(),
+    tx,
+    rx,
+  };
+  let b = channels.pop().map(&mut join).unwrap();
+  let a = channels.pop().map(&mut join).unwrap();
+  b.tx.try_send(Single, Job(0)).unwrap();
+  let later = channels.into_iter().map(|(tx, _)| tx).collect();
+  (broadcast, later, a, b)
+}
+
+/// Arms the hook of a walk's take on `broadcast`. Each run counts itself in `runs`, subscribes the
+/// last channel of `later`, which sorts before every subscriber there is then, and arms the hook
+/// again with the rest. So a walk that is walked again takes from the front each time, and runs the
+/// hook once more.
+#[cfg(not(loom))]
+fn arm_changes(broadcast: &Broadcast<Job>, mut later: Vec<Sender<Job>>, runs: StdArc<AtomicUsize>) {
+  let handle = broadcast.clone();
+  broadcast.after_a_take(move || {
+    runs.fetch_add(1, SeqCst);
+    if let Some(tx) = later.pop() {
+      handle.subscribe(tx).unwrap();
+      arm_changes(&handle, later, runs);
+    }
+  });
+}
+
+/// A walk that spins is one backoff at a subscriber that stays full, whatever the set does: it is
+/// not walked again, and its door waits on its record. B stays full throughout. Each time a walk
+/// that joins no line takes a unit, a hook subscribes one more channel, which sorts before every
+/// subscriber, three times in all, so a walk that went back for the present set would walk from
+/// the front, and spin at B again.
+///
+/// - The two first walks that spin, the reserve's and a sending door's record's, which the timed
+///   doors make once their deadline leaves time, each spin at B for as long as one walk does with
+///   no change, run the hook once, and answer `Full`. Each is then polled: it holds the room of
+///   every subscriber before B, and stands in B's line.
+/// - `reserve_blocking` and `send_blocking`, each on a thread, do the same, and are granted once B
+///   is drained.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_walk_that_spins_is_one_backoff_whatever_the_set_does() {
+  use crate::broadcast::shared::{Direct, Retries, Take};
+
+  // One walk that spins at B, with no change of the set: the backoff that the others are held to.
+  let backoff = {
+    let (broadcast, _later, _a, _b) = before_a_full_subscriber(0);
+    let mut reserve = broadcast.reserve(Single);
+    let before = crate::channel::snoozes();
+    let walked = reserve
+      .try_now(Take::Spinning, &mut Retries::new())
+      .map(drop);
+    let snoozed = crate::channel::snoozes() - before;
+    assert_eq!(walked, Err(TryReserveError::Full));
+    snoozed
+  };
+  assert!(
+    backoff > 0,
+    "a walk that spins at a full subscriber snoozed"
+  );
+
+  for record in ["reserve", "sending"] {
+    let (broadcast, later, a, b) = before_a_full_subscriber(3);
+    let runs = StdArc::new(AtomicUsize::new(0));
+    arm_changes(&broadcast, later, runs.clone());
+    let mut reserve = broadcast.reserve(Single);
+    let mut direct = Direct::new(&broadcast, 0, Single);
+    let before = crate::channel::snoozes();
+    let walked = match record {
+      "reserve" => reserve
+        .try_now(Take::Spinning, &mut Retries::new())
+        .map(drop),
+      _ => direct.try_now(Take::Spinning, &mut Retries::new()),
+    };
+    let snoozed = crate::channel::snoozes() - before;
+    let polled = match record {
+      "reserve" => poll_with(&mut reserve, Waker::noop()).is_pending(),
+      _ => direct
+        .poll(&mut core::task::Context::from_waker(Waker::noop()))
+        .is_pending(),
+    };
+    assert_eq!(walked, Err(TryReserveError::Full), "{record}");
+    assert_eq!(
+      snoozed, backoff,
+      "{record}: the walk that spins was walked again when the set changed, and spun at B again"
+    );
+    assert_eq!(runs.load(SeqCst), 1, "{record}: one walk took a unit");
+    assert!(polled, "{record}: the record waits at B");
+    assert_eq!(reading(&a).1, 1, "{record}: the record holds A's unit");
+    assert_eq!(reading(&b).3, 1, "{record}: the record stands in B's line");
+  }
+
+  for door in ["reserve_blocking", "send_blocking"] {
+    let (broadcast, later, _a, b) = before_a_full_subscriber(3);
+    let runs = StdArc::new(AtomicUsize::new(0));
+    arm_changes(&broadcast, later, runs.clone());
+    let (snoozed, granted, waited, drained) = std::thread::scope(|scope| {
+      let blocking = scope.spawn(|| {
+        let before = crate::channel::snoozes();
+        let granted = match door {
+          "reserve_blocking" => broadcast.reserve_blocking(Single).map(drop).is_ok(),
+          _ => broadcast.send_blocking(Single, Job(1)).is_ok(),
+        };
+        (crate::channel::snoozes() - before, granted)
+      });
+      let deadline = Instant::now() + Duration::from_secs(5);
+      while reading(&b).3 == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+      }
+      let waited = reading(&b).3;
+      let drained = take(&b);
+      let (snoozed, granted) = blocking.join().unwrap();
+      (snoozed, granted, waited, drained)
+    });
+    assert_eq!(drained, Some(Job(0)), "{door}: B held its item");
+    assert!(granted, "{door}: the door was granted once B was drained");
+    assert_eq!(
+      snoozed, backoff,
+      "{door}: the door's first walk was walked again when the set changed, and spun at B again"
+    );
+    assert_eq!(runs.load(SeqCst), 1, "{door}: one walk took a unit");
+    assert_eq!(waited, 1, "{door}: the door stood in B's line");
+  }
+}
+
+/// A timed door that meets a full subscriber while the set changes waits in that subscriber's
+/// line, and times out by its deadline. B stays full; the hook of a walk's take subscribes a
+/// channel before every subscriber, three times in all. `reserve_timeout_blocking` and
+/// `send_timeout_blocking`, each on a thread with a timeout of 300 ms: each spins at B for one
+/// backoff at most, stands in B's line, answers `Timeout` within its deadline and a margin, and
+/// holds nothing after.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_timed_door_waits_out_its_deadline_while_the_set_changes() {
+  use crate::broadcast::shared::{Retries, Take};
+
+  let backoff = {
+    let (broadcast, _later, _a, _b) = before_a_full_subscriber(0);
+    let mut reserve = broadcast.reserve(Single);
+    let before = crate::channel::snoozes();
+    let walked = reserve
+      .try_now(Take::Spinning, &mut Retries::new())
+      .map(drop);
+    let snoozed = crate::channel::snoozes() - before;
+    assert_eq!(walked, Err(TryReserveError::Full));
+    snoozed
+  };
+  let timeout = Duration::from_millis(300);
+  for door in ["reserve_timeout_blocking", "send_timeout_blocking"] {
+    let (broadcast, later, a, b) = before_a_full_subscriber(3);
+    let runs = StdArc::new(AtomicUsize::new(0));
+    arm_changes(&broadcast, later, runs);
+    let (snoozed, timed_out, took, waited) = std::thread::scope(|scope| {
+      let timed = scope.spawn(|| {
+        let before = crate::channel::snoozes();
+        let start = Instant::now();
+        let timed_out = match door {
+          "reserve_timeout_blocking" => matches!(
+            broadcast.reserve_timeout_blocking(Single, timeout),
+            Err(ReserveTimeoutError::Timeout)
+          ),
+          _ => matches!(
+            broadcast.send_timeout_blocking(Single, Job(1), timeout),
+            Err(SendTimeoutError::Timeout(Job(1)))
+          ),
+        };
+        (
+          crate::channel::snoozes() - before,
+          timed_out,
+          start.elapsed(),
+        )
+      });
+      let deadline = Instant::now() + Duration::from_secs(5);
+      while reading(&b).3 == 0 && Instant::now() < deadline && !timed.is_finished() {
+        std::thread::sleep(Duration::from_millis(1));
+      }
+      let waited = reading(&b).3;
+      let (snoozed, timed_out, took) = timed.join().unwrap();
+      (snoozed, timed_out, took, waited)
+    });
+    assert!(timed_out, "{door}: the door answered `Timeout`");
+    assert!(
+      took >= timeout && took < timeout + Duration::from_secs(2),
+      "{door}: the door timed out at its deadline, after {took:?}"
+    );
+    assert!(
+      snoozed <= backoff,
+      "{door}: the door spun at B for more than one backoff"
+    );
+    assert_eq!(waited, 1, "{door}: the door stood in B's line");
+    assert_eq!(reading(&a).1, 0, "{door}: A's unit is back");
+    assert_eq!(reading(&b).3, 0, "{door}: the door left B's line");
+  }
+}
+
+/// Arms the hook of a walk's take on `broadcast`, until `stop` reads true: each run takes `z` into
+/// the set or out of it, by turns, and arms the hook again. `z` sorts before every subscriber, so a
+/// walk that goes back for the present set walks from the front, and its first take runs the hook
+/// again: under such a walk, every walk changes the set.
+#[cfg(not(loom))]
+fn arm_toggles(
+  broadcast: &Broadcast<Job>,
+  z: Sender<Job>,
+  subscribed: Option<SubscriberId>,
+  stop: StdArc<AtomicBool>,
+) {
+  let handle = broadcast.clone();
+  broadcast.after_a_take(move || {
+    if stop.load(SeqCst) {
+      return;
+    }
+    let subscribed = match subscribed {
+      Some(id) => {
+        handle.unsubscribe(id);
+        None
+      }
+      None => handle.subscribe(z.clone()).ok(),
+    };
+    arm_toggles(&handle, z, subscribed, stop);
+  });
+}
+
+/// A door with a deadline or a limit looks at it whatever the set does: its first walk goes back
+/// for the present set once at most. B stays full; the hook of every take of a walk that joins no
+/// line takes a channel that sorts before every subscriber into the set or out of it, by turns. The
+/// channel is open, so a walk takes a unit in it, and every take changes the set: a walk that went
+/// back for every change would never end. Each door, on a thread:
+///
+/// - `reserve_timeout_blocking` and `send_timeout_blocking`, with 200 ms, answer `Timeout` within
+///   a margin of their deadline: their first walk ended, the door read its deadline, and waited at
+///   B.
+/// - `reserve_until` and `send_until`, whose limit is complete already, answer `Timeout` at their
+///   first poll.
+///
+/// A watchdog stops the changes two seconds past the deadline, so a door whose first walk would not
+/// end still returns, and the law fails by its own assertion.
+#[cfg(not(loom))]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_doors_first_walk_reads_its_deadline_whatever_the_set_does() {
+  let timeout = Duration::from_millis(200);
+  for door in [
+    "reserve_timeout_blocking",
+    "send_timeout_blocking",
+    "reserve_until",
+    "send_until",
+  ] {
+    let Beside {
+      broadcast,
+      a,
+      b,
+      free: z,
+      open: _open,
+    } = a_full_subscriber_beside(Free::First);
+    let stop = StdArc::new(AtomicBool::new(false));
+    arm_toggles(&broadcast, z, None, stop.clone());
+    let (timed_out, took) = std::thread::scope(|scope| {
+      let timed = scope.spawn(|| {
+        let start = Instant::now();
+        let timed_out = match door {
+          "reserve_timeout_blocking" => matches!(
+            broadcast.reserve_timeout_blocking(Single, timeout),
+            Err(ReserveTimeoutError::Timeout)
+          ),
+          "send_timeout_blocking" => matches!(
+            broadcast.send_timeout_blocking(Single, Job(1), timeout),
+            Err(SendTimeoutError::Timeout(Job(1)))
+          ),
+          "reserve_until" => matches!(
+            poll_with(
+              &mut broadcast.reserve_until(Single, core::future::ready(())),
+              Waker::noop()
+            ),
+            Poll::Ready(Err(ReserveTimeoutError::Timeout))
+          ),
+          _ => matches!(
+            poll_with(
+              &mut broadcast.send_until(Single, Job(1), core::future::ready(())),
+              Waker::noop()
+            ),
+            Poll::Ready(Err(SendTimeoutError::Timeout(Job(1))))
+          ),
+        };
+        (timed_out, start.elapsed())
+      });
+      let watchdog = Instant::now() + timeout + Duration::from_secs(2);
+      while !timed.is_finished() && Instant::now() < watchdog {
+        std::thread::sleep(Duration::from_millis(1));
+      }
+      stop.store(true, SeqCst);
+      timed.join().unwrap()
+    });
+    assert!(
+      took < timeout + Duration::from_secs(1),
+      "{door}: the door read its deadline only after {took:?}"
+    );
+    assert!(timed_out, "{door}: the door answered `Timeout`");
+    assert_eq!(reading(&a).1, 0, "{door}: A's unit is back");
+    assert_eq!(reading(&b).3, 0, "{door}: the door left B's line");
+  }
+}
+
+/// Where the channel that a law changes the set with sorts, against the two subscribers of
+/// [`a_full_subscriber_beside`].
+#[cfg(not(loom))]
+#[derive(Clone, Copy)]
+enum Free {
+  /// Before both: a send that takes it in walks from the front, and keeps nothing.
+  First,
+  /// After both: a send that takes it in keeps its unit in A and its place in B's line.
+  Last,
+}
+
+/// `n` channels of capacity one, in the order of their addresses, with their receivers: none is a
+/// subscriber.
+#[cfg(not(loom))]
+fn by_address(n: usize) -> Vec<(Sender<Job>, Receiver<Job>)> {
+  let mut channels: Vec<(Sender<Job>, Receiver<Job>)> =
+    (0..n).map(|_| bounded::<Job>(cap(1)).unwrap()).collect();
+  channels.sort_by_key(|(tx, _)| tx.shared().address());
+  channels
+}
+
+/// `channel`, subscribed to `broadcast`.
+#[cfg(not(loom))]
+fn subscribed(broadcast: &Broadcast<Job>, (tx, rx): (Sender<Job>, Receiver<Job>)) -> Sub<Job> {
+  Sub {
+    id: broadcast.subscribe(tx.clone()).unwrap(),
+    tx,
+    rx,
+  }
+}
+
+/// A fan-out of two subscribers, in the order of their addresses, beside a third channel, open and
+/// no subscriber ([`a_full_subscriber_beside`]).
+#[cfg(not(loom))]
+struct Beside {
+  broadcast: Broadcast<Job>,
+  /// The first subscriber, which has room.
+  a: Sub<Job>,
+  /// The second, which holds an item.
+  b: Sub<Job>,
+  /// The third channel's sender.
+  free: Sender<Job>,
+  /// Its receiver, which keeps it open.
+  open: Receiver<Job>,
+}
+
+/// A, which has room, and B, which holds an item, subscribers in the order of their addresses,
+/// beside a third channel, open and no subscriber, which sorts as `free` says.
+#[cfg(not(loom))]
+fn a_full_subscriber_beside(free: Free) -> Beside {
+  let mut channels = by_address(3);
+  let (tx, rx) = match free {
+    Free::First => channels.remove(0),
+    Free::Last => channels.pop().unwrap(),
+  };
+  let broadcast = Broadcast::<Job>::new();
+  let b = subscribed(&broadcast, channels.pop().unwrap());
+  let a = subscribed(&broadcast, channels.pop().unwrap());
+  b.tx.try_send(Single, Job(0)).unwrap();
+  Beside {
+    broadcast,
+    a,
+    b,
+    free: tx,
+    open: rx,
+  }
+}
+
+/// Where a law's hook runs, in a send through its broadcast.
+#[cfg(not(loom))]
+#[derive(Clone, Copy)]
+enum Hook {
+  /// Right after a reconcile, with every lock let go: before the send reads the version again.
+  AfterAReconcile,
+  /// In a wait's poll, right before it listens.
+  BeforeAListen,
+}
+
+/// Arms the hook `at` on `broadcast` for `left` runs more: each run counts itself in `runs`, takes
+/// `z` into the set or out of it, by turns, and arms the hook again, for one run fewer.
+#[cfg(not(loom))]
+fn arm_toggles_at(
+  at: Hook,
+  broadcast: &Broadcast<Job>,
+  z: Sender<Job>,
+  subscribed: Option<SubscriberId>,
+  runs: StdArc<AtomicUsize>,
+  left: usize,
+) {
+  let Some(left) = left.checked_sub(1) else {
+    return;
+  };
+  let handle = broadcast.clone();
+  let run = move || {
+    runs.fetch_add(1, SeqCst);
+    let subscribed = match subscribed {
+      Some(id) => {
+        assert!(handle.unsubscribe(id), "the channel was a subscriber");
+        None
+      }
+      None => Some(handle.subscribe(z.clone()).unwrap()),
+    };
+    arm_toggles_at(at, &handle, z, subscribed, runs, left);
+  };
+  match at {
+    Hook::AfterAReconcile => broadcast.after_a_reconcile(run),
+    Hook::BeforeAListen => broadcast.before_a_listen(run),
+  }
+}
+
+/// A door's walks, and each poll of its wait, go back for the present set once at most, whatever
+/// the set does between a reconcile and the next read of the version. A has room and B holds an
+/// item. A hook that runs right after every reconcile of a send takes a channel that sorts before
+/// both into the set or out of it, by turns, eight times at most: a send that went back at every
+/// change would reconcile nine times. The handle has seen no set, so a door's first walk takes the
+/// set under the lock, and that first taking is no going back.
+///
+/// - A deadline, or a limit, that has come at its first look: `reserve_parked`, `send_parked`,
+///   `reserve_until` and `send_until` each answer `Timeout`, and the hook had run twice by that
+///   look, for the first walk's taking of the set and its one going back.
+/// - A deadline that comes at its second look: `reserve_parked` and `send_parked` answer `Timeout`,
+///   and the hook had run three times by then. The door's walk that spins went back no more, and
+///   took no unit; the wait's one poll went back once, and answered `Pending` to its driver.
+///
+/// Each door holds nothing after, and is in no line.
+#[cfg(not(loom))]
+#[test]
+fn a_change_after_each_reconcile_keeps_no_door_from_its_deadline() {
+  for (door, fires) in [
+    ("reserve_parked", 1),
+    ("send_parked", 1),
+    ("reserve_until", 1),
+    ("send_until", 1),
+    ("reserve_parked", 2),
+    ("send_parked", 2),
+  ] {
+    let Beside {
+      broadcast,
+      a,
+      b,
+      free: z,
+      open: _open,
+    } = a_full_subscriber_beside(Free::First);
+    let runs = StdArc::new(AtomicUsize::new(0));
+    arm_toggles_at(Hook::AfterAReconcile, &broadcast, z, None, runs.clone(), 8);
+    let tally = Tally::default();
+    let looked = Cell::new(None);
+    let script = Scripted::with(&tally, fires, fires, || looked.set(Some(runs.load(SeqCst))));
+    let timed_out = match door {
+      "reserve_parked" => matches!(
+        broadcast.reserve_parked(Single, &script),
+        Err(ReserveTimeoutError::Timeout)
+      ),
+      "send_parked" => matches!(
+        broadcast.send_parked(Single, Job(1), &script),
+        Err(SendTimeoutError::Timeout(Job(1)))
+      ),
+      "reserve_until" => matches!(
+        poll_with(&mut broadcast.reserve_until(Single, script), Waker::noop()),
+        Poll::Ready(Err(ReserveTimeoutError::Timeout))
+      ),
+      _ => matches!(
+        poll_with(
+          &mut broadcast.send_until(Single, Job(1), script),
+          Waker::noop()
+        ),
+        Poll::Ready(Err(SendTimeoutError::Timeout(Job(1))))
+      ),
+    };
+    assert!(
+      timed_out,
+      "{door} at look {fires}: the door answered `Timeout`"
+    );
+    assert_eq!(
+      looked.get(),
+      Some(fires + 1),
+      "{door} at look {fires}: the reconciles by the door's look, each a run of the hook"
+    );
+    assert_eq!(reading(&a).1, 0, "{door} at look {fires}: A's unit is back");
+    assert_eq!(
+      reading(&b).3,
+      0,
+      "{door} at look {fires}: the door is in no line"
+    );
+  }
+}
+
+/// A wait's poll goes back for the present set once at most, whatever the set does right before
+/// each of its listens. Where it would go back again, it keeps its unit and its place in line,
+/// wakes its own waker, and answers `Pending`, so that its driver looks at the deadline or the
+/// limit before the next poll. A has room, B holds an item, and a channel sorts after both. A hook
+/// that runs in a wait's poll right before it listens takes that channel into the set or out of
+/// it, by turns, eight times at most: a poll that went back at every change would listen nine
+/// times. A change after B keeps the send's unit in A, and its place in B's line. The deadline, and
+/// the limit, come at their second look.
+///
+/// - `reserve_parked` and `send_parked` answer `Timeout`, and the hook had run twice by the second
+///   look: their wait's one poll listened twice.
+/// - `reserve_until` and `send_until`: the first poll answers `Pending`, with the hook run twice,
+///   its waker woken, A's unit held, and the door in B's line. The second answers `Timeout`, and the
+///   hook had run three times by the limit's second look.
+///
+/// Each door holds nothing after, and is in no line.
+#[cfg(not(loom))]
+#[test]
+fn a_change_before_each_listen_keeps_no_wait_from_its_deadline() {
+  for door in [
+    "reserve_parked",
+    "send_parked",
+    "reserve_until",
+    "send_until",
+  ] {
+    let Beside {
+      broadcast,
+      a,
+      b,
+      free: c,
+      open: _open,
+    } = a_full_subscriber_beside(Free::Last);
+    let runs = StdArc::new(AtomicUsize::new(0));
+    arm_toggles_at(Hook::BeforeAListen, &broadcast, c, None, runs.clone(), 8);
+    let tally = Tally::default();
+    let looked = Cell::new(None);
+    let script = Scripted::with(&tally, 2, 2, || looked.set(Some(runs.load(SeqCst))));
+    let (probe, waker) = Probe::new();
+    // The first poll of a door with a limit: its first walk, a look at the limit, and its wait's
+    // first poll, which goes back once and hands the wait back to its driver.
+    let first_poll = |waits: bool| {
+      assert!(waits, "{door}: the first poll waits");
+      assert!(
+        probe.take(),
+        "{door}: the poll that went back no more woke its own waker"
+      );
+      assert_eq!(
+        runs.load(SeqCst),
+        2,
+        "{door}: the first poll listened twice"
+      );
+      assert_eq!(reading(&a).1, 1, "{door}: the wait holds A's unit");
+      assert_eq!(reading(&b).3, 1, "{door}: the wait stands in B's line");
+    };
+    let (timed_out, expected) = match door {
+      "reserve_parked" => (
+        matches!(
+          broadcast.reserve_parked(Single, &script),
+          Err(ReserveTimeoutError::Timeout)
+        ),
+        2,
+      ),
+      "send_parked" => (
+        matches!(
+          broadcast.send_parked(Single, Job(1), &script),
+          Err(SendTimeoutError::Timeout(Job(1)))
+        ),
+        2,
+      ),
+      "reserve_until" => {
+        let mut reserve = broadcast.reserve_until(Single, script);
+        first_poll(poll_with(&mut reserve, &waker).is_pending());
+        (
+          matches!(
+            poll_with(&mut reserve, &waker),
+            Poll::Ready(Err(ReserveTimeoutError::Timeout))
+          ),
+          3,
+        )
+      }
+      _ => {
+        let mut send = broadcast.send_until(Single, Job(1), script);
+        first_poll(poll_with(&mut send, &waker).is_pending());
+        (
+          matches!(
+            poll_with(&mut send, &waker),
+            Poll::Ready(Err(SendTimeoutError::Timeout(Job(1))))
+          ),
+          3,
+        )
+      }
+    };
+    assert!(timed_out, "{door}: the door answered `Timeout`");
+    assert_eq!(
+      looked.get(),
+      Some(expected),
+      "{door}: the listens by the door's second look, each a run of the hook"
+    );
+    assert_eq!(reading(&a).1, 0, "{door}: A's unit is back");
+    assert_eq!(reading(&b).3, 0, "{door}: the door left B's line");
+  }
+}
+
+/// A door with a deadline or a limit passes over the subscribers whose channels are closed, and is
+/// granted where every other one has room: a closed subscriber is no retry. Four channels, in the
+/// order of their addresses, subscribers all; the second has room, and the other three closed,
+/// their receivers dropped, before the door. With a deadline, or a limit, that has come already,
+/// each door answers at once, as `try_send` does, and never looks at its deadline or its limit:
+/// `reserve_parked` and `reserve_until` a permit, which sends; `send_parked` and `send_until`
+/// `Ok`. The subscriber with room holds the item, and the three departures are named.
+#[cfg(not(loom))]
+#[test]
+fn a_door_passes_over_closed_subscribers_to_its_grant() {
+  for door in [
+    "try_send",
+    "reserve_parked",
+    "send_parked",
+    "reserve_until",
+    "send_until",
+  ] {
+    let broadcast = Broadcast::<Job>::new();
+    let mut subs: Vec<Sub<Job>> = by_address(4)
+      .into_iter()
+      .map(|channel| subscribed(&broadcast, channel))
+      .collect();
+    let open = subs.remove(1);
+    // Each of the other three is closed here, by its receiver's drop.
+    let closed: Vec<SubscriberId> = subs.into_iter().map(|sub| sub.id).collect();
+    let tally = Tally::default();
+    let script = Scripted::at(&tally, 1);
+    let sent = match door {
+      "try_send" => broadcast.try_send(Single, Job(7)).is_ok(),
+      "reserve_parked" => broadcast
+        .reserve_parked(Single, &script)
+        .is_ok_and(|permit| permit.send(Job(7)).is_ok()),
+      "send_parked" => broadcast.send_parked(Single, Job(7), &script).is_ok(),
+      "reserve_until" => {
+        match poll_with(&mut broadcast.reserve_until(Single, script), Waker::noop()) {
+          Poll::Ready(Ok(permit)) => permit.send(Job(7)).is_ok(),
+          _ => false,
+        }
+      }
+      _ => matches!(
+        poll_with(
+          &mut broadcast.send_until(Single, Job(7), script),
+          Waker::noop()
+        ),
+        Poll::Ready(Ok(()))
+      ),
+    };
+    assert!(
+      sent,
+      "{door}: the door was refused where every open subscriber had room"
+    );
+    assert_eq!(
+      tally.looks.get(),
+      0,
+      "{door}: the door looked at its deadline or its limit"
+    );
+    assert_eq!(
+      take(&open),
+      Some(Job(7)),
+      "{door}: the open subscriber holds the item"
+    );
+    let departed: Vec<SubscriberId> = core::iter::from_fn(|| broadcast.take_departed()).collect();
+    assert!(
+      departed.len() == closed.len() && closed.iter().all(|id| departed.contains(id)),
+      "{door}: the closed subscribers departed, each once"
+    );
+  }
+}
+
+/// A try goes back for the present set as often as the set changes under it, and answers `Full`
+/// only of a subscriber: it has no deadline or limit to hold, and no budget. A has room, B holds an
+/// item, and a channel `z`, open, sorts before both. The try's first take, A's, subscribes `z`: B,
+/// read full, is read with the version moved, and the try goes back. Its next take, `z`'s,
+/// unsubscribes B: B, read full again, had left, and the try goes back a second time, where a
+/// budget of one would answer `Full`. `try_send` then commits to `z` and A, and `try_reserve` is
+/// granted on them and sends.
+#[cfg(not(loom))]
+#[test]
+fn a_try_answers_full_only_of_a_subscriber_whatever_the_set_does() {
+  for door in ["try_send", "try_reserve"] {
+    let Beside {
+      broadcast,
+      a,
+      b,
+      free: z,
+      open: z_rx,
+    } = a_full_subscriber_beside(Free::First);
+    let handle = broadcast.clone();
+    let b_id = b.id;
+    broadcast.after_a_take(move || {
+      handle.subscribe(z).unwrap();
+      let again = handle.clone();
+      handle.after_a_take(move || {
+        assert!(again.unsubscribe(b_id), "B was a subscriber");
+      });
+    });
+    let sent = match door {
+      "try_send" => broadcast.try_send(Single, Job(7)).is_ok(),
+      _ => broadcast
+        .try_reserve(Single)
+        .is_ok_and(|permit| permit.send(Job(7)).is_ok()),
+    };
+    assert!(
+      sent,
+      "{door}: the try answered `Full` of a channel that had left"
+    );
+    assert_eq!(
+      z_rx
+        .try_recv()
+        .unwrap()
+        .map(|received| received.into_item()),
+      Some(Job(7)),
+      "{door}: z holds the item"
+    );
+    assert_eq!(take(&a), Some(Job(7)), "{door}: A holds the item");
+    assert_eq!(take(&b), Some(Job(0)), "{door}: B holds its own item");
+    assert_eq!(take(&b), None, "{door}: and no other");
+  }
+}

@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index db8d287..302da9c 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1309,12 +1309,6 @@ impl Retries {
+   /// departure spends no retry; every other going back spends one, where one is left.
+   #[inline]
+   fn may(&mut self, back: Back) -> bool {
+-    if back == Back::Departed
+-      && let Some(free @ 1..) = &mut self.free
+-    {
+-      *free -= 1;
+-      return true;
+-    }
+     match &mut self.left {
+       None => true,
+       Some(0) => false,

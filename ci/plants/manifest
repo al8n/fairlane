@@ -258,3 +258,11 @@ a-take-does-not-read-the-setting.patch broadcast::tests::departures::a_take_trim
 a-discarded-departure-is-not-counted.patch broadcast::tests::departures::discard_keeps_no_name_and_counts_each
 a-trim-leaves-the-count-of-names-as-it-was.patch broadcast::tests::departures::a_trim_lowers_the_count_that_answers_none
 a-discarded-departure-trims-nothing.patch broadcast::tests::departures::a_departure_under_discard_drops_the_names_an_earlier_setting_kept
+a-walk-that-spins-is-walked-again.patch broadcast::tests::doors::a_walk_that_spins_is_one_backoff_whatever_the_set_does
+a-doors-first-walk-walks-again-without-end.patch broadcast::tests::doors::a_doors_first_walk_reads_its_deadline_whatever_the_set_does
+a-departure-is-a-retry.patch broadcast::tests::doors::a_door_passes_over_closed_subscribers_to_its_grant
+a-moved-version-spends-no-retry.patch broadcast::tests::doors::a_change_after_each_reconcile_keeps_no_door_from_its_deadline
+a-poll-goes-back-without-end.patch broadcast::tests::doors::a_change_before_each_listen_keeps_no_wait_from_its_deadline
+a-poll-goes-back-without-end.patch broadcast::tests::doors::a_change_after_each_reconcile_keeps_no_door_from_its_deadline
+a-poll-that-stops-wakes-nobody.patch broadcast::tests::doors::a_change_before_each_listen_keeps_no_wait_from_its_deadline
+a-try-walk-has-a-budget.patch broadcast::tests::doors::a_try_answers_full_only_of_a_subscriber_whatever_the_set_does

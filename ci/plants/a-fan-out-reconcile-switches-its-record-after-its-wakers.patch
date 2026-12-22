@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 12b1af7..0089013 100644
+index db8d287..627079f 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1470,11 +1470,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+@@ -1851,11 +1851,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
        }
      }
  
@@ -14,7 +14,7 @@ index 12b1af7..0089013 100644
      // The wakers: what the mark left owed to the sends that wait, first; then the reserves the
      // units were granted to; then the wakers the send lets go of, dropped. A reconcile that lets
      // no waker go, and installed no list, makes no `Wakes`.
-@@ -1492,7 +1487,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+@@ -1873,7 +1868,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
      };
      // The old snapshot, and the list the mark replaced: either may drop the fan-out's sender of
      // a channel that has left, and so close that channel.
@@ -22,7 +22,7 @@ index 12b1af7..0089013 100644
      drop(replaced);
      // The send tells its handle the set it took, with no lock of the fan-out's held: the next send
      // through that handle begins with this list. The pointer the handle replaces is let go after
-@@ -1503,6 +1497,10 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+@@ -1884,6 +1878,10 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
      if let Some(wakes) = wakes {
        wakes.finish();
      }
@@ -30,6 +30,6 @@ index 12b1af7..0089013 100644
 +    self.from = 0;
 +    self.held = keep;
 +    drop(old);
+     #[cfg(all(test, not(loom)))]
+     shared.run_after_a_reconcile();
    }
- 
-   /// The commit through this record, which holds one unit in every subscriber of its snapshot: the
