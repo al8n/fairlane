@@ -405,6 +405,8 @@ impl<T, S: Copy> LaneState<T, S> {
           #[cfg(test)]
           let _ = SNOOZES.try_with(|snoozes| snoozes.set(snoozes.get() + 1));
           backoff.snooze();
+          #[cfg(test)]
+          run_after_a_snooze();
         }
         Err(Cached::Refused(refusal)) => return self.reserved(Err(refusal)),
         Err(Cached::Full { granted }) => {
@@ -420,6 +422,8 @@ impl<T, S: Copy> LaneState<T, S> {
           #[cfg(test)]
           let _ = SNOOZES.try_with(|snoozes| snoozes.set(snoozes.get() + 1));
           backoff.snooze();
+          #[cfg(test)]
+          run_after_a_snooze();
         }
       }
     }
@@ -1349,6 +1353,27 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Drain<'_, T, L, Y> {
 std::thread_local! {
   /// The snoozes of the doors' spins on this thread. A `const` count with no destructor.
   static SNOOZES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+  /// Set by a law to run once, on this thread, right after the next snooze of a take that spins
+  /// ([`LaneState::reserve_behind_a_line`]): how a law frees room, or changes a fan-out's set,
+  /// while a door spins.
+  static AFTER_A_SNOOZE: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    const { core::cell::RefCell::new(None) };
+}
+
+/// Sets `hook` to run once, on this thread, right after the next snooze of a take that spins.
+#[cfg(all(test, not(loom)))]
+pub(crate) fn after_a_snooze(hook: impl FnOnce() + 'static) {
+  AFTER_A_SNOOZE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+/// Runs the hook of [`after_a_snooze`], where one is set on this thread. It is taken out of its
+/// place before it runs: it runs once.
+#[cfg(all(test, not(loom)))]
+fn run_after_a_snooze() {
+  let hook = AFTER_A_SNOOZE.with(|slot| slot.borrow_mut().take());
+  if let Some(hook) = hook {
+    hook();
+  }
 }
 
 /// The snoozes of the doors' spins on this thread so far: how a law tells whether a door spun.
