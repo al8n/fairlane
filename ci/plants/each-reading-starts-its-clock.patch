@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/clock/mod.rs b/fairlane/src/clock/mod.rs
+index adfd6b0..46f4c52 100644
+--- a/fairlane/src/clock/mod.rs
++++ b/fairlane/src/clock/mod.rs
+@@ -62,7 +62,7 @@ impl Monotonic {
+ impl Clock for Monotonic {
+   #[inline]
+   fn now(&self) -> Moment {
+-    Moment(saturating_nanos(START.get_or_init(Instant::now).elapsed()))
++    Moment(saturating_nanos(Instant::now().elapsed()))
+   }
+ }
+ 

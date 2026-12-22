@@ -447,7 +447,7 @@ impl MaxWait {
 }
 
 impl<L: Lane> Elapsed<L> {
-  /// `max_wait` for every lane, on a [`Monotonic`] clock started now.
+  /// `max_wait` for every lane, on the [`Monotonic`] clock.
   #[inline]
   pub fn new(max_wait: Duration) -> Self {
     Self::with_clock(max_wait, Monotonic::new())
@@ -485,7 +485,7 @@ impl<L: Lane, C> Elapsed<L, C> {
 }
 
 impl<L: Lane> Default for Elapsed<L> {
-  /// [`DEFAULT_MAX_WAIT`] for every lane, on a [`Monotonic`] clock started now.
+  /// [`DEFAULT_MAX_WAIT`] for every lane, on the [`Monotonic`] clock.
   #[inline]
   fn default() -> Self {
     Self::new(DEFAULT_MAX_WAIT)

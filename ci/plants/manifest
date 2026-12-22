@@ -281,3 +281,4 @@ either-needs-stamps-by-their-size.patch policy::tests::either_tests::either_need
 the-view-tests-the-stamps-size.patch channel::tests::lanes::a_policy_that_needs_no_stamp_is_shown_now
 the-cut-pops-ahead.patch channel::tests::lanes::a_choice_that_reads_no_stamp_pops_nothing_ahead
 a-take-past-the-lookahead-is-not-counted.patch channel::tests::lanes::an_item_taken_past_the_lookahead_gives_its_room_back
+each-reading-starts-its-clock.patch clock::tests::every_monotonic_counts_from_one_start

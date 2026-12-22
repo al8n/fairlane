@@ -1,10 +1,11 @@
 use core::time::Duration;
-use std::time::Instant;
+use std::{sync::OnceLock, time::Instant};
 
-/// A reading of a monotonic clock: nanoseconds since that clock's own start.
+/// A reading of a monotonic clock: nanoseconds since the start that clock counts from.
 ///
-/// Each clock starts at an instant of its own, so a moment of one clock means nothing beside a
-/// moment of another. A policy compares only the moments its own clock gave.
+/// Every [`Monotonic`] counts from one start, so the moments of any two of them compare. Any other
+/// [`Clock`] has a start of its own, and its moments mean nothing beside another clock's. A policy
+/// compares only the moments its own clock gave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Moment(u64);
 
@@ -36,33 +37,32 @@ pub trait Clock: Send + Sync + 'static {
   fn now(&self) -> Moment;
 }
 
-/// The machine's monotonic clock, started when the value is made.
-#[derive(Debug, Clone, Copy)]
-pub struct Monotonic {
-  start: Instant,
-}
+/// The start of every [`Monotonic`]. std's lock under loom too: no model reads this clock.
+static START: OnceLock<Instant> = OnceLock::new();
+
+/// The machine's monotonic clock. Every value reads the time since one start: the first reading of
+/// any `Monotonic` in the process. So moments of any two of them compare.
+///
+/// # Panics
+///
+/// Making one reads no clock. Where std has no clock, as on `wasm32-unknown-unknown`,
+/// [`now`](Clock::now) panics in `Instant::now`. In a channel whose policy reads this clock, that
+/// is at a commit to a lane that takes stamps ([`Policy::stamp`](crate::Policy::stamp)).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Monotonic(());
 
 impl Monotonic {
-  /// A clock whose moment 0 is now.
+  /// The clock. It reads nothing until its first [`now`](Clock::now).
   #[inline]
-  pub fn new() -> Self {
-    Self {
-      start: Instant::now(),
-    }
-  }
-}
-
-impl Default for Monotonic {
-  #[inline]
-  fn default() -> Self {
-    Self::new()
+  pub const fn new() -> Self {
+    Self(())
   }
 }
 
 impl Clock for Monotonic {
   #[inline]
   fn now(&self) -> Moment {
-    Moment(saturating_nanos(self.start.elapsed()))
+    Moment(saturating_nanos(START.get_or_init(Instant::now).elapsed()))
   }
 }
 
