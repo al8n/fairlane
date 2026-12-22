@@ -1,13 +1,13 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index ae7646d..65c4593 100644
+index 066210c..4a5413a 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1542,7 +1542,10 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1347,7 +1347,10 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      let original = if landed { None } else { slots.original() };
      // The copies that were not delivered are dropped as a `Vec` drops its items, under no catch:
      // every waker has run, and no waker's panic is raised yet.
 -    drop(slots);
-+    let mut slots = mem::ManuallyDrop::new(slots);
++    let mut slots = core::mem::ManuallyDrop::new(slots);
 +    for slot in slots.iter_mut() {
 +      drop(slot.item.take());
 +    }

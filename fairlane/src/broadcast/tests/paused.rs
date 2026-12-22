@@ -216,3 +216,21 @@ fn a_reserve_that_spans_an_unsubscribe_answers_full_of_no_channel_that_left() {
   );
   assert_eq!(broadcast.subscriber_count(), 0);
 }
+
+/// A mark that follows an install of the same hold withdraws the set's version again. Three
+/// subscribers. One hold takes the first out, installs the list without it, and takes the second
+/// out; inside the hold, after that second mark, the version reads no list's address. Once the
+/// hold has ended, the third is the set, the version is a list's, and the lock is free.
+#[test]
+fn a_mark_after_an_install_withdraws_the_version_again() {
+  let (broadcast, subs) = fanout::<u32>(&[1, 1, 1]);
+  let between =
+    broadcast.leave_twice_by_hand(subs[0].id, subs[1].id, || broadcast.version_is_a_lists());
+  assert!(
+    !between,
+    "the version read a list's address while a subscriber was marked in the hold"
+  );
+  assert_eq!(broadcast.order(), [subs[2].id]);
+  assert!(broadcast.version_is_a_lists());
+  assert!(broadcast.lock_is_free());
+}

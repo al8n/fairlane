@@ -1,13 +1,13 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index f80e455..86f375c 100644
+index 066210c..1f48174 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -607,7 +607,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
-         .map(|entry| entry.id);
-       match present {
-         // A refusal changes nothing. The sender is handed back once the lock is let go.
--        Some(id) => Ok((Err(AlreadySubscribed::new(id, sender)), None)),
-+        Some(id) => panic!("the channel is subscriber {id:?} already"),
-         // No room for its departure: nothing of the broadcast is changed. The sender is given back
-         // to be let go, and the panic waits for the lock to be let go.
-         None if !subscribers.room(shared) => Err(sender),
+@@ -474,7 +474,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+       .map(|entry| entry.id);
+     let joined = match present {
+       // A refusal changes nothing. The sender is handed back once the lock is let go.
+-      Some(id) => Err(Err(AlreadySubscribed::new(id, sender))),
++      Some(id) => panic!("the channel is subscriber {id:?} already"),
+       // No room for its departure: nothing of the broadcast is changed. The sender comes back to
+       // be let go, and the panic waits for the lock to be let go.
+       None => hold.admit(fresh, sender).map_err(Ok),

@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/broadcast/shared/hold.rs b/fairlane/src/broadcast/shared/hold.rs
+index 70889c7..a5a669d 100644
+--- a/fairlane/src/broadcast/shared/hold.rs
++++ b/fairlane/src/broadcast/shared/hold.rs
+@@ -389,7 +389,6 @@ impl<T, L: Lane, Y: Policy<L>> Hold<'_, T, L, Y> {
+     let old = mem::replace(&mut subscribers.list, next);
+     shared.set.version.store(version_of(&subscribers.list));
+     subscribers.waiting.notify_all();
+-    *withdrawn = false;
+     old
+   }
+ 

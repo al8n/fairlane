@@ -1,13 +1,13 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..3555077 100644
+index 066210c..991ec3c 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -372,7 +372,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+@@ -383,7 +383,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
    fn changed(&self, old: List<T, L, Y>) {
      let mut wakes = Wakes::new();
      self.dispatch(&mut wakes);
 -    drop(old);
-+    mem::forget(old);
++    core::mem::forget(old);
      wakes.finish();
    }
  

@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/broadcast/shared/hold.rs b/fairlane/src/broadcast/shared/hold.rs
+index 70889c7..7373823 100644
+--- a/fairlane/src/broadcast/shared/hold.rs
++++ b/fairlane/src/broadcast/shared/hold.rs
+@@ -435,6 +435,7 @@ impl<T, L: Lane, Y: Policy<L>> Hold<'_, T, L, Y> {
+ /// would in std.
+ impl<T, L: Lane, Y: Policy<L>> Drop for Hold<'_, T, L, Y> {
+   fn drop(&mut self) {
++    return;
+     if self.subscribers.is_none() || !self.withdrawn {
+       return;
+     }

@@ -1,15 +1,15 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index ae7646d..49a8d00 100644
+index 066210c..9182a01 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1908,8 +1908,12 @@ impl<T, L: Lane, Y: Policy<L>> Permit<T, L, Y> {
+@@ -1712,8 +1712,12 @@ impl<T, L: Lane, Y: Policy<L>> Permit<T, L, Y> {
      // of the item's `Clone` or a policy's `stamp`, the record goes first: every unit goes back,
      // and the reserves they are granted to are woken. Then the copies made so far are dropped,
      // and the item after them.
 -    let mut slots: Slots<T, Y::Stamp> = Slots::new(entries(&self.record.snapshot).len());
 -    let record = self.record;
 +    let mut record = self.record;
-+    let present = lock(&record.shared.subscribers).list.clone();
++    let present = record.shared.hold().list().clone();
 +    if let Some(list) = &mut record.snapshot {
 +      *list = present;
 +    }

@@ -562,3 +562,61 @@ fn mf9_a_subscriber_that_dies_never_holds_a_send_that_blocks() {
     drop(dead_tx);
   });
 }
+
+/// A commit that passes a subscriber over reads its mark only after the set's version was
+/// withdrawn. X of capacity 2 is the one subscriber, and a permit P holds one unit of it, so X has
+/// room while it is a subscriber. R unsubscribes X. C sends 7 through P, and then fills X with two
+/// items through a sender of its own. T asks for room without waiting. Where C's send passed X
+/// over and both fills landed, X was full only after it had left: T answers no `Full`.
+///
+/// A change that takes X out withdraws the version before it sets X's mark, in one hold. So T,
+/// whose snapshot may hold X, reads X full only after C's fills, which follow C's read of X's
+/// mark; and T reads the version again after that, finds it moved, and goes back for the present
+/// set.
+#[test]
+fn mf13_a_commit_that_passes_a_subscriber_over_finds_the_version_withdrawn() {
+  model_with_branches(20_000, || {
+    let (x_tx, x_rx) = bounded::<u8>(NonZeroUsize::new(2).unwrap()).unwrap();
+    let broadcast = Broadcast::<u8>::new();
+    let x_id = broadcast.subscribe(x_tx.clone()).unwrap();
+    let permit = broadcast.try_reserve(Single).unwrap();
+    let leaver = {
+      let broadcast = broadcast.clone();
+      thread::spawn(move || broadcast.unsubscribe(x_id))
+    };
+    let committer = {
+      let tx = x_tx.clone();
+      thread::spawn(move || {
+        let sent = permit.send(7);
+        let filled = tx.try_send(Single, 1).is_ok() && tx.try_send(Single, 2).is_ok();
+        (sent, filled)
+      })
+    };
+    let reserver = {
+      let broadcast = broadcast.clone();
+      thread::spawn(move || broadcast.try_reserve(Single).map(drop))
+    };
+    let left = leaver.join().unwrap();
+    let (sent, filled) = committer.join().unwrap();
+    let reserved = reserver.join().unwrap();
+
+    assert!(left, "the subscriber was there to take out");
+    if sent.is_err() && filled {
+      assert!(
+        !matches!(reserved, Err(TryReserveError::Full)),
+        "a reserve that never waits answered `Full` of a channel that a commit had passed over"
+      );
+    }
+    let snapshot = x_tx.snapshot();
+    assert_eq!(
+      (
+        snapshot.reserved(Single),
+        snapshot.queued(Single) + snapshot.remaining(Single)
+      ),
+      (0, 2),
+      "a unit of the channel that left is held, or counted twice"
+    );
+    assert_eq!(broadcast.subscriber_count(), 0);
+    drop(x_rx);
+  });
+}
