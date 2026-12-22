@@ -1,11 +1,11 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 12b1af7..94bd8ef 100644
+index bf68f4f..5101a4f 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1616,10 +1616,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
-         // The unit goes back. The waker of the reserve it was granted to is kept, and so is
-         // whether the pass left the wakes of others owed in that lane's line: its own dispatch
-         // delivers those, in the wake step, and none is copied here.
+@@ -1927,10 +1927,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+       let Some(copy) = copy else {
+         // The unit goes back. Where the pass left other wakes owed in that lane's line (`more`),
+         // the lane's own dispatch delivers them in the wake step.
 -        let Pass { first, more } = channel.lane_at(index).release();
 -        owes |= first.is_some() || more;
 -        slot.waker = first;

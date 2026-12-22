@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 0847d23..4766ce1 100644
+index bf68f4f..f9bb7b5 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1355,12 +1355,6 @@ impl Retries {
-   /// departure spends no retry; every other going back spends one, where one is left.
+@@ -1272,12 +1272,6 @@ impl Retries {
+   /// Whether the send may go back for the present set. A free departure spends no retry.
    #[inline]
    fn may(&mut self, back: Back) -> bool {
 -    if back == Back::Departed

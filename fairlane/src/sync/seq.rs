@@ -1,19 +1,16 @@
 //! The fan-out's answer words: cells whose every access is `SeqCst`.
 //!
-//! A door of the fan-out answers from five words: the set's version, a subscriber's mark, the
-//! count of the departures that can be taken, the count of those dropped untaken, and the
-//! departures' setting. Each answer is decided by a `SeqCst` step of one of them, or confirmed by
-//! one, at that step's place in `S`, the one total order of the `SeqCst` operations: so the call
-//! that follows an answer, through a step on any channel, sees what the answer saw. A weaker
-//! access of one of these words would let a caller observe an answer out of that order.
+//! A door of the fan-out answers from five words: the set's version, a subscriber's mark, the count
+//! of the departures that can be taken, the count of those dropped untaken, and the departures'
+//! setting. Each answer is decided or confirmed by a `SeqCst` step of one of them, at that step's
+//! place in `S`, the one total order of the `SeqCst` operations: so the call that follows an
+//! answer, through a step on any channel, sees what the answer saw. A weaker access would let a
+//! caller observe an answer out of that order.
 //!
-//! So each of the five is a cell of this module. The atomic inside a cell is private here, and no
-//! door takes an ordering: outside this module no access of such a word can be weaker than
-//! `SeqCst`, not even in the module of the fan-out's hold, which writes them. The ordering is
-//! written once, at each door below, and a reader checks these doors rather than every access.
+//! The atomic inside a cell is private here, and no door takes an ordering, so no access elsewhere
+//! can be weaker.
 //!
-//! Under loom a cell wraps loom's atomic, as every atomic of the crate does there. loom's `new` is
-//! no `const fn`, so a cell's is none either.
+//! loom's `new` is no `const fn`, so a cell's is none either.
 
 use super::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 

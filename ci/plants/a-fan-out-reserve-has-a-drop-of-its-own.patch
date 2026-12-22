@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index db8d287..9168024 100644
+index bf68f4f..add2447 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -2417,6 +2417,12 @@ pub struct Reserve<'a, T, L: Lane, Y: Policy<L>> {
+@@ -2311,6 +2311,12 @@ pub struct Reserve<'a, T, L: Lane, Y: Policy<L>> {
  /// No field is pinned.
  impl<T, L: Lane, Y: Policy<L>> Unpin for Reserve<'_, T, L, Y> {}
  
@@ -13,5 +13,5 @@ index db8d287..9168024 100644
 +}
 +
  impl<T, L: Lane, Y: Policy<L>> Reserve<'_, T, L, Y> {
-   /// A door's walk, on the reserve's own record, joining no line, taking at each subscriber as
-   /// `take` says, and going back for the present set where `retries`, the door's call's, let it: a
+   /// A door's walk, on the reserve's own record, joining no line ([`Record::try_now`]). On `Full`
+   /// the reserve keeps what the walk took: the door waits by polling this same reserve, or drops

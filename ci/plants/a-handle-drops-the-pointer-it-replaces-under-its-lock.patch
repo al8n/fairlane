@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 12b1af7..943922d 100644
+index bf68f4f..3bbbb90 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -490,8 +490,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+@@ -592,8 +592,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
    fn saw(&self, list: &List<T, L, Y>) {
      let fresh = sync::downgrade(list);
      counters::hit(Event::HandleLock);
@@ -11,4 +11,4 @@ index 12b1af7..943922d 100644
 +    *lock(&self.seen) = Some(fresh);
    }
  
-   /// This handle's heap slots, taken out for a commit through it, under its second lock, which is
+   /// This handle's heap slots, taken out for a commit through it. Empty where it keeps none yet,

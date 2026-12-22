@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index db8d287..6fa9db1 100644
+index bf68f4f..4d3bd56 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1582,7 +1582,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+@@ -1543,7 +1543,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
          match taken {
            Ok(()) => self.held += 1,
            Err(error::TryReserveError::Full) => {
@@ -10,4 +10,4 @@ index db8d287..6fa9db1 100644
 +            if self.taken_at(self.shared.set.version()) {
                return Err(TryReserveError::Full);
              }
-             // The version moved: the head reads it again, and goes back where `retries` let it.
+             continue 'walk;

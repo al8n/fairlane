@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/broadcast/doors.rs b/fairlane/src/broadcast/doors.rs
-index 060fb0a..17f6d80 100644
+index ca72598..8289c0c 100644
 --- a/fairlane/src/broadcast/doors.rs
 +++ b/fairlane/src/broadcast/doors.rs
-@@ -366,7 +366,7 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
-   /// is dropped with the answer, and gives back what its walk took.
+@@ -347,7 +347,7 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+   /// [`try_send`](Self::try_send), for the lane at `index` as a door resolved it.
    fn try_send_at(&self, index: usize, lane: L, item: T) -> Result<(), TrySendError<T>> {
      let mut direct = Direct::new(self, index, lane);
 -    match direct.try_now(Take::Once, &mut Retries::unbounded()) {
@@ -12,10 +12,10 @@ index 060fb0a..17f6d80 100644
          .send(item)
          .map_err(|SendError(item)| TrySendError::NoSubscribers(item)),
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index db8d287..cde1d14 100644
+index bf68f4f..fa6dc8e 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -881,7 +881,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+@@ -845,7 +845,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
    ) -> Result<Permit<T, L, Y>, TryReserveError> {
      let mut record = Record::new(self.shared.clone(), index, lane);
      // Refused, the record is dropped here, and its drop gives back what the walk took.

@@ -22,8 +22,7 @@ use core::{
 pub(crate) enum Stage<S, W> {
   /// Not polled yet.
   Start(S),
-  /// The door's own wait, made by the first poll's try: it may hold what that try took, and is in
-  /// no line until it is polled.
+  /// The door's own wait, made by the first poll's try: it may hold what that try took.
   Waiting(W),
   /// The door has answered: polled again, it answers `Pending`, and polls no limit.
   Answered,
@@ -79,9 +78,8 @@ pub(crate) trait Door {
   type Output;
 
   /// The door's try, once, at the first poll, with the stage at `Start`. It answers, and leaves the
-  /// stage `Answered`; or it puts the door's own wait in the stage, not yet polled, which may hold
-  /// what the try took, and answers `None`. Where the try unwinds, the stage is as the door left
-  /// it.
+  /// stage `Answered`; or it puts the door's own wait in the stage, not yet polled, and answers
+  /// `None`. Where the try unwinds, the stage is as the door left it.
   fn try_once(&self, stage: &mut Stage<Self::Start, Self::Wait>) -> Option<Self::Output>;
 
   /// Polls the door's own wait.

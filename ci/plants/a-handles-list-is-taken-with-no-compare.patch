@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 8232713..0f57c77 100644
+index bf68f4f..25a6d20 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1242,11 +1242,8 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
-   ///   sleeps. A version of zero, inside a hold that takes a subscriber out, is unequal at each.
+@@ -1616,11 +1616,8 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+   ///   fan-out's lock.
    fn begin(&mut self, handle: Option<&Broadcast<T, L, Y>>) -> bool {
      if let Some(list) = handle.and_then(Broadcast::pinned) {
 -      if version_of(&list) == self.shared.set.version() {

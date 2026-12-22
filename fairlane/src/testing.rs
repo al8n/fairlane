@@ -126,6 +126,23 @@ impl Probe {
   }
 }
 
+/// Disarms every law's hook on a broadcast, and on this thread, when it is dropped, on an unwind
+/// too. A law makes one before it arms a hook: a hook that outlived the law could hold a handle of
+/// the broadcast, and leak it.
+#[cfg(not(loom))]
+pub(crate) struct Disarm<'a, T, L: Lane, Y: crate::Policy<L>>(
+  pub(crate) &'a crate::Broadcast<T, L, Y>,
+);
+
+#[cfg(not(loom))]
+impl<T, L: Lane, Y: crate::Policy<L>> Drop for Disarm<'_, T, L, Y> {
+  fn drop(&mut self) {
+    self.0.disarm();
+    crate::reserves::disarm_relock();
+    crate::channel::disarm_snooze();
+  }
+}
+
 /// Polls `future` once with `waker`.
 pub(crate) fn poll_with<F: core::future::Future + Unpin>(
   future: &mut F,
@@ -134,12 +151,10 @@ pub(crate) fn poll_with<F: core::future::Future + Unpin>(
   core::pin::Pin::new(future).poll(&mut core::task::Context::from_waker(waker))
 }
 
-/// Runs `send` on a thread of its own beside a plain hold of the lock of `broadcast`'s fan-out,
-/// held on this thread: the hold is taken, the thread starts, and this thread waits for it under a
-/// bound of five seconds. Then the hold ends, and the thread is joined. Answers whether `send` had
-/// finished while the lock was held, beside what `send` answered: the caller asserts only after
-/// this returns. So a send that waits for the lock ends once the lock is let go, and a law fails by
-/// its own assertion, never by a hang.
+/// Runs `send` on a thread of its own while this one holds the lock of `broadcast`'s fan-out, for
+/// five seconds at most. Answers whether `send` had finished while the lock was held, beside what
+/// it answered. The thread is joined after the hold ends, so a send that waits for the lock fails
+/// its law by an assertion, never by a hang.
 #[cfg(not(loom))]
 pub(crate) fn beside_a_held_lock<T, L: Lane, Y: crate::Policy<L>, R: Send>(
   broadcast: &crate::Broadcast<T, L, Y>,
@@ -150,7 +165,7 @@ pub(crate) fn beside_a_held_lock<T, L: Lane, Y: crate::Policy<L>, R: Send>(
     let (worker, beside) = broadcast.hold_by_hand(|| {
       let worker = scope.spawn(move || {
         let answer = send();
-        // Nobody may wait for it any more: the bound has passed.
+        // The receiver is gone where the bound has passed.
         let _ = done.send(());
         answer
       });

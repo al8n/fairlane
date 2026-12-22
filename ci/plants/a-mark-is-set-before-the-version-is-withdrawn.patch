@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared/hold.rs b/fairlane/src/broadcast/shared/hold.rs
-index 70889c7..92ff7c0 100644
+index f3ab237..d1659d0 100644
 --- a/fairlane/src/broadcast/shared/hold.rs
 +++ b/fairlane/src/broadcast/shared/hold.rs
-@@ -195,8 +195,8 @@ fn mark<T, L: Lane, Y: Policy<L>>(
+@@ -204,8 +204,8 @@ fn mark<T, L: Lane, Y: Policy<L>>(
    withdrawn: &mut bool,
    entry: &Subscriber<T, L, Y>,
  ) {
@@ -11,4 +11,4 @@ index 70889c7..92ff7c0 100644
 +  withdraw(set, withdrawn);
  }
  
- /// The entry of `id` in `list` that has not left: a hold marks no other entry.
+ /// The entry of `id` in `list` that has not left.

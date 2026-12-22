@@ -402,8 +402,8 @@ fn a_door_with_a_limit_gives_up_and_holds_nothing_awaited() {
   drop(send);
 }
 
-/// A reserve of a subscriber's own channel, which the law stands in that subscriber's line: a
-/// door's competitor for the unit that its first walk took there.
+/// A reserve of a subscriber's own channel, in that subscriber's line: a door's competitor for the
+/// unit that its first walk took there.
 #[cfg(not(loom))]
 struct Competitor {
   reserve: StdArc<StdMutex<crate::sender::ReserveOwned<Job, Single, DefaultPolicy<Single>>>>,
@@ -413,9 +413,9 @@ struct Competitor {
 
 #[cfg(not(loom))]
 impl Competitor {
-  /// Two subscribers of one unit each, in the fan-out's order, the first empty and the second
-  /// full; and a competitor at the first. A hook stands it in the first subscriber's line, once,
-  /// right after the next walk that joins no line takes that subscriber's unit.
+  /// Two subscribers of one unit each, in the fan-out's order, the first empty and the second full.
+  /// A hook stands the competitor in the first one's line, once, right after the next walk that
+  /// joins no line takes that unit.
   fn behind_a_first_walk() -> (Broadcast<Job>, Vec<Sub<Job>>, Self) {
     let (broadcast, subs) = fanout::<Job>(&[1, 1]);
     subs[1].tx.try_send(Single, Job(0)).unwrap();
@@ -439,15 +439,14 @@ impl Competitor {
     )
   }
 
-  /// Whether the competitor still waits: polled once more, it is not granted.
+  /// Polls the competitor once more: whether it is not granted.
   fn waits(&self) -> bool {
     poll_with(&mut *self.reserve.lock().unwrap(), &self.waker).is_pending()
   }
 }
 
-/// What a door with a limit holds while it waits: polled twice, it is `Pending`, and each time its
-/// competitor at the first subscriber is not granted the unit there; once the door is dropped, that
-/// unit goes back, to the competitor.
+/// A door with a limit holds its first walk's unit while it waits, over two polls. Dropped, it
+/// gives the unit to the competitor.
 #[cfg(not(loom))]
 fn holds_its_first_walk<F: Future + Unpin>(door: &str, mut wait: F, competitor: &Competitor) {
   let (_, waker) = Probe::new();
@@ -472,18 +471,15 @@ fn holds_its_first_walk<F: Future + Unpin>(door: &str, mut wait: F, competitor: 
   assert!(!competitor.waits(), "{door}: the competitor holds the unit");
 }
 
-/// A door with a limit keeps what its first walk took, and waits there. Two subscribers of one
-/// unit each, the first empty and the second full. For `reserve_until`, `send_until` and
-/// `route_until`, each with a limit that never comes, the door's first walk takes the first
-/// subscriber's unit, a competitor of that subscriber's own channel joins its line behind the
-/// door, and the walk finds the second full. The door waits; the competitor is not granted the
-/// unit while it waits; once the door is dropped, the competitor is, and the door has left the
-/// second subscriber's line.
+/// A door with a limit keeps what its first walk took, and waits there: the competitor is not
+/// granted that unit while the door waits, and is once the door is dropped, which has then left the
+/// second subscriber's line too.
 #[cfg(not(loom))]
 #[test]
 fn a_door_with_a_limit_holds_what_its_first_walk_took_awaited() {
   for door in ["reserve_until", "send_until", "route_until"] {
     let (broadcast, subs, competitor) = Competitor::behind_a_first_walk();
+    let _hooks = Disarm(&broadcast);
     let tally = Tally::default();
     let never = Scripted::never(&tally);
     match door {
@@ -508,10 +504,9 @@ fn a_door_with_a_limit_holds_what_its_first_walk_took_awaited() {
 }
 
 /// Runs a blocking door on a thread of its own, on the set of [`Competitor::behind_a_first_walk`].
-/// The law waits, under a bound, until the second subscriber's line holds one sender, and polls
-/// the competitor then; then a receive from the second subscriber frees the door. Every reading
-/// is made before the door's thread is joined, and asserted after it, so that a door that waits
-/// anywhere else is freed all the same. Answers what `run` answered.
+/// Once the second subscriber's line holds one sender, under a bound, the law polls the competitor,
+/// and then frees the door by a receive there. Every reading is made before the door's thread is
+/// joined, and asserted after it, so that a door that waits elsewhere is freed all the same.
 #[cfg(not(loom))]
 fn blocks_holding_its_first_walk<R: Send>(
   door: &str,
@@ -546,15 +541,15 @@ fn blocks_holding_its_first_walk<R: Send>(
   })
 }
 
-/// A blocking door keeps what its first walk took, and waits there: `reserve_blocking`,
-/// `send_blocking` and `route_blocking`, each on a thread, as `blocks_holding_its_first_walk` has
-/// it. Each is granted once the second subscriber has room.
+/// A blocking door keeps what its first walk took, and waits there. Each is granted once the second
+/// subscriber has room.
 #[cfg(not(loom))]
 #[cfg_attr(miri, ignore = "real threads and a timeout")]
 #[test]
 fn a_blocking_door_holds_what_its_first_walk_took() {
   for door in ["reserve_blocking", "send_blocking", "route_blocking"] {
     let (broadcast, subs, competitor) = Competitor::behind_a_first_walk();
+    let _hooks = Disarm(&broadcast);
     let granted = blocks_holding_its_first_walk(door, &subs, &competitor, || match door {
       "reserve_blocking" => broadcast.reserve_blocking(Single).map(drop).is_ok(),
       "send_blocking" => broadcast.send_blocking(Single, Job(1)).is_ok(),
@@ -564,10 +559,8 @@ fn a_blocking_door_holds_what_its_first_walk_took() {
   }
 }
 
-/// A timed reserve keeps what its first walk took, and waits there: the body that both timed
-/// reserves run, through `reserve_deadline_blocking` with a far deadline and
-/// `reserve_timeout_blocking` with a long timeout, each on a thread, as
-/// `blocks_holding_its_first_walk` has it.
+/// A timed reserve keeps what its first walk took, and waits there: with a far deadline, and with a
+/// long timeout.
 #[cfg(not(loom))]
 #[cfg_attr(miri, ignore = "real threads and a timeout")]
 #[test]
@@ -575,6 +568,7 @@ fn a_timed_reserve_holds_what_its_first_walk_took() {
   let far = Duration::from_secs(3600);
   for door in ["reserve_deadline_blocking", "reserve_timeout_blocking"] {
     let (broadcast, subs, competitor) = Competitor::behind_a_first_walk();
+    let _hooks = Disarm(&broadcast);
     let granted = blocks_holding_its_first_walk(door, &subs, &competitor, || match door {
       "reserve_deadline_blocking" => broadcast
         .reserve_deadline_blocking(Single, Instant::now() + far)
@@ -589,9 +583,7 @@ fn a_timed_reserve_holds_what_its_first_walk_took() {
   }
 }
 
-/// A timed send keeps what its first walk took, and waits there: the body that the timed sends
-/// and routes run, through `send_deadline_blocking` and `route_deadline_blocking`, each with a far
-/// deadline, on a thread, as `blocks_holding_its_first_walk` has it.
+/// A timed send keeps what its first walk took, and waits there, with a far deadline.
 #[cfg(not(loom))]
 #[cfg_attr(miri, ignore = "real threads and a timeout")]
 #[test]
@@ -599,6 +591,7 @@ fn a_timed_send_holds_what_its_first_walk_took() {
   let far = Duration::from_secs(3600);
   for door in ["send_deadline_blocking", "route_deadline_blocking"] {
     let (broadcast, subs, competitor) = Competitor::behind_a_first_walk();
+    let _hooks = Disarm(&broadcast);
     let sent = blocks_holding_its_first_walk(door, &subs, &competitor, || match door {
       "send_deadline_blocking" => broadcast
         .send_deadline_blocking(Single, Job(1), Instant::now() + far)
@@ -611,15 +604,15 @@ fn a_timed_send_holds_what_its_first_walk_took() {
   }
 }
 
-/// A limit that has come gives back what the door's first walk took, with the door's answer. A
-/// limit ready at the door's first look, on `reserve_until`; and a deadline that has passed, on a
-/// timed reserve and on a timed send. Each door looks once and answers `Timeout`, a send's with its
-/// item; and its competitor was woken by then, and is granted the unit.
+/// A limit or a deadline that has come gives back what the door's first walk took, with the door's
+/// answer: each door looks once and answers `Timeout`, a send's with its item, and the competitor
+/// was woken by then, and is granted the unit.
 #[cfg(not(loom))]
 #[test]
 fn a_limit_that_has_come_gives_back_what_the_first_walk_took() {
   for door in ["reserve_until", "reserve_parked", "send_parked"] {
     let (broadcast, _subs, competitor) = Competitor::behind_a_first_walk();
+    let _hooks = Disarm(&broadcast);
     let tally = Tally::default();
     let come = Scripted::at(&tally, 1);
     let timed_out = match door {
@@ -646,14 +639,11 @@ fn a_limit_that_has_come_gives_back_what_the_first_walk_took() {
   }
 }
 
-/// A blocking door of a broadcast spins behind a line before it joins, as a channel's does. Two
-/// subscribers of one unit each; the second full, with a reserve of its own channel in its line,
-/// polled by hand. `reserve_blocking` runs on a thread: its first walk takes the first subscriber's
-/// unit, and at the second, where a reserve in line refuses it, takes again under its backoff
-/// before it joins. The law frees no room until the second subscriber's line holds two senders,
-/// and reads the first subscriber's unit held then. Then it takes the second subscriber's item,
-/// which grants the reserve in line; collects that reserve's permit and drops it, which grants the
-/// door; and joins. The door's count of snoozes, read on its own thread, is not zero.
+/// A blocking door of a broadcast spins behind a line before it joins, as a channel's does. The
+/// second subscriber is full, with a reserve of its own channel in its line. The law frees no room
+/// until that line holds two senders, and reads the first subscriber's unit held then. It then
+/// takes the second's item, which grants the reserve in line, and drops that permit, which grants
+/// the door. The door's count of snoozes, read on its own thread, is not zero.
 #[cfg(not(loom))]
 #[cfg_attr(miri, ignore = "real threads and a timeout")]
 #[test]
@@ -697,11 +687,9 @@ fn a_blocking_door_of_a_broadcast_spins_behind_a_line_before_it_joins() {
   assert!(granted, "the door was granted");
 }
 
-/// A blocking door of a broadcast waits out its bound at a full subscriber, as a channel's does at
-/// a full lane. The first law's set, with nobody in the second subscriber's line: the door's first
-/// walk takes the first subscriber's unit, and at the second, full, waits for a share of its lane
-/// before it takes with the truth. It then joins the second subscriber's line, and a receive there
-/// grants it. Its count of snoozes, read on its own thread, is not zero.
+/// A blocking door of a broadcast waits out its bound at a full subscriber with nobody in its line,
+/// as a channel's does at a full lane: its count of snoozes, read on its own thread, is not zero.
+/// It then joins the line, and a receive there grants it.
 #[cfg(not(loom))]
 #[cfg_attr(miri, ignore = "real threads and a timeout")]
 #[test]
@@ -732,9 +720,7 @@ fn a_blocking_door_of_a_broadcast_waits_out_its_bound_at_a_full_subscriber() {
   assert!(granted, "a receive there granted the door");
 }
 
-/// A timed door of a broadcast whose deadline has passed does not spin. The first law's set, and
-/// `reserve_deadline_blocking` with a deadline that has passed: it answers `Timeout`, and its walk
-/// made no snooze.
+/// A timed door of a broadcast whose deadline has passed answers `Timeout` with no snooze.
 #[cfg(not(loom))]
 #[test]
 fn a_timed_door_of_a_broadcast_whose_deadline_has_passed_does_not_spin() {
@@ -758,11 +744,8 @@ fn a_timed_door_of_a_broadcast_whose_deadline_has_passed_does_not_spin() {
   );
 }
 
-/// A direct door moves no count of the broadcast: its record borrows the fan-out's shared state.
-/// The count of the state's handles reads the same before and after `try_send`, `try_route` and
-/// `send_blocking`, and while a `send` future waits at a full subscriber. It reads one more while
-/// a permit of `try_reserve` is out, which owns a count, and the same again once that permit is
-/// sent.
+/// A direct door moves no count of the broadcast's shared state: not a try, a blocking send, nor a
+/// `send` future that waits at a full subscriber. A permit owns one count while it is out.
 #[cfg(not(loom))]
 #[test]
 fn a_direct_door_moves_no_count_of_the_broadcast() {
@@ -1688,10 +1671,9 @@ fn the_doors_futures_need_no_pin_and_show_themselves() {
   shows::<SendingUntil<'static, PhantomPinned, Single, DefaultPolicy<Single>, Limit>>();
 }
 
-/// A fan-out whose subscriber B stays full, beside channels that subscribe during a walk: in the
-/// order of their addresses, `later` channels, then A, which has room, then B, which holds an item.
-/// A and B are subscribers. Answers the broadcast, the later channels' senders, the highest last,
-/// and A and B.
+/// In the order of their addresses: `later` channels, no subscribers yet; then A, which has room,
+/// and B, which holds an item, both subscribers. Answers the later channels' senders, the highest
+/// last.
 #[cfg(not(loom))]
 fn before_a_full_subscriber(
   later: usize,
@@ -1713,10 +1695,9 @@ fn before_a_full_subscriber(
   (broadcast, later, a, b)
 }
 
-/// Arms the hook of a walk's take on `broadcast`. Each run counts itself in `runs`, subscribes the
-/// last channel of `later`, which sorts before every subscriber there is then, and arms the hook
-/// again with the rest. So a walk that is walked again takes from the front each time, and runs the
-/// hook once more.
+/// Arms the hook of a walk's take. Each run counts itself in `runs`, subscribes the last channel of
+/// `later`, which sorts before every subscriber there is then, and arms the hook again with the
+/// rest. So a walk that is walked again takes from the front, and runs the hook once more.
 #[cfg(not(loom))]
 fn arm_changes(broadcast: &Broadcast<Job>, mut later: Vec<Sender<Job>>, runs: StdArc<AtomicUsize>) {
   let handle = broadcast.clone();
@@ -1730,14 +1711,12 @@ fn arm_changes(broadcast: &Broadcast<Job>, mut later: Vec<Sender<Job>>, runs: St
 }
 
 /// A walk that spins is one backoff at a subscriber that stays full, whatever the set does: it is
-/// not walked again, and its door waits on its record. B stays full throughout. Each time a walk
-/// that joins no line takes a unit, a hook subscribes one more channel, which sorts before every
-/// subscriber, three times in all, so a walk that went back for the present set would walk from
-/// the front, and spin at B again.
+/// not walked again, and its door waits on its record. B stays full. Each take of a walk that joins
+/// no line subscribes one more channel at the front, three times in all, so a walk that went back
+/// for the present set would spin at B again.
 ///
-/// - The two first walks that spin, the reserve's and a sending door's record's, which the timed
-///   doors make once their deadline leaves time, each spin at B for as long as one walk does with
-///   no change, run the hook once, and answer `Full`. Each is then polled: it holds the room of
+/// - The walks that spin, a reserve's and a sending door's, each spin at B for as long as one walk
+///   does with no change, run the hook once, and answer `Full`. Polled then, each holds the room of
 ///   every subscriber before B, and stands in B's line.
 /// - `reserve_blocking` and `send_blocking`, each on a thread, do the same, and are granted once B
 ///   is drained.
@@ -1747,7 +1726,7 @@ fn arm_changes(broadcast: &Broadcast<Job>, mut later: Vec<Sender<Job>>, runs: St
 fn a_walk_that_spins_is_one_backoff_whatever_the_set_does() {
   use crate::broadcast::shared::{Direct, Retries, Take};
 
-  // One walk that spins at B, with no change of the set: the backoff that the others are held to.
+  // The backoff that the others are held to: one walk, with no change of the set.
   let backoff = {
     let (broadcast, _later, _a, _b) = before_a_full_subscriber(0);
     let mut reserve = broadcast.reserve(Single);
@@ -1766,6 +1745,7 @@ fn a_walk_that_spins_is_one_backoff_whatever_the_set_does() {
 
   for record in ["reserve", "sending"] {
     let (broadcast, later, a, b) = before_a_full_subscriber(3);
+    let _hooks = Disarm(&broadcast);
     let runs = StdArc::new(AtomicUsize::new(0));
     arm_changes(&broadcast, later, runs.clone());
     let mut reserve = broadcast.reserve(Single);
@@ -1797,6 +1777,7 @@ fn a_walk_that_spins_is_one_backoff_whatever_the_set_does() {
 
   for door in ["reserve_blocking", "send_blocking"] {
     let (broadcast, later, _a, b) = before_a_full_subscriber(3);
+    let _hooks = Disarm(&broadcast);
     let runs = StdArc::new(AtomicUsize::new(0));
     arm_changes(&broadcast, later, runs.clone());
     let (snoozed, granted, waited, drained) = std::thread::scope(|scope| {
@@ -1828,12 +1809,11 @@ fn a_walk_that_spins_is_one_backoff_whatever_the_set_does() {
   }
 }
 
-/// A timed door that meets a full subscriber while the set changes waits in that subscriber's
-/// line, and times out by its deadline. B stays full; the hook of a walk's take subscribes a
-/// channel before every subscriber, three times in all. `reserve_timeout_blocking` and
-/// `send_timeout_blocking`, each on a thread with a timeout of 300 ms: each spins at B for one
-/// backoff at most, stands in B's line, answers `Timeout` within its deadline and a margin, and
-/// holds nothing after.
+/// A timed door that meets a full subscriber while the set changes waits in that subscriber's line,
+/// and times out by its deadline. B stays full, and each take of a walk subscribes a channel at the
+/// front, three times in all. With a timeout of 300 ms, each door spins at B for one backoff at
+/// most, stands in B's line, answers `Timeout` within a margin of its deadline, and holds nothing
+/// after.
 #[cfg(not(loom))]
 #[cfg_attr(miri, ignore = "real threads and a timeout")]
 #[test]
@@ -1854,6 +1834,7 @@ fn a_timed_door_waits_out_its_deadline_while_the_set_changes() {
   let timeout = Duration::from_millis(300);
   for door in ["reserve_timeout_blocking", "send_timeout_blocking"] {
     let (broadcast, later, a, b) = before_a_full_subscriber(3);
+    let _hooks = Disarm(&broadcast);
     let runs = StdArc::new(AtomicUsize::new(0));
     arm_changes(&broadcast, later, runs);
     let (snoozed, timed_out, took, waited) = std::thread::scope(|scope| {
@@ -1899,10 +1880,9 @@ fn a_timed_door_waits_out_its_deadline_while_the_set_changes() {
   }
 }
 
-/// Arms the hook of a walk's take on `broadcast`, until `stop` reads true: each run takes `z` into
-/// the set or out of it, by turns, and arms the hook again. `z` sorts before every subscriber, so a
-/// walk that goes back for the present set walks from the front, and its first take runs the hook
-/// again: under such a walk, every walk changes the set.
+/// Arms the hook of a walk's take, until `stop` reads true: each run takes `z` into the set or out
+/// of it, by turns, and arms the hook again. `z` sorts before every subscriber, so a walk that goes
+/// back for the present set walks from the front, and changes the set again.
 #[cfg(not(loom))]
 fn arm_toggles(
   broadcast: &Broadcast<Job>,
@@ -1927,19 +1907,16 @@ fn arm_toggles(
 }
 
 /// A door with a deadline or a limit looks at it whatever the set does: its first walk goes back
-/// for the present set once at most. B stays full; the hook of every take of a walk that joins no
-/// line takes a channel that sorts before every subscriber into the set or out of it, by turns. The
-/// channel is open, so a walk takes a unit in it, and every take changes the set: a walk that went
-/// back for every change would never end. Each door, on a thread:
+/// for the present set once at most. B stays full, and every take of a walk changes the set at the
+/// front ([`arm_toggles`]), so a walk that went back for every change would never end.
 ///
-/// - `reserve_timeout_blocking` and `send_timeout_blocking`, with 200 ms, answer `Timeout` within
-///   a margin of their deadline: their first walk ended, the door read its deadline, and waited at
-///   B.
+/// - `reserve_timeout_blocking` and `send_timeout_blocking`, with 200 ms, answer `Timeout` within a
+///   margin of their deadline, having waited at B.
 /// - `reserve_until` and `send_until`, whose limit is complete already, answer `Timeout` at their
 ///   first poll.
 ///
-/// A watchdog stops the changes two seconds past the deadline, so a door whose first walk would not
-/// end still returns, and the law fails by its own assertion.
+/// A watchdog stops the changes two seconds past the deadline, so that a door whose first walk
+/// would not end still returns, and the law fails by its own assertion.
 #[cfg(not(loom))]
 #[cfg_attr(miri, ignore = "real threads and a timeout")]
 #[test]
@@ -1958,6 +1935,7 @@ fn a_doors_first_walk_reads_its_deadline_whatever_the_set_does() {
       free: z,
       open: _open,
     } = a_full_subscriber_beside(Free::First);
+    let _hooks = Disarm(&broadcast);
     let stop = StdArc::new(AtomicBool::new(false));
     arm_toggles(&broadcast, z, None, stop.clone());
     let (timed_out, took) = std::thread::scope(|scope| {
@@ -2006,8 +1984,7 @@ fn a_doors_first_walk_reads_its_deadline_whatever_the_set_does() {
   }
 }
 
-/// Where the channel that a law changes the set with sorts, against the two subscribers of
-/// [`a_full_subscriber_beside`].
+/// Where the third channel of [`a_full_subscriber_beside`] sorts, against the two subscribers.
 #[cfg(not(loom))]
 #[derive(Clone, Copy)]
 enum Free {
@@ -2017,8 +1994,7 @@ enum Free {
   Last,
 }
 
-/// `n` channels of capacity one, in the order of their addresses, with their receivers: none is a
-/// subscriber.
+/// `n` channels of capacity one, in the order of their addresses, with their receivers.
 #[cfg(not(loom))]
 fn by_address(n: usize) -> Vec<(Sender<Job>, Receiver<Job>)> {
   let mut channels: Vec<(Sender<Job>, Receiver<Job>)> =
@@ -2027,7 +2003,6 @@ fn by_address(n: usize) -> Vec<(Sender<Job>, Receiver<Job>)> {
   channels
 }
 
-/// `channel`, subscribed to `broadcast`.
 #[cfg(not(loom))]
 fn subscribed(broadcast: &Broadcast<Job>, (tx, rx): (Sender<Job>, Receiver<Job>)) -> Sub<Job> {
   Sub {
@@ -2037,8 +2012,7 @@ fn subscribed(broadcast: &Broadcast<Job>, (tx, rx): (Sender<Job>, Receiver<Job>)
   }
 }
 
-/// A fan-out of two subscribers, in the order of their addresses, beside a third channel, open and
-/// no subscriber ([`a_full_subscriber_beside`]).
+/// What [`a_full_subscriber_beside`] makes.
 #[cfg(not(loom))]
 struct Beside {
   broadcast: Broadcast<Job>,
@@ -2046,9 +2020,8 @@ struct Beside {
   a: Sub<Job>,
   /// The second, which holds an item.
   b: Sub<Job>,
-  /// The third channel's sender.
   free: Sender<Job>,
-  /// Its receiver, which keeps it open.
+  /// The third channel's receiver, which keeps it open.
   open: Receiver<Job>,
 }
 
@@ -2084,8 +2057,8 @@ enum Hook {
   BeforeAListen,
 }
 
-/// Arms the hook `at` on `broadcast` for `left` runs more: each run counts itself in `runs`, takes
-/// `z` into the set or out of it, by turns, and arms the hook again, for one run fewer.
+/// Arms the hook `at` for `left` runs more: each run counts itself in `runs`, takes `z` into the
+/// set or out of it, by turns, and arms the hook again.
 #[cfg(not(loom))]
 fn arm_toggles_at(
   at: Hook,
@@ -2118,17 +2091,15 @@ fn arm_toggles_at(
 
 /// A door's walks, and each poll of its wait, go back for the present set once at most, whatever
 /// the set does between a reconcile and the next read of the version. A has room and B holds an
-/// item. A hook that runs right after every reconcile of a send takes a channel that sorts before
-/// both into the set or out of it, by turns, eight times at most: a send that went back at every
-/// change would reconcile nine times. The handle has seen no set, so a door's first walk takes the
-/// set under the lock, and that first taking is no going back.
+/// item. Right after every reconcile, a hook takes a channel that sorts before both into the set or
+/// out of it, by turns, eight times at most: a send that went back at every change would reconcile
+/// nine times. The handle has seen no set, so a door's first walk takes the set under the lock, and
+/// that first taking is no going back.
 ///
-/// - A deadline, or a limit, that has come at its first look: `reserve_parked`, `send_parked`,
-///   `reserve_until` and `send_until` each answer `Timeout`, and the hook had run twice by that
-///   look, for the first walk's taking of the set and its one going back.
-/// - A deadline that comes at its second look: `reserve_parked` and `send_parked` answer `Timeout`,
-///   and the hook had run three times by then. The door's walk that spins went back no more, and
-///   took no unit; the wait's one poll went back once, and answered `Pending` to its driver.
+/// - A deadline, or a limit, that has come at its first look: the door answers `Timeout`, and the
+///   hook had run twice by then, for the first taking and the one going back.
+/// - A deadline that comes at its second look: the hook had run three times by then. The walk that
+///   spins went back no more, and took no unit; the wait's one poll went back once, and yielded.
 ///
 /// Each door holds nothing after, and is in no line.
 #[cfg(not(loom))]
@@ -2149,6 +2120,7 @@ fn a_change_after_each_reconcile_keeps_no_door_from_its_deadline() {
       free: z,
       open: _open,
     } = a_full_subscriber_beside(Free::First);
+    let _hooks = Disarm(&broadcast);
     let runs = StdArc::new(AtomicUsize::new(0));
     arm_toggles_at(Hook::AfterAReconcile, &broadcast, z, None, runs.clone(), 8);
     let tally = Tally::default();
@@ -2195,18 +2167,16 @@ fn a_change_after_each_reconcile_keeps_no_door_from_its_deadline() {
 
 /// A wait's poll goes back for the present set once at most, whatever the set does right before
 /// each of its listens. Where it would go back again, it keeps its unit and its place in line,
-/// wakes its own waker, and answers `Pending`, so that its driver looks at the deadline or the
-/// limit before the next poll. A has room, B holds an item, and a channel sorts after both. A hook
-/// that runs in a wait's poll right before it listens takes that channel into the set or out of
-/// it, by turns, eight times at most: a poll that went back at every change would listen nine
-/// times. A change after B keeps the send's unit in A, and its place in B's line. The deadline, and
-/// the limit, come at their second look.
+/// wakes its own waker, and answers `Pending`. A has room, B holds an item, and a channel sorts
+/// after both: right before each listen, a hook takes it into the set or out of it, by turns, eight
+/// times at most. A change after B keeps the send's unit in A, and its place in B's line. The
+/// deadline, and the limit, come at their second look.
 ///
 /// - `reserve_parked` and `send_parked` answer `Timeout`, and the hook had run twice by the second
 ///   look: their wait's one poll listened twice.
-/// - `reserve_until` and `send_until`: the first poll answers `Pending`, with the hook run twice,
-///   its waker woken, A's unit held, and the door in B's line. The second answers `Timeout`, and
-///   the hook had run three times by the limit's second look.
+/// - `reserve_until` and `send_until`: the first poll answers `Pending`, with the hook run twice
+///   and its waker woken. The second answers `Timeout`, with the hook run three times by the second
+///   look.
 ///
 /// Each door holds nothing after, and is in no line.
 #[cfg(not(loom))]
@@ -2225,6 +2195,7 @@ fn a_change_before_each_listen_keeps_no_wait_from_its_deadline() {
       free: c,
       open: _open,
     } = a_full_subscriber_beside(Free::Last);
+    let _hooks = Disarm(&broadcast);
     let runs = StdArc::new(AtomicUsize::new(0));
     arm_toggles_at(Hook::BeforeAListen, &broadcast, c, None, runs.clone(), 8);
     let tally = Tally::default();
@@ -2232,7 +2203,7 @@ fn a_change_before_each_listen_keeps_no_wait_from_its_deadline() {
     let script = Scripted::with(&tally, 2, 2, || looked.set(Some(runs.load(SeqCst))));
     let (probe, waker) = Probe::new();
     // The first poll of a door with a limit: its first walk, a look at the limit, and its wait's
-    // first poll, which goes back once and hands the wait back to its driver.
+    // first poll, which yields.
     let first_poll = |waits: bool| {
       assert!(waits, "{door}: the first poll waits");
       assert!(
@@ -2296,13 +2267,9 @@ fn a_change_before_each_listen_keeps_no_wait_from_its_deadline() {
   }
 }
 
-/// A door with a deadline or a limit passes over the subscribers whose channels are closed, and is
-/// granted where every other one has room: a closed subscriber is no retry. Four channels, in the
-/// order of their addresses, subscribers all; the second has room, and the other three closed,
-/// their receivers dropped, before the door. With a deadline, or a limit, that has come already,
-/// each door answers at once, as `try_send` does, and never looks at its deadline or its limit:
-/// `reserve_parked` and `reserve_until` a permit, which sends; `send_parked` and `send_until`
-/// `Ok`. The subscriber with room holds the item, and the three departures are named.
+/// A closed subscriber is no retry: a door passes over three closed subscribers of four, and is
+/// granted at the one with room. With a deadline, or a limit, that has come already, each door is
+/// granted at once, as `try_send` is, and never looks at it. The three departures are named.
 #[cfg(not(loom))]
 #[test]
 fn a_door_passes_over_closed_subscribers_to_its_grant() {
@@ -2319,7 +2286,6 @@ fn a_door_passes_over_closed_subscribers_to_its_grant() {
       .map(|channel| subscribed(&broadcast, channel))
       .collect();
     let open = subs.remove(1);
-    // Each of the other three is closed here, by its receiver's drop.
     let closed: Vec<SubscriberId> = subs.into_iter().map(|sub| sub.id).collect();
     let tally = Tally::default();
     let script = Scripted::at(&tally, 1);
@@ -2365,13 +2331,11 @@ fn a_door_passes_over_closed_subscribers_to_its_grant() {
   }
 }
 
-/// A try goes back for the present set as often as the set changes under it, and answers `Full`
-/// only of a subscriber: it has no deadline or limit to hold, and no budget. A has room, B holds an
-/// item, and a channel `z`, open, sorts before both. The try's first take, A's, subscribes `z`: B,
-/// read full, is read with the version moved, and the try goes back. Its next take, `z`'s,
-/// unsubscribes B: B, read full again, had left, and the try goes back a second time, where a
-/// budget of one would answer `Full`. `try_send` then commits to `z` and A, and `try_reserve` is
-/// granted on them and sends.
+/// A try has no budget: it goes back as often as the set changes under it, and answers `Full` only
+/// of a subscriber. A has room, B holds an item, and an open channel `z` sorts before both. The
+/// try's first take, A's, subscribes `z`; its next, `z`'s, unsubscribes B. Each time B is read full
+/// with the version moved, and the try goes back: a budget of one would answer `Full` at the
+/// second. The try is then granted on `z` and A.
 #[cfg(not(loom))]
 #[test]
 fn a_try_answers_full_only_of_a_subscriber_whatever_the_set_does() {
@@ -2383,6 +2347,7 @@ fn a_try_answers_full_only_of_a_subscriber_whatever_the_set_does() {
       free: z,
       open: z_rx,
     } = a_full_subscriber_beside(Free::First);
+    let _hooks = Disarm(&broadcast);
     let handle = broadcast.clone();
     let b_id = b.id;
     broadcast.after_a_take(move || {
@@ -2416,14 +2381,13 @@ fn a_try_answers_full_only_of_a_subscriber_whatever_the_set_does() {
   }
 }
 
-/// A broadcast that keeps every departure, over three channels of capacity one in the order of
-/// their addresses ([`one_subscriber_before_two_closed`]).
+/// What [`one_subscriber_before_two_closed`] makes.
 #[cfg(not(loom))]
 struct ClosingFirst {
   broadcast: Broadcast<Job>,
   /// A, the one subscriber, open.
   a: Sub<Job>,
-  /// B's sender and C's: closed channels, and no subscribers.
+  /// B's sender and C's.
   later: [Sender<Job>; 2],
 }
 
@@ -2446,8 +2410,8 @@ fn one_subscriber_before_two_closed() -> ClosingFirst {
   }
 }
 
-/// Arms the hook that runs right before `broadcast`'s next reconcile of a send takes the lock: it
-/// subscribes `later` there, in order. Answers the ids they get, written when the hook runs.
+/// Right before the next reconcile of a send takes the lock, subscribes `later`, in order. Answers
+/// the ids they get, written when the hook runs.
 #[cfg(not(loom))]
 fn subscribe_before_a_reconcile(
   broadcast: &Broadcast<Job>,
@@ -2464,9 +2428,8 @@ fn subscribe_before_a_reconcile(
   joined
 }
 
-/// What [`one_subscriber_before_two_closed`]'s broadcast holds after a send found A, B and C
-/// closed: the three departures, A's, B's and C's in that order, and then none; no departure
-/// missed; and no subscriber.
+/// After a send found A, B and C closed: the three departures, in that order, none missed, and no
+/// subscriber.
 #[cfg(not(loom))]
 fn every_closure_found_is_recorded(
   arm: &str,
@@ -2499,14 +2462,11 @@ fn every_closure_found_is_recorded(
 }
 
 /// A walk with no retry left still takes out a subscriber it found closed, and records its
-/// departure, before it stops: its budget decides whether it walks on, never whether a departure
-/// it found is recorded. A is the one subscriber, and the handle has seen the set: a send through
-/// it took A's room. A closes. `reserve_until`, whose limit is complete already, makes its first
-/// walk. It finds A closed, and a hook that runs right before that departure's reconcile subscribes
-/// B and C, both closed. The walk takes A out, a free departure, since the first snapshot it walked
-/// had one subscriber; then B, with its one retry; then finds C closed with none left. It takes C
-/// out all the same, and answers that the broadcast has no subscriber, at once, with no look at its
-/// limit.
+/// departure, before it stops. A, the one subscriber, closes; the handle has seen the set.
+/// `reserve_until`, whose limit is complete already, finds A closed, and a hook subscribes B and C,
+/// both closed, right before that departure's reconcile. The walk takes out A, a free departure,
+/// since the first snapshot it walked had one subscriber; then B, with its one retry; then C, with
+/// none left. It answers that the broadcast has no subscriber, with no look at its limit.
 #[cfg(not(loom))]
 #[test]
 fn a_walk_with_no_retry_left_still_records_a_departure_it_found() {
@@ -2515,8 +2475,8 @@ fn a_walk_with_no_retry_left_still_records_a_departure_it_found() {
     a,
     later,
   } = one_subscriber_before_two_closed();
-  // The door's walk begins with the set its handle saw, with no reconcile: its first is A's
-  // departure.
+  let _hooks = Disarm(&broadcast);
+  // So the door's walk begins with no reconcile: its first is A's departure.
   assert_eq!(broadcast.try_send(Single, Job(0)), Ok(()));
   assert!(a.rx.close(), "A was open");
   let joined = subscribe_before_a_reconcile(&broadcast, later);
@@ -2537,12 +2497,9 @@ fn a_walk_with_no_retry_left_still_records_a_departure_it_found() {
 }
 
 /// A poll with no retry left still takes out a subscriber it found closed, and records its
-/// departure, before it yields. A is the one subscriber, and full. `reserve_until`, whose limit
-/// never comes, waits in A's line. A hook is armed to run right before the next reconcile of a
-/// send, and A closes, which wakes the door. Its poll finds A closed, and the hook subscribes B and
-/// C, both closed, right before A's departure. The poll takes A out, a free departure; then B, with
-/// its one retry; then finds C closed with none left. It takes C out all the same, and yields. The
-/// door is dropped then.
+/// departure, before it yields. As in the law above for a walk, with A full and the door waiting in
+/// A's line, under a limit that never comes, when A closes. The poll takes out A, B and C, and
+/// yields.
 #[cfg(not(loom))]
 #[test]
 fn a_poll_with_no_retry_left_still_records_a_departure_it_found() {
@@ -2551,6 +2508,7 @@ fn a_poll_with_no_retry_left_still_records_a_departure_it_found() {
     a,
     later,
   } = one_subscriber_before_two_closed();
+  let _hooks = Disarm(&broadcast);
   a.tx.try_send(Single, Job(0)).unwrap();
   let tally = Tally::default();
   let mut door = broadcast.reserve_until(Single, Scripted::never(&tally));
@@ -2572,23 +2530,21 @@ fn a_poll_with_no_retry_left_still_records_a_departure_it_found() {
 }
 
 /// A poll that yields keeps its place in line with its own waker in it: a grant that comes before
-/// the next poll wakes the waker of the poll that yielded, and no earlier one. A is full, and B and
-/// C, later in the order, have room. A reserve polled with a first waker, W1, waits in A's line. B
-/// unsubscribes. Polled with a second waker, W2, the reserve goes back for the set with its one
-/// retry, and keeps its place at A; a hook that runs right after that reconcile unsubscribes C, so
-/// the poll may go back no more, and yields, still in A's line. A receive from A then grants the
-/// place: W2 is woken, and W1 is not.
+/// the next poll wakes that waker, and no earlier one. A is full, and B and C, later in the order,
+/// have room. A reserve polled with W1 waits in A's line. B unsubscribes. Polled with W2, the
+/// reserve goes back for the set with its one retry; a hook right after that reconcile unsubscribes
+/// C, so the poll yields. A receive from A then grants the place: W2 is woken, and W1 is not.
 ///
-/// - Polled again, the reserve collects the grant: a permit, whose drop gives the unit back.
-/// - Dropped instead, the reserve gives back the unit granted to its place.
-///
-/// Either way, A has its one unit of room again, once, and nobody waits in its line.
+/// Polled again, the reserve collects the grant, and the permit's drop gives the unit back; dropped
+/// instead, it gives the unit back itself. Either way, A has its one unit of room again, once, and
+/// nobody waits in its line.
 #[cfg(not(loom))]
 #[test]
 fn a_grant_after_a_poll_that_yields_wakes_that_polls_waker() {
   for arm in ["collected", "cancelled"] {
     let mut channels = by_address(3).into_iter();
     let broadcast = Broadcast::<Job>::new();
+    let _hooks = Disarm(&broadcast);
     let [a, b, c] = [(); 3].map(|()| subscribed(&broadcast, channels.next().unwrap()));
     a.tx.try_send(Single, Job(0)).unwrap();
     let mut reserve = broadcast.reserve(Single);
@@ -2643,8 +2599,7 @@ fn a_grant_after_a_poll_that_yields_wakes_that_polls_waker() {
   }
 }
 
-/// A limit that has come at its second poll, and nothing else: one that a door can carry to
-/// another thread.
+/// A limit that has come at its second poll, and can cross to another thread.
 #[cfg(not(loom))]
 struct ComesSecond(usize);
 
@@ -2664,20 +2619,19 @@ impl Future for ComesSecond {
 
 /// A poll that yields takes no lock of a line whose room a close has sealed: it does not wait for
 /// that closer, which may be paused inside the lock. A has room, X is full, and Y, later in the
-/// order, has room. `reserve_until`, whose limit comes at its second poll, takes A's unit and waits
-/// in X's line. Then a closer seals X's room and stays inside X's line's lock, on this thread; a
-/// second close marks X, and returns. Y unsubscribes. On another thread, the door is polled again.
-/// It goes back for the set with its one retry, and keeps its place at X; a hook that runs right
-/// after that reconcile subscribes Y again, so the poll may go back no more, and yields. It reads
-/// X's seal, and leaves its place, with the wake owed in it, to the closer. Its limit has come: it
-/// answers `Timeout`, and its drop gives A's unit back and leaves X's line, with no lock of X's
-/// line. All of it before the closer lets the lock go, under a bound of five seconds.
+/// order, has room. `reserve_until`, whose limit comes at its second poll, holds A's unit and waits
+/// in X's line. A closer seals X's room and stays inside X's line's lock, on this thread; a second
+/// close marks X. Y unsubscribes. On another thread, the door is polled again: it goes back for the
+/// set with its one retry, and a hook right after that reconcile subscribes Y again, so the poll
+/// yields. Its limit has come: it answers `Timeout`, gives A's unit back, and leaves X's line. All
+/// of it before the closer lets the lock go, under a bound of five seconds.
 #[cfg(not(loom))]
 #[cfg_attr(miri, ignore = "real threads and a timeout")]
 #[test]
 fn a_poll_that_yields_does_not_wait_for_a_paused_sealer() {
   let mut channels = by_address(3).into_iter();
   let broadcast = Broadcast::<Job>::new();
+  let _hooks = Disarm(&broadcast);
   let [a, x, y] = [(); 3].map(|()| subscribed(&broadcast, channels.next().unwrap()));
   x.tx.try_send(Single, Job(0)).unwrap();
   let mut door = broadcast.reserve_until(Single, ComesSecond(0));
@@ -2687,8 +2641,7 @@ fn a_poll_that_yields_does_not_wait_for_a_paused_sealer() {
   );
   assert_eq!(reading(&a).1, 1, "the door holds A's unit");
   assert_eq!(reading(&x).3, 1, "the door stands in X's line");
-  // The closer: X's room sealed, and X's line's lock held on this thread from here on, as by a
-  // closer paused before it lets the lock go.
+  // A closer of X, paused inside its line's lock.
   let paused = x.tx.shared().lane_at(0).seal_and_hold();
   assert!(x.rx.close(), "a second close marks X, and returns");
   assert!(broadcast.unsubscribe(y.id), "Y was a subscriber");
@@ -2728,20 +2681,19 @@ fn a_poll_that_yields_does_not_wait_for_a_paused_sealer() {
 }
 
 /// A refresh of a waker never touches a place that a close has closed: the place, and the wake owed
-/// in it, are the closer's, which delivers that wake. X is full, and Y and Z, later in the order,
-/// have room. A reserve polled with a waker A waits in X's line. Y unsubscribes. Polled with a
-/// waker B, the reserve goes back for the set with its one retry, and keeps its place at X; a hook
-/// right after that reconcile unsubscribes Z, so the poll may go back no more, and yields. Its
-/// refresh finds A in the place, clones B with the lock let go, and reads the seal clear again.
-/// Right then, before it takes the lock, a closer seals X's room, which closes the place with A's
-/// wake owed in it, and lets the lock go, its delivery still to come. Under the lock the refresh
-/// finds the place closed, and leaves it: the poll answers `Pending`, having woken B. The closer
-/// then delivers what it owes: A is woken, and B is not.
+/// in it, are the closer's. X is full, and Y and Z, later in the order, have room. A reserve polled
+/// with a waker A waits in X's line. Y unsubscribes. Polled with a waker B, the reserve goes back
+/// for the set with its one retry; a hook right after that reconcile unsubscribes Z, so the poll
+/// yields. Its refresh finds A in the place, clones B with the lock let go, and reads the seal
+/// clear again. Right then, before it takes the lock, a closer seals X's room, which closes the
+/// place with A's wake owed in it. The refresh finds the place closed, and leaves it. The closer
+/// then delivers: A is woken, and B is not.
 #[cfg(not(loom))]
 #[test]
 fn a_refresh_leaves_a_closed_place_and_its_wake_to_the_closer() {
   let mut channels = by_address(3).into_iter();
   let broadcast = Broadcast::<Job>::new();
+  let _hooks = Disarm(&broadcast);
   let [x, y, z] = [(); 3].map(|()| subscribed(&broadcast, channels.next().unwrap()));
   x.tx.try_send(Single, Job(0)).unwrap();
   let mut reserve = broadcast.reserve(Single);
@@ -2781,15 +2733,13 @@ fn a_refresh_leaves_a_closed_place_and_its_wake_to_the_closer() {
   assert_eq!(reading(&x).3, 0, "the reserve left X's line");
 }
 
-/// A walk that spins spins at a subscriber once at most in one call, whatever it reconciles: once
-/// it goes back for the present set, it takes as a try does. A, B and C in the order of their
-/// addresses. B and C subscribe, and a send through the handle fills both; then C closes. The walk
-/// starts at B, full: its first snooze runs a hook that subscribes A, below B, and receives B's
-/// item, so the spin ends with B's unit taken. At C, closed, the walk takes C out, a free
-/// departure, and takes the set that left: A leads it now, so B's unit goes back, and a hook right
-/// after that reconcile fills B again. The walk goes on over A and B as a try does: it takes A's
-/// unit, and answers `Full` at B, with no second spin there. One snooze in the whole call, the
-/// first spin's. Both records: a reserve's, and a direct door's.
+/// A walk that spins spins at a subscriber once at most in one call, whatever it reconciles. A, B
+/// and C are in the order of their addresses; B and C are subscribers, both full, and C is closed.
+/// The walk starts at B: its first snooze subscribes A and receives B's item, so the spin ends with
+/// B's unit taken. At C, the walk takes C out, and takes the set that left: A leads it now, so B's
+/// unit goes back, and a hook right after that reconcile fills B again. The walk goes on as a try
+/// does: it takes A's unit, and answers `Full` at B. One snooze in the whole call, for a reserve's
+/// record and for a direct door's.
 #[cfg(not(loom))]
 #[test]
 fn a_walk_that_spins_spins_at_a_subscriber_once_whatever_it_reconciles() {
@@ -2798,9 +2748,9 @@ fn a_walk_that_spins_spins_at_a_subscriber_once_whatever_it_reconciles() {
   for record in ["reserve", "sending"] {
     let mut channels = by_address(3).into_iter();
     let broadcast = Broadcast::<Job>::new();
+    let _hooks = Disarm(&broadcast);
     let (a_tx, _a_rx) = channels.next().unwrap();
     let [b, c] = [(); 2].map(|()| subscribed(&broadcast, channels.next().unwrap()));
-    // The handle sees the set, and B and C are full.
     assert_eq!(broadcast.try_send(Single, Job(0)), Ok(()));
     assert!(c.rx.close(), "C was open");
     let (handle, joins, receiver) = (broadcast.clone(), a_tx.clone(), b.rx.clone());
@@ -2857,25 +2807,26 @@ fn a_walk_that_spins_spins_at_a_subscriber_once_whatever_it_reconciles() {
 
 /// A timed door whose walk stopped for its budget walks no more in that call: with time left it
 /// goes straight to its wait, whose poll has a budget of its own. Ten channels, A to J in the order
-/// of their addresses; A, open, is the one subscriber, and every other but D is closed. The door's
-/// first walk takes A's unit, and a hook right after that take subscribes B, C, D and E. Its grant
-/// misses, and its one retry takes the set again; it takes B out, a free departure, since its first
-/// snapshot had one subscriber; it finds C closed with nothing left, takes C out all the same, and
-/// stops. The deadline's first look leaves time, and arms a hook that subscribes F to J right
-/// before the next reconcile. The door's walk that spins walks not at all. The wait's first poll
-/// begins with A, D and E: it takes D's unit, and finds E closed; the hook subscribes F to J then,
-/// and the poll takes E, F and G out, free, H with its retry, finds I closed with nothing left,
-/// takes it out, and yields. The deadline's second look finds it passed: `Timeout`. B, C, E, F,
-/// G, H and I departed, in that order; A, D and J are subscribers still; and A's and D's units are
-/// back. `send_parked` and `reserve_parked` alike.
+/// of their addresses, all closed but A, the one subscriber, and D.
+///
+/// - The first walk takes A's unit, and a hook right after that take subscribes B, C, D and E. The
+///   walk's grant misses, and its one retry takes the set again. It takes out B, a free departure,
+///   then C, with nothing left, and stops.
+/// - The deadline's first look leaves time, and arms a hook that subscribes F to J right before the
+///   next reconcile. The walk that spins walks not at all.
+/// - The wait's first poll takes D's unit, and finds E closed. It takes out E, F and G, free, H
+///   with its retry, and I with nothing left, and yields.
+/// - The deadline's second look finds it passed: `Timeout`. The departures are B, C, E, F, G, H and
+///   I, in that order; A, D and J are subscribers still; and A's and D's units are back.
 #[cfg(not(loom))]
 #[test]
 fn a_timed_door_stopped_by_its_budget_goes_straight_to_its_wait() {
   for door in ["send_parked", "reserve_parked"] {
     let mut channels = by_address(10).into_iter();
     let broadcast = Broadcast::<Job>::new();
+    let _hooks = Disarm(&broadcast);
     let a = subscribed(&broadcast, channels.next().unwrap());
-    // B to J, with their receivers, which keep D, the one left open, open.
+    // Their receivers keep D, the one left open, open.
     let others: Vec<(Sender<Job>, Receiver<Job>)> = channels.collect();
     for (at, (_, rx)) in others.iter().enumerate() {
       if at != 2 {

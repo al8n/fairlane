@@ -54,8 +54,7 @@ pub(crate) trait Target {
   /// A wait for room in the lane at `index`, holding `handle`. It joins no line until it is polled.
   fn wait(&self, handle: Self::Handle, index: usize, lane: Self::Lane) -> Self::Wait;
   /// Polls a wait, made of this target: the room once it is granted, which takes the wait's handle,
-  /// or the target's refusal. A broadcast's wait begins with the list this handle last saw, and
-  /// tells it the set it takes; a sender's reads nothing of `self`.
+  /// or the target's refusal.
   fn poll(&self, wait: &mut Self::Wait, cx: &mut Context<'_>) -> Poll<Result<Self::Unit, Refused>>;
   /// Room now, holding `handle`; or why not, with `handle` back. It joins no line: a routed sink's
   /// `start_send`, which cannot wait, takes room so. A take that walks several queues, and finds a

@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index db8d287..627079f 100644
+index bf68f4f..241d80e 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1851,11 +1851,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+@@ -1794,11 +1794,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
        }
      }
  
@@ -11,18 +11,18 @@ index db8d287..627079f 100644
 -    self.from = 0;
 -    self.held = keep;
 -
-     // The wakers: what the mark left owed to the sends that wait, first; then the reserves the
-     // units were granted to; then the wakers the send lets go of, dropped. A reconcile that lets
-     // no waker go, and installed no list, makes no `Wakes`.
-@@ -1873,7 +1868,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+     // The wakers: the sends that wait, where a list was installed, first; then the reserves the
+     // units were granted to; then the wakers the send lets go of, dropped.
+     let wakes = if replaced.is_none() && staged.is_empty() && left.is_none() && stored.is_none() {
+@@ -1815,7 +1810,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
      };
      // The old snapshot, and the list the mark replaced: either may drop the fan-out's sender of
      // a channel that has left, and so close that channel.
 -    drop(old);
      drop(replaced);
-     // The send tells its handle the set it took, with no lock of the fan-out's held: the next send
-     // through that handle begins with this list. The pointer the handle replaces is let go after
-@@ -1884,6 +1878,10 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+     // With no lock of the fan-out's held.
+     if let (Some(handle), Some(list)) = (handle, &self.snapshot) {
+@@ -1824,6 +1818,10 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
      if let Some(wakes) = wakes {
        wakes.finish();
      }

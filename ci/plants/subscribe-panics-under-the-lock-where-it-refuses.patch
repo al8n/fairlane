@@ -1,13 +1,13 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 066210c..1f48174 100644
+index bf68f4f..087462f 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -474,7 +474,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+@@ -676,7 +676,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+       .find(|entry| entry.sender.same_channel(&sender))
        .map(|entry| entry.id);
      let joined = match present {
-       // A refusal changes nothing. The sender is handed back once the lock is let go.
 -      Some(id) => Err(Err(AlreadySubscribed::new(id, sender))),
 +      Some(id) => panic!("the channel is subscriber {id:?} already"),
-       // No room for its departure: nothing of the broadcast is changed. The sender comes back to
-       // be let go, and the panic waits for the lock to be let go.
+       // No room for its departure, and nothing changed: the sender and the panic wait for the lock
+       // to be let go.
        None => hold.admit(fresh, sender).map_err(Ok),

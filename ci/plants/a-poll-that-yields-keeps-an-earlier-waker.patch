@@ -1,10 +1,10 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 0ae4447..d83577c 100644
+index bf68f4f..4da9990 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1543,17 +1543,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
-   /// before the wake. A drop that panics unwinds out of the poll, with the record whole: its place
-   /// holds this poll's waker.
+@@ -1468,17 +1468,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+   /// poll wakes this waker, and no earlier one. The waker the place held is dropped after the
+   /// line's lock. If that drop panics, the record is whole.
    fn yielded<R>(&self, cx: &Context<'_>) -> Poll<R> {
 -    if matches!(self.wait, Wait::Waiting { .. })
 -      && let Some(entry) = entries(&self.snapshot).get(self.held)

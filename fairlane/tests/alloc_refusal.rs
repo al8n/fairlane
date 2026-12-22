@@ -4,9 +4,8 @@
 //!   `Malformed::Capacity`, without aborting. During a call fairlane allocates as std does.
 //! - **A batch with nobody waiting** makes no allocator request: no waker is kept for a unit given
 //!   back to nobody.
-//! - **A broadcast's send through a warm handle** makes no allocator request: to eight subscribers,
-//!   whose slots beyond the inline ones are the handle's, kept from its last send; and to sixteen,
-//!   with a receive asleep in each, whose wakers the send keeps in those slots.
+//! - **A broadcast's send through a warm handle** makes no allocator request: its slots beyond the
+//!   inline ones, and the wakers it keeps in them, are in the handle's buffer.
 //!
 //! A global allocator counts every request, and refuses the one it is armed for. The binary has no
 //! test harness, so no other thread allocates meanwhile, and the requests are counted exactly.
@@ -186,7 +185,6 @@ fn a_batch_with_nobody_waiting_makes_no_allocator_request() {
   assert_eq!(requests, 0, "two lanes and more: no allocator request");
 }
 
-/// A broadcast of `subscribers` channels of capacity 4, and their receivers.
 fn fan_out(subscribers: usize) -> (Broadcast<u64>, Vec<Receiver<u64>>) {
   let broadcast = Broadcast::<u64>::new();
   let receivers = (0..subscribers)
@@ -199,10 +197,7 @@ fn fan_out(subscribers: usize) -> (Broadcast<u64>, Vec<Receiver<u64>>) {
   (broadcast, receivers)
 }
 
-/// A send through a handle to eight subscribers makes no allocator request, once one send has
-/// warmed the handle: the slots of the three subscribers beyond those a commit keeps inline are
-/// the handle's, kept from that send. The subscribers are made, and the first send taken out of
-/// each, before the count starts.
+/// Once one send has warmed the handle, a send to eight subscribers makes no allocator request.
 fn a_broadcast_send_to_eight_makes_no_allocator_request() {
   let (broadcast, receivers) = fan_out(8);
   broadcast.try_send(Single, 0).unwrap();
@@ -214,10 +209,8 @@ fn a_broadcast_send_to_eight_makes_no_allocator_request() {
   assert_eq!(requests, 0, "eight subscribers: no allocator request");
 }
 
-/// A send through a handle to sixteen subscribers, a receive asleep in each, makes no allocator
-/// request, once one round has warmed the handle and each receive's line: the send keeps the
-/// sixteen wakers it takes out in its slots, and wakes each. Each round puts a receive to sleep in
-/// every subscriber, sends, and takes the item; only the second round's send is counted.
+/// Once one round has warmed the handle and each receive's line, a send to sixteen subscribers, a
+/// receive asleep in each, makes no allocator request. Only the second round's send is counted.
 fn a_broadcast_send_that_wakes_sixteen_makes_no_allocator_request() {
   let (broadcast, receivers) = fan_out(16);
   let mut cx = Context::from_waker(Waker::noop());
