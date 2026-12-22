@@ -10,9 +10,10 @@
 //!   [`withdraw`] sets it and an install clears it, each with its store of the version. [`mark`],
 //!   the one store of any mark, withdraws first, so no mark is ever stored beside a list's address,
 //!   one that follows an install of the same hold included.
-//! - **A hold is given ids, and never an entry.** [`Hold::leave`] and [`Hold::depart`] find the
-//!   entry in the hold's own list, so a hold marks nothing but an entry of its own set.
-//!   [`Hold::admit`] is the one maker of an entry and its mark.
+//! - **A hold is given ids, and never an entry,** and, for a departure, the address of its channel
+//!   beside the id. [`Hold::leave`] and [`Hold::depart_at`] find the entry in the hold's own list,
+//!   so a hold marks nothing but an entry of its own set. [`Hold::admit`] is the one maker of an
+//!   entry and its mark.
 //! - **Every list a hold installs is built by [`built`],** from the hold's own present list,
 //!   without the marked entries. So no installed list holds a marked subscriber, or comes from a
 //!   stale list.
@@ -218,6 +219,21 @@ fn present<T, L: Lane, Y: Policy<L>>(
     .find(|entry| entry.id == id && !entry.left.is_set())
 }
 
+/// As [`present`], for a subscriber whose channel is at `address`: `list` is in the order of its
+/// channels' addresses, so only the entries of that address are looked at.
+fn present_at<T, L: Lane, Y: Policy<L>>(
+  list: &[Entry<T, L, Y>],
+  id: SubscriberId,
+  address: usize,
+) -> Option<&Entry<T, L, Y>> {
+  let from = list.partition_point(|present| present.address() < address);
+  list
+    .iter()
+    .skip(from)
+    .take_while(|entry| entry.address() == address)
+    .find(|entry| entry.id == id && !entry.left.is_set())
+}
+
 /// The one list a hold installs: the entries of `list` whose mark is not set, in their order, with
 /// `newcomer` at its address's place. Its room is reserved up front, so no size it asks for can
 /// overflow.
@@ -321,16 +337,34 @@ impl<T, L: Lane, Y: Policy<L>> Hold<'_, T, L, Y> {
     true
   }
 
-  /// The departure of the subscriber `id`, found closed by a send. False, with nothing changed,
-  /// where the list holds no such subscriber that has not left: many sends may find one dead
-  /// subscriber. The list without it is installed at the hold's end.
+  /// The departure of the subscriber `id`, whose channel, at `address`, a send found closed. False,
+  /// with nothing changed, where the list holds no such subscriber that has not left: many sends
+  /// may find one dead subscriber. The list without it is installed at the hold's end.
+  ///
+  /// The address finds its place by a binary search: a commit may record as many departures in one
+  /// hold as the list has entries.
+  pub(super) fn depart_at(&mut self, id: SubscriberId, address: usize) -> bool {
+    self.depart_found(|list| present_at(list, id, address))
+  }
+
+  /// [`depart_at`](Self::depart_at) by the id alone, with a scan of the list: the laws' reference.
+  #[cfg(all(test, not(loom)))]
+  pub(super) fn depart(&mut self, id: SubscriberId) -> bool {
+    self.depart_found(|list| present(list, id))
+  }
+
+  /// The departure of the entry that `find` finds in the hold's own list. False, with nothing
+  /// changed, where it finds none.
   ///
   /// The order is load-bearing: the version withdrawn, the departure counted, the ids beyond the
   /// setting trimmed, and the mark last. A send that passes this subscriber over reads the mark
   /// with no lock, and `S` places that read after the count, so the call that follows its answer
   /// finds the departure counted. The trim runs under every setting, so ids that an earlier, larger
   /// setting kept are dropped here too.
-  pub(super) fn depart(&mut self, id: SubscriberId) -> bool {
+  fn depart_found(
+    &mut self,
+    find: impl FnOnce(&[Entry<T, L, Y>]) -> Option<&Entry<T, L, Y>>,
+  ) -> bool {
     let Self {
       subscribers,
       shared,
@@ -341,7 +375,7 @@ impl<T, L: Lane, Y: Policy<L>> Hold<'_, T, L, Y> {
     };
     // The list and the queue are borrowed apart: nothing is cloned or dropped under the lock.
     let Subscribers { list, departed, .. } = subscribers;
-    let Some(entry) = present(list, id) else {
+    let Some(entry) = find(list) else {
       return false;
     };
     withdraw(&shared.set, withdrawn);
@@ -355,7 +389,7 @@ impl<T, L: Lane, Y: Policy<L>> Hold<'_, T, L, Y> {
           .grown_withdrawn
           .fetch_add(1, crate::sync::Ordering::SeqCst);
       }
-      departed.push_back(id);
+      departed.push_back(entry.id);
       shared.set.recorded.add(1);
     }
     trim(&shared.set, departed, bound);

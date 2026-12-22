@@ -177,3 +177,154 @@ fn a_trim_lowers_the_count_that_answers_none() {
   );
   assert_eq!(taken, None);
 }
+
+/// A departure found by its channel's address is the one a scan finds by its id. Two broadcasts
+/// over the same channels take the same steps in a random order, one through each door, and read
+/// the same after each. An id that left is refused by both, where its channel has subscribed again
+/// too: that one is at the same address under a new id.
+#[cfg(not(loom))]
+#[test]
+fn a_departure_found_by_its_address_is_the_one_a_scan_finds() {
+  const CHANNELS: usize = 8;
+  let seeds = if cfg!(miri) { 6 } else { 300 };
+  for seed in 0..seeds {
+    let mut rng = crate::testing::Rng::new(seed);
+    let setting = [Departures::All, latest(3), Departures::Discard][(seed % 3) as usize];
+    let scanned = Broadcast::<u32>::with_departures(setting);
+    let searched = Broadcast::<u32>::with_departures(setting);
+    let channels: Vec<_> = (0..CHANNELS)
+      .map(|_| bounded::<u32>(cap(1)).unwrap())
+      .collect();
+    // Every subscription so far: its channel, and its id in each broadcast. The two broadcasts'
+    // ids differ, so they are compared by their place here.
+    let mut joined: Vec<(usize, SubscriberId, SubscriberId)> = Vec::new();
+    // Each channel's subscription that has not left, by its place in `joined`.
+    let mut present = [None::<usize>; CHANNELS];
+
+    for step in 0..64 {
+      let at = format!("seed {seed}, step {step}");
+      // The first steps subscribe every channel.
+      let channel = if step < CHANNELS {
+        step
+      } else {
+        rng.below(CHANNELS)
+      };
+      let tx = &channels[channel].0;
+      let address = tx.shared().address();
+      if let Some(place) = present[channel].take() {
+        let (_, one, other) = joined[place];
+        assert_eq!(
+          (
+            scanned.depart_by_hand(one, || {}),
+            searched.depart_at_by_hand(other, address, || {})
+          ),
+          (Some(()), Some(())),
+          "{at}: a present subscriber departs through both doors"
+        );
+      } else {
+        present[channel] = Some(joined.len());
+        joined.push((
+          channel,
+          scanned.subscribe(tx.clone()).unwrap(),
+          searched.subscribe(tx.clone()).unwrap(),
+        ));
+      }
+      for (place, &(of, one, other)) in joined.iter().enumerate() {
+        if of == channel && present[channel] != Some(place) {
+          assert_eq!(
+            (
+              scanned.depart_by_hand(one, || {}),
+              searched.depart_at_by_hand(other, address, || {})
+            ),
+            (None, None),
+            "{at}: an id that left departs through neither door"
+          );
+        }
+      }
+
+      let place_of_one =
+        |id: SubscriberId| joined.iter().position(|&(_, one, _)| one == id).unwrap();
+      let place_of_other = |id: SubscriberId| {
+        joined
+          .iter()
+          .position(|&(_, _, other)| other == id)
+          .unwrap()
+      };
+      let one: Vec<_> = scanned.order().into_iter().map(place_of_one).collect();
+      let other: Vec<_> = searched.order().into_iter().map(place_of_other).collect();
+      assert_eq!(one, other, "{at}: the subscribers");
+      assert_eq!(
+        scanned.departures_held(),
+        searched.departures_held(),
+        "{at}: the departures' queue"
+      );
+      // One take now and then, so that the queue also grows past a bound; and at the end, every one.
+      let takes = if step == 63 {
+        joined.len()
+      } else {
+        usize::from(rng.one_in(4))
+      };
+      for _ in 0..takes {
+        assert_eq!(
+          scanned.take_departed().map(place_of_one),
+          searched.take_departed().map(place_of_other),
+          "{at}: the oldest departure"
+        );
+      }
+      assert_eq!(
+        scanned.missed_departures(),
+        searched.missed_departures(),
+        "{at}: the departures missed"
+      );
+    }
+  }
+}
+
+/// A commit records every subscriber it finds closed, in the list's order, and no other. The permit
+/// is taken while all forty are open. Then every one closes, or every second one, and one send
+/// takes them out, under a setting that keeps them all and one that keeps the latest three.
+#[test]
+fn a_commit_records_every_subscriber_it_finds_closed() {
+  for (every, bound) in [(1, 1024), (2, 1024), (1, 3), (2, 3)] {
+    let (broadcast, subs) = fanout::<u32>(&[1; 40]);
+    broadcast.set_departures(latest(bound));
+    let (_, waker) = Probe::new();
+    let mut reserve = broadcast.reserve(Single);
+    let Poll::Ready(Ok(permit)) = poll_with(&mut reserve, &waker) else {
+      panic!("every subscriber is open and has room");
+    };
+
+    let mut closed = Vec::new();
+    let mut open = Vec::new();
+    for (place, sub) in subs.into_iter().enumerate() {
+      if place % every == 0 {
+        drop(sub.rx);
+        closed.push(sub.id);
+      } else {
+        open.push(sub);
+      }
+    }
+    let answer = if open.is_empty() {
+      Err(SendError(7))
+    } else {
+      Ok(())
+    };
+    assert_eq!(permit.send(7), answer);
+
+    let dropped = closed.len().saturating_sub(bound);
+    assert_eq!(broadcast.missed_departures(), dropped as u64);
+    for &id in &closed[dropped..] {
+      assert_eq!(broadcast.take_departed(), Some(id));
+    }
+    assert_eq!(broadcast.take_departed(), None);
+    let stay: Vec<_> = open.iter().map(|sub| sub.id).collect();
+    assert_eq!(
+      broadcast.order(),
+      stay,
+      "the open ones stay, and they alone"
+    );
+    for sub in &open {
+      assert_eq!(take(sub), Some(7));
+    }
+  }
+}
