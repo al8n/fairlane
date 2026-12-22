@@ -2,9 +2,10 @@
 //! same seeded steps on one thread, and must agree after each.
 //!
 //! The model is one of the channel's reference models for each channel, the set of subscribers,
-//! and, for each send in flight, what it holds: its snapshot, its prefix of units, and its place
-//! in a line. It states the reserve's walk, the reconcile and the commit a second time, as plain
-//! sequential code.
+//! the departures with their setting and their count of names dropped untaken, and, for each send
+//! in flight, what it holds: its snapshot, its prefix of units, and its place in a line. It states
+//! the reserve's walk, the reconcile, the commit and the departures' bound a second time, as plain
+//! sequential code. Its walks start under each of the three settings, and a step changes it.
 //!
 //! A waiting reserve is polled only once its waker was woken, as an executor would. After every
 //! step the woken ones are polled until none is woken. Then no send may be left asleep on a set
@@ -15,7 +16,7 @@ use std::{sync::Arc as StdArc, task::Waker};
 use super::*;
 use crate::{
   Quota,
-  broadcast::{Permit, Reserve},
+  broadcast::{Departures, Permit, Reserve},
   model::{Model, PermitId, Reserved, WaiterId},
   testing::Rng,
 };
@@ -45,6 +46,24 @@ struct Fan {
   version: u64,
   /// The departures nobody has taken, oldest first.
   departed: VecDeque<SubscriberId>,
+  /// The most names `departed` keeps: zero for `Discard`, `usize::MAX` for `All`.
+  setting: usize,
+  /// The names dropped untaken.
+  missed: u64,
+}
+
+/// The most names a setting keeps.
+fn kept_by(setting: Departures) -> usize {
+  match setting {
+    Departures::All => usize::MAX,
+    Departures::Latest(bound) => bound.get(),
+    Departures::Discard => 0,
+  }
+}
+
+/// `Latest(n)`.
+fn latest(n: usize) -> Departures {
+  Departures::Latest(NonZeroUsize::new(n).unwrap())
 }
 
 impl Fan {
@@ -68,13 +87,34 @@ impl Fan {
     true
   }
 
-  /// A send found `entry`'s channel closed: it leaves, and is recorded, where it has not left.
+  /// A send found `entry`'s channel closed: it leaves, where it has not left, and is kept, or
+  /// counted missed where the setting keeps none. The names beyond the setting are dropped then,
+  /// under every setting.
   fn depart(&mut self, entry: Entry) {
     if let Some(at) = self.present.iter().position(|present| *present == entry) {
       self.present.remove(at);
-      self.departed.push_back(entry.id);
+      if self.setting == 0 {
+        self.missed += 1;
+      } else {
+        self.departed.push_back(entry.id);
+      }
+      self.trim();
       self.version += 1;
     }
+  }
+
+  /// Drops the oldest names beyond the setting, each counted missed.
+  fn trim(&mut self) {
+    while self.departed.len() > self.setting {
+      self.departed.pop_front();
+      self.missed += 1;
+    }
+  }
+
+  /// A take: the names beyond the setting dropped first, and then the oldest left.
+  fn take(&mut self) -> Option<SubscriberId> {
+    self.trim();
+    self.departed.pop_front()
   }
 }
 
@@ -291,12 +331,17 @@ fn walk(seed: u64, steps: usize) {
     present: Vec::new(),
     version: 0,
     departed: VecDeque::new(),
+    setting: 0,
+    missed: 0,
   };
   // The order of the set is the channels' addresses, which differ from one run to the next: a
   // failure says which order it walked.
   let mut by_address: Vec<usize> = (0..CHANNELS).collect();
   by_address.sort_by_key(|&channel| fan.addresses[channel]);
-  let broadcast = Broadcast::<u64>::new();
+  // Each walk starts under one of the three settings, by its seed.
+  let start = [Departures::All, latest(3), Departures::Discard][(seed % 3) as usize];
+  fan.setting = kept_by(start);
+  let broadcast = Broadcast::<u64>::with_departures(start);
   let mut waiting: Vec<Waiting<'_>> = Vec::new();
   let mut granted: Vec<Granted> = Vec::new();
   let mut gone: Vec<SubscriberId> = Vec::new();
@@ -305,7 +350,7 @@ fn walk(seed: u64, steps: usize) {
   for step in 0..steps {
     let at = format!("seed {seed}, step {step}, channels by address {by_address:?}");
     let mut changed = false;
-    match rng.below(17) {
+    match rng.below(18) {
       0 | 1 => match (broadcast.try_reserve(Single), Held::try_walk(&mut fan)) {
         (Ok(permit), Ok(model)) => granted.push(Granted { permit, model }),
         (Err(ours), Err(theirs)) => assert_eq!(ours, theirs, "try_reserve, {at}"),
@@ -410,11 +455,12 @@ fn walk(seed: u64, steps: usize) {
         channels[channel].0.close();
         fan.channels[channel].close();
       }
-      _ => assert_eq!(
-        broadcast.take_departed(),
-        fan.departed.pop_front(),
-        "take_departed, {at}"
-      ),
+      17 => {
+        let setting = [Departures::All, latest(1), latest(2), Departures::Discard][rng.below(4)];
+        broadcast.set_departures(setting);
+        fan.setting = kept_by(setting);
+      }
+      _ => assert_eq!(broadcast.take_departed(), fan.take(), "take_departed, {at}"),
     }
 
     // A change of the set wakes every send that waits.
@@ -502,6 +548,16 @@ fn walk(seed: u64, steps: usize) {
         "channel {channel}, {at}"
       );
     }
+    assert_eq!(
+      kept_by(broadcast.departures()),
+      fan.setting,
+      "the departures' setting, {at}"
+    );
+    assert_eq!(
+      broadcast.missed_departures(),
+      fan.missed,
+      "the departures dropped untaken, {at}"
+    );
     let order: Vec<SubscriberId> = fan.present.iter().map(|entry| entry.id).collect();
     assert_eq!(broadcast.order(), order, "the set, {at}");
     assert_eq!(broadcast.subscriber_count(), order.len(), "{at}");

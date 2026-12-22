@@ -28,6 +28,7 @@ use crate::{
   testing::{Faults, Probe, Three, poll_with},
 };
 
+mod departures;
 mod differential;
 mod doors;
 #[cfg(not(loom))]
