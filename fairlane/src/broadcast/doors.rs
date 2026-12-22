@@ -20,7 +20,7 @@ use std::time::Instant;
 use super::{
   NoSubscribers, ReserveTimeoutError, RouteError, SendError, SendTimeoutError, TryReserveError,
   TrySendError,
-  shared::{Broadcast, Direct, Permit, Reserve, Take},
+  shared::{Broadcast, Direct, Permit, Reserve, Retries, Take},
 };
 use crate::{
   lane::{Lane, index_of},
@@ -58,7 +58,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// as the unwind drops it.
   pub fn reserve_blocking(&self, lane: L) -> Result<Permit<T, L, Y>, NoSubscribers> {
     let mut reserve = self.reserve_at(index_of(lane), lane);
-    match reserve.try_now(Take::Spinning) {
+    match reserve.try_now(Take::Spinning, &mut Retries::new()) {
       Ok(permit) => Ok(permit),
       Err(TryReserveError::NoSubscribers) => Err(NoSubscribers::new()),
       // The reserve keeps what its first walk took, and waits there.
@@ -240,14 +240,16 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// The blocking reserve with a deadline: the reserve's first walk; then, where a subscriber had
   /// no room and the deadline has not passed, the same reserve, waiting where the walk stopped,
   /// parked against the deadline, and dropped where it passes. Where the deadline has passed, the
-  /// reserve is dropped with the answer, and gives back what its walk took.
+  /// reserve is dropped with the answer, and gives back what its walk took. Its two walks go back
+  /// for the present set by one budget, the call's ([`Retries`]).
   pub(crate) fn reserve_parked(
     &self,
     lane: L,
     deadline: &impl Deadline,
   ) -> Result<Permit<T, L, Y>, ReserveTimeoutError> {
     let mut reserve = self.reserve_at(index_of(lane), lane);
-    match reserve.try_now(Take::Once) {
+    let mut retries = Retries::new();
+    match reserve.try_now(Take::Once, &mut retries) {
       Ok(permit) => return Ok(permit),
       Err(TryReserveError::NoSubscribers) => return Err(ReserveTimeoutError::NoSubscribers),
       Err(TryReserveError::Full) => {}
@@ -257,7 +259,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     }
     // Time is left: the same walk goes on, from the subscriber where it stopped, taking as a
     // channel's blocking door takes.
-    match reserve.try_now(Take::Spinning) {
+    match reserve.try_now(Take::Spinning, &mut retries) {
       Ok(permit) => return Ok(permit),
       Err(TryReserveError::NoSubscribers) => return Err(ReserveTimeoutError::NoSubscribers),
       Err(TryReserveError::Full) => {}
@@ -364,7 +366,7 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// is dropped with the answer, and gives back what its walk took.
   fn try_send_at(&self, index: usize, lane: L, item: T) -> Result<(), TrySendError<T>> {
     let mut direct = Direct::new(self, index, lane);
-    match direct.try_now(Take::Once) {
+    match direct.try_now(Take::Once, &mut Retries::unbounded()) {
       Ok(()) => direct
         .send(item)
         .map_err(|SendError(item)| TrySendError::NoSubscribers(item)),
@@ -405,7 +407,7 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// dropped by that unwind.
   pub fn send_blocking(&self, lane: L, item: T) -> Result<(), SendError<T>> {
     let mut direct = Direct::new(self, index_of(lane), lane);
-    match direct.try_now(Take::Spinning) {
+    match direct.try_now(Take::Spinning, &mut Retries::new()) {
       Ok(()) => direct.send(item),
       Err(TryReserveError::NoSubscribers) => Err(SendError(item)),
       // The send keeps what its first walk took, with its item, and waits there.
@@ -648,7 +650,8 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// and the deadline has not passed, the same record, holding the item beside it, waiting where
   /// the walk stopped, parked against the deadline. Where the deadline is seen passed, the walk's
   /// record is dropped, giving back what it took, and the item comes back; once the send waits, the
-  /// item is taken out of the wait, and only then is the wait dropped.
+  /// item is taken out of the wait, and only then is the wait dropped. Its two walks go back for
+  /// the present set by one budget, the call's ([`Retries`]).
   pub(crate) fn send_parked(
     &self,
     lane: L,
@@ -656,7 +659,8 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     deadline: &impl Deadline,
   ) -> Result<(), SendTimeoutError<T>> {
     let mut direct = Direct::new(self, index_of(lane), lane);
-    match direct.try_now(Take::Once) {
+    let mut retries = Retries::new();
+    match direct.try_now(Take::Once, &mut retries) {
       Ok(()) => return direct.send(item).map_err(SendTimeoutError::from),
       Err(TryReserveError::NoSubscribers) => return Err(SendTimeoutError::NoSubscribers(item)),
       Err(TryReserveError::Full) => {}
@@ -667,7 +671,7 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     }
     // Time is left: the same walk goes on, from the subscriber where it stopped, taking as a
     // channel's blocking door takes. The item is not moved while it spins.
-    match direct.try_now(Take::Spinning) {
+    match direct.try_now(Take::Spinning, &mut retries) {
       Ok(()) => return direct.send(item).map_err(SendTimeoutError::from),
       Err(TryReserveError::NoSubscribers) => return Err(SendTimeoutError::NoSubscribers(item)),
       Err(TryReserveError::Full) => {}
@@ -1139,7 +1143,7 @@ impl<'a, T, L: Lane, Y: Policy<L>> Door for ReserveDoor<'a, T, L, Y> {
   /// took, is the door's wait.
   fn try_once(&self, stage: &mut Stage<(), Reserve<'a, T, L, Y>>) -> Option<Self::Output> {
     let mut reserve = self.broadcast.reserve_at(self.index, self.lane);
-    match reserve.try_now(Take::Once) {
+    match reserve.try_now(Take::Once, &mut Retries::new()) {
       Ok(permit) => {
         *stage = Stage::Answered;
         Some(Ok(permit))
@@ -1219,7 +1223,7 @@ impl<'a, T: Clone, L: Lane, Y: Policy<L>> Door for SendDoor<'a, T, L, Y> {
       return None;
     };
     let mut direct = Direct::new(self.broadcast, self.index, self.lane);
-    match direct.try_now(Take::Once) {
+    match direct.try_now(Take::Once, &mut Retries::new()) {
       Ok(()) => Some(direct.send(item).map_err(SendTimeoutError::from)),
       Err(TryReserveError::NoSubscribers) => Some(Err(SendTimeoutError::NoSubscribers(item))),
       Err(TryReserveError::Full) => {

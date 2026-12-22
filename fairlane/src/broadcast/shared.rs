@@ -374,6 +374,15 @@ struct Shared<T, L: Lane, Y: Policy<L>> {
   /// ([`run_after_a_take`](Self::run_after_a_take)).
   #[cfg(all(test, not(loom)))]
   after_a_take: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+  /// Set by a law to run once, right after a send's reconcile, with every lock let go: how a law
+  /// changes the set between a send's taking of the present set and its next read of the version
+  /// ([`run_after_a_reconcile`](Self::run_after_a_reconcile)).
+  #[cfg(all(test, not(loom)))]
+  after_a_reconcile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+  /// Set by a law to run once, in a wait's poll, right before it listens: the send stands in a
+  /// subscriber's line, and holds no lock ([`run_before_a_listen`](Self::run_before_a_listen)).
+  #[cfg(all(test, not(loom)))]
+  before_a_listen: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// One subscriber's entry.
@@ -468,6 +477,10 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
       no_room: AtomicBool::new(false),
       #[cfg(all(test, not(loom)))]
       after_a_take: Mutex::new(None),
+      #[cfg(all(test, not(loom)))]
+      after_a_reconcile: Mutex::new(None),
+      #[cfg(all(test, not(loom)))]
+      before_a_listen: Mutex::new(None),
     }
   }
 
@@ -476,6 +489,26 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   #[cfg(all(test, not(loom)))]
   fn run_after_a_take(&self) {
     let hook = lock(&self.after_a_take).take();
+    if let Some(hook) = hook {
+      hook();
+    }
+  }
+
+  /// Runs the law's hook of [`after_a_reconcile`](Self::after_a_reconcile), as
+  /// [`run_after_a_take`](Self::run_after_a_take) runs its own.
+  #[cfg(all(test, not(loom)))]
+  fn run_after_a_reconcile(&self) {
+    let hook = lock(&self.after_a_reconcile).take();
+    if let Some(hook) = hook {
+      hook();
+    }
+  }
+
+  /// Runs the law's hook of [`before_a_listen`](Self::before_a_listen), as
+  /// [`run_after_a_take`](Self::run_after_a_take) runs its own.
+  #[cfg(all(test, not(loom)))]
+  fn run_before_a_listen(&self) {
+    let hook = lock(&self.before_a_listen).take();
     if let Some(hook) = hook {
       hook();
     }
@@ -848,7 +881,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   ) -> Result<Permit<T, L, Y>, TryReserveError> {
     let mut record = Record::new(self.shared.clone(), index, lane);
     // Refused, the record is dropped here, and its drop gives back what the walk took.
-    record.try_now(Take::Once, Some(self))?;
+    record.try_now(Take::Once, &mut Retries::unbounded(), Some(self))?;
     Ok(Permit { record })
   }
 
@@ -866,8 +899,11 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// The send begins at the future's first poll, with the subscribers there are then. After any
   /// change of the subscribers, a send that waits goes on by the new set: changes of the set wake
   /// it, at least once after the first one it has not seen, and its next poll sees them all. A
-  /// send that is woken must be polled, or dropped: until then it keeps the room it holds, and a
-  /// grant that is its own. Where a waker that a poll runs panics, against its contract, the panic
+  /// poll goes back for the set once at most, besides the subscribers it finds closed: where the
+  /// set changes again while the poll runs, the poll wakes its own waker and answers `Pending`,
+  /// holding what it holds, and the next poll goes on. A send that is woken must be polled, or
+  /// dropped: until then it keeps the room it holds, and a grant that is its own. Where a waker
+  /// that a poll runs panics, against its contract, the panic
   /// unwinds out of the poll with no unit lost: the future still holds its room, and gives it back
   /// when it is dropped.
   ///
@@ -1088,6 +1124,20 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   pub(crate) fn after_a_take(&self, hook: impl FnOnce() + Send + 'static) {
     *lock(&self.shared.after_a_take) = Some(Box::new(hook));
   }
+
+  /// Sets `hook` to run once, right after this broadcast's next reconcile of a send, with every
+  /// lock let go: before that send reads the set's version again.
+  #[cfg(not(loom))]
+  pub(crate) fn after_a_reconcile(&self, hook: impl FnOnce() + Send + 'static) {
+    *lock(&self.shared.after_a_reconcile) = Some(Box::new(hook));
+  }
+
+  /// Sets `hook` to run once, in this broadcast's next poll of a wait, right before that poll
+  /// listens: it stands in a subscriber's line, and holds no lock.
+  #[cfg(not(loom))]
+  pub(crate) fn before_a_listen(&self, hook: impl FnOnce() + Send + 'static) {
+    *lock(&self.shared.before_a_listen) = Some(Box::new(hook));
+  }
 }
 
 // A `Broadcast` crosses `catch_unwind` under either lock. What the two impls claim: a panic that
@@ -1148,10 +1198,20 @@ fn entries<T, L: Lane, Y: Policy<L>>(snapshot: &Option<List<T, L, Y>>) -> &[Entr
   list
 }
 
-/// How a walk that joins no line takes a unit in a subscriber.
+/// A poll that may not go back for the present set: it wakes its own waker, with no lock held, and
+/// answers `Pending`. So its driver reads its deadline, or polls its limit, and only then polls
+/// again, with a budget of its own ([`Retries`]).
+fn yielded<R>(cx: &Context<'_>) -> Poll<R> {
+  cx.waker().wake_by_ref();
+  Poll::Pending
+}
+
+/// How a walk that joins no line takes a unit in a subscriber ([`Record::try_now`]): whether its
+/// take spins. How often the walk goes back for the present set is its send's [`Retries`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Take {
-  /// The lane's take that never waits: a try's, an awaited door's, and a timed door's first walk.
+  /// The lane's take that never waits: a try's, `try_reserve`, `try_send` and `try_route`, and the
+  /// first walk of a door with a limit or a deadline.
   Once,
   /// The lane's blocking take, the one a channel's blocking door makes: made again under one
   /// bounded backoff while a reserve in line refuses it, or while the lane is nearly full, and
@@ -1161,9 +1221,119 @@ pub(crate) enum Take {
   /// A fan-out's door that spins holds its prefix: one unit in each subscriber before the one it
   /// spins at, as it holds them while it waits there, by the type's documented contract ("Holding
   /// while waiting"). It holds no unit and no place of the lane it spins at, and passes no reserve
-  /// in that lane's line. Its bound is one backoff for each subscriber of its walk, since each
-  /// subscriber's take may spin, each with the prefix held.
+  /// in that lane's line. Each pass of its walk spins at each subscriber once at most, each with
+  /// the prefix held, and its passes are as many as its send's [`Retries`] let it make.
+  ///
+  /// **A take that spins has waited at its subscriber.** Its `Full` ends the walk, whatever the
+  /// version reads, and the door waits on the same record, whose poll reads the version before
+  /// anything else ([`Record::try_now`]). So a change of the set during a spin never starts a
+  /// second spin at that subscriber: a door's call spins at a subscriber that stays full once at
+  /// most. The walk that spins is a door's last walk before its wait: a blocking door's first,
+  /// and a timed door's second, once its deadline leaves time.
   Spinning,
+}
+
+/// The retries of a door's call, its walks all together, and of each poll of its wait: one. A
+/// retry is a going back for the present set. A send's first taking of the set is none, and so is
+/// its departure of a subscriber it found closed ([`Retries`]).
+const RETRIES: usize = 1;
+
+/// How often a send may go back for the present set: the one progress rule of every walk and every
+/// poll of a door with a deadline, a limit or a wait, whatever path goes back. [`may`](Self::may)
+/// alone decides.
+///
+/// - **A subscriber found closed is no retry.** The send takes it out, in a hold that takes the
+///   present set, and goes on. Such departures are free up to the length of the first snapshot
+///   that the walk or the poll walks, which bounds them: each takes one subscriber out. One beyond
+///   that is a retry.
+/// - **Every other going back is one retry,** by whatever path it comes: a lane read `Full` with
+///   the version moved, a grant whose read of the version missed, a wait's listen that found the
+///   version moved, or a version that moved between a reconcile and the next read of it. Each
+///   leads to the head of the walk, which reads the version, and spends the retry there. A door's
+///   call has [`RETRIES`] for its walks together, and each poll of its wait as many of its own. A
+///   send's first taking of the set is no going back.
+/// - **A send that may not go back stops where it stands,** with what it holds. A walk answers
+///   `Full`, or `NoSubscribers` where its snapshot has no subscriber, and its door reads its
+///   deadline or polls its limit, where it has one, before it waits on the record. A poll keeps
+///   its record and its place, wakes its own waker with every lock let go, and answers `Pending`,
+///   so that its driver reads the deadline or polls the limit, where there is one, before the next
+///   poll. So no walk and no poll is unbounded, whatever the set does, and a wait's progress is its
+///   driver's.
+/// - **A try has no budget** ([`unbounded`](Self::unbounded)): its walk goes back as often as the
+///   set changes under it. It has no deadline or limit to hold: each walk is one pass that waits
+///   for nobody, and each walk again needs another change of the set.
+#[derive(Debug)]
+pub(crate) struct Retries {
+  /// The retries left; `None` for a try, which has no bound.
+  left: Option<usize>,
+  /// The departures left that are no retry: the length of the first snapshot walked, less the
+  /// departures made since. `None` until a snapshot is walked.
+  free: Option<usize>,
+}
+
+/// Why a send goes back for the present set ([`Retries::may`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Back {
+  /// The set's version moved from its snapshot's.
+  Moved,
+  /// The subscriber the send stands at answered that its lane is closed.
+  Departed,
+}
+
+impl Retries {
+  /// A door's call, for its walks together, or one poll of a wait: [`RETRIES`].
+  #[inline]
+  pub(crate) const fn new() -> Self {
+    Self {
+      left: Some(RETRIES),
+      free: None,
+    }
+  }
+
+  /// A try's walk, which goes back as often as the set changes.
+  #[inline]
+  pub(crate) const fn unbounded() -> Self {
+    Self {
+      left: None,
+      free: None,
+    }
+  }
+
+  /// The send walks a snapshot of `len` subscribers. The first sets the departures that are free.
+  #[inline]
+  fn walks(&mut self, len: usize) {
+    self.free.get_or_insert(len);
+  }
+
+  /// Whether the send may go back for the present set, for `back`: the rule's one decision. A free
+  /// departure spends no retry; every other going back spends one, where one is left.
+  #[inline]
+  fn may(&mut self, back: Back) -> bool {
+    if back == Back::Departed
+      && let Some(free @ 1..) = &mut self.free
+    {
+      *free -= 1;
+      return true;
+    }
+    match &mut self.left {
+      None => true,
+      Some(0) => false,
+      Some(left) => {
+        *left -= 1;
+        true
+      }
+    }
+  }
+}
+
+/// What the head of a walk or a poll found ([`Record::refresh`]).
+enum Refresh {
+  /// The snapshot is the present set: the walk goes on.
+  Current,
+  /// The send took the present set under the lock: the walk reads the version again.
+  Taken,
+  /// The version moved, and the send may not go back: it stops where it stands.
+  Spent,
 }
 
 /// What a walk over a send's subscribers found.
@@ -1253,20 +1423,33 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
   /// A reserve's poll: the walk over the send's subscribers, in the list's order, to one unit in
   /// each. `Ready(Ok)` is the grant: the record then holds one unit in every subscriber of the
   /// set as it was at the grant's read of the version.
+  ///
+  /// **Each poll goes back for the present set by a budget of its own** ([`Retries`]). A
+  /// subscriber found closed is no retry: the send takes it out, and walks on. Every other going
+  /// back is one: a version found moved at the head, which is where a grant that missed and a
+  /// listen that found the version moved both lead. A poll that may not go back keeps its record,
+  /// its units and its place in line, wakes its own waker once every lock is let go, and answers
+  /// `Pending`: so its driver reads its deadline, or polls its limit, before the next poll, which
+  /// begins with a budget of its own. One poll is bounded whatever the set does, and the wait's
+  /// progress is its driver's.
   fn poll(
     &mut self,
     cx: &mut Context<'_>,
     handle: Option<&Broadcast<T, L, Y>>,
   ) -> Poll<Result<(), NoSubscribers>> {
+    let mut retries = Retries::new();
     loop {
       // The send begins here, or the set changed since its snapshot was taken.
-      if !self.current(handle) {
-        continue;
+      match self.refresh(&mut retries, handle) {
+        Refresh::Current => {}
+        Refresh::Taken => continue,
+        Refresh::Spent => return yielded(cx),
       }
       let list = entries(&self.snapshot);
       if list.is_empty() {
         return Poll::Ready(Err(NoSubscribers::new()));
       }
+      retries.walks(list.len());
       let found = loop {
         let Some(entry) = list.get(self.held) else {
           break Found::Every;
@@ -1304,9 +1487,17 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
             return Poll::Ready(Ok(()));
           }
         }
-        // The channel's own door answered it: the subscriber leaves, and the send goes on.
-        Found::Closed => self.reconcile(true, handle),
+        // The channel's own door answered it: the subscriber leaves, and the send goes on, where
+        // its budget lets it.
+        Found::Closed => {
+          if !retries.may(Back::Departed) {
+            return yielded(cx);
+          }
+          self.reconcile(true, handle);
+        }
         Found::Waiting => {
+          #[cfg(all(test, not(loom)))]
+          self.shared.run_before_a_listen();
           if self.listen(cx.waker()) {
             return Poll::Pending;
           }
@@ -1336,19 +1527,49 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
   /// the version before its mark can be read ([`hold`]): a lane read full after
   /// anything that the mark let happen, such as a fill that came after a commit passed the
   /// channel over and answered, is followed by a read of the version that finds it moved.
+  ///
+  /// **How often a walk goes back for the present set** is its `retries`' ([`Retries`]): where a
+  /// lane read `Full` and the version has moved, and where the version moved before its grant,
+  /// each of which leads to the head of the walk, which reads the version; and where it met a
+  /// subscriber closed, which is no retry.
+  ///
+  /// - **A try goes back as often as the set changes** ([`Retries::unbounded`]). It has no deadline
+  ///   or limit to hold: each walk is one pass that waits for nobody, and each walk again needs
+  ///   another change of the set. It is lock-free, not wait-free.
+  /// - **A door's walks go back once at most, all together** ([`RETRIES`]), besides the
+  ///   subscribers they find closed. Where one would go back again, it answers `Full` with what it
+  ///   holds, or `NoSubscribers` where its snapshot, as the hold of the lock that took it found
+  ///   the set, has no subscriber ([`stopped`](Self::stopped)). So a stream of changes of the set
+  ///   keeps no door from its deadline or its limit. And a closed subscriber never turns a door
+  ///   that the set could grant at once into a `Timeout`: the walk takes it out, and walks on over
+  ///   what is left, to its grant, to an empty set, or to a subscriber that is full.
+  /// - **A take that spins ends the walk at its `Full`,** whatever the version reads
+  ///   ([`Take::Spinning`]). Its door waits on this record, whose poll reads the version before
+  ///   anything else, takes the present set where it has moved, and walks as a wait does, joining
+  ///   the line of a subscriber that is full. So a change of the set during a spin never starts a
+  ///   second spin at that subscriber, and a door with a deadline looks at it again after that one
+  ///   backoff.
+  ///
+  /// A door's `Full` is no answer: its door waits on the record, or gives up where its deadline
+  /// has passed or its limit has completed. Only a try's `Full` is an answer, and it is given only
+  /// where the version still reads the snapshot's.
   fn try_now(
     &mut self,
     take: Take,
+    retries: &mut Retries,
     handle: Option<&Broadcast<T, L, Y>>,
   ) -> Result<(), TryReserveError> {
     'walk: loop {
-      if !self.current(handle) {
-        continue;
+      match self.refresh(retries, handle) {
+        Refresh::Current => {}
+        Refresh::Taken => continue,
+        Refresh::Spent => return Err(self.stopped()),
       }
       let list = entries(&self.snapshot);
       if list.is_empty() {
         return Err(TryReserveError::NoSubscribers);
       }
+      retries.walks(list.len());
       let closed = loop {
         let Some(entry) = list.get(self.held) else {
           break false;
@@ -1361,9 +1582,10 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
         match taken {
           Ok(()) => self.held += 1,
           Err(error::TryReserveError::Full) => {
-            if self.taken_at(self.shared.set.version()) {
+            if take == Take::Spinning || self.taken_at(self.shared.set.version()) {
               return Err(TryReserveError::Full);
             }
+            // The version moved: the head reads it again, and goes back where `retries` let it.
             continue 'walk;
           }
           Err(error::TryReserveError::Closed) => break true,
@@ -1372,27 +1594,57 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
         #[cfg(all(test, not(loom)))]
         self.shared.run_after_a_take();
       };
-      if closed {
-        self.reconcile(true, handle);
-      } else if self.granted() {
-        return Ok(());
+      if !closed {
+        if self.granted() {
+          return Ok(());
+        }
+        // The version moved before the grant: the head reads it again, as after a `Full`.
+        continue;
       }
+      // The subscriber leaves, and the walk goes on over what is left, where `retries` let it.
+      if !retries.may(Back::Departed) {
+        return Err(self.stopped());
+      }
+      self.reconcile(true, handle);
     }
   }
 
-  /// Whether the send's snapshot is the present set, at the head of a walk. A send that has no
-  /// snapshot yet begins here ([`begin`](Self::begin)). One whose snapshot's version has moved
-  /// takes the present set under the lock, and tells `handle` what it took. Where the send went to
-  /// the lock, it answers false, and the walk reads the version again before it goes on.
-  fn current(&mut self, handle: Option<&Broadcast<T, L, Y>>) -> bool {
+  /// The answer of a walk that may not go back for the present set: `NoSubscribers` where its
+  /// snapshot has no subscriber, as the hold of the lock that took it found the set; `Full`
+  /// otherwise, with what the walk holds. Its door then reads its deadline or polls its limit,
+  /// and waits on this record.
+  fn stopped(&self) -> TryReserveError {
+    if entries(&self.snapshot).is_empty() {
+      TryReserveError::NoSubscribers
+    } else {
+      TryReserveError::Full
+    }
+  }
+
+  /// Whether the send's snapshot is the present set, at the head of a walk or a poll, and what the
+  /// send does where it is not. A send that has no snapshot yet begins here
+  /// ([`begin`](Self::begin)), and that first taking of the set is no going back. One whose
+  /// snapshot's version has moved goes back for the present set where `retries` let it
+  /// ([`Retries::may`]): it takes that set under the lock, and tells `handle` what it took. Where
+  /// the send went to the lock, it answers [`Refresh::Taken`], and the walk reads the version again
+  /// before it goes on. Where `retries` let it go back no more, it takes nothing, and answers
+  /// [`Refresh::Spent`].
+  fn refresh(&mut self, retries: &mut Retries, handle: Option<&Broadcast<T, L, Y>>) -> Refresh {
     if self.snapshot.is_none() {
-      return self.begin(handle);
+      return if self.begin(handle) {
+        Refresh::Current
+      } else {
+        Refresh::Taken
+      };
     }
     if self.taken_at(self.shared.set.version()) {
-      return true;
+      return Refresh::Current;
+    }
+    if !retries.may(Back::Moved) {
+      return Refresh::Spent;
     }
     self.reconcile(false, handle);
-    false
+    Refresh::Taken
   }
 
   /// A send's first step, with no snapshot yet: at its first poll, or its first walk.
@@ -1632,6 +1884,8 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, 
     if let Some(wakes) = wakes {
       wakes.finish();
     }
+    #[cfg(all(test, not(loom)))]
+    shared.run_after_a_reconcile();
   }
 
   /// The commit through this record, which holds one unit in every subscriber of its snapshot: the
@@ -2164,19 +2418,26 @@ pub struct Reserve<'a, T, L: Lane, Y: Policy<L>> {
 impl<T, L: Lane, Y: Policy<L>> Unpin for Reserve<'_, T, L, Y> {}
 
 impl<T, L: Lane, Y: Policy<L>> Reserve<'_, T, L, Y> {
-  /// A door's first walk, on the reserve's own record, joining no line, taking at each subscriber
-  /// as `take` says: a [`Permit`] where every subscriber has room. Where one has none, `Full`, and
-  /// the reserve keeps what the walk took, one unit in each subscriber before that one: the door
-  /// waits there, by polling this same reserve, or drops it, which gives those units back.
-  /// `NoSubscribers` where the broadcast has none. A reserve that has answered holds no record,
-  /// and answers `NoSubscribers`.
+  /// A door's walk, on the reserve's own record, joining no line, taking at each subscriber as
+  /// `take` says, and going back for the present set where `retries`, the door's call's, let it: a
+  /// [`Permit`] where every subscriber has room. Where one has none, `Full`, and the reserve keeps
+  /// what the walk took, one unit in each subscriber before that one: the door waits there, by
+  /// polling this same reserve, or drops it, which gives those units back. A walk that may not go
+  /// back answers `Full` too, with what it holds, and a walk that spins answers `Full` at the
+  /// subscriber it spun at: the door waits on the reserve all the same, and its poll takes the
+  /// set ([`Retries`], [`Take::Spinning`]). `NoSubscribers` where the broadcast has none. A
+  /// reserve that has answered holds no record, and answers `NoSubscribers`.
   ///
   /// Between this walk and the reserve's first poll, the record is in no line and in no list: it
   /// holds its units as a permit does. That poll reads the set's version before anything else, so
   /// a change of the set in between is seen there.
-  pub(crate) fn try_now(&mut self, take: Take) -> Result<Permit<T, L, Y>, TryReserveError> {
+  pub(crate) fn try_now(
+    &mut self,
+    take: Take,
+    retries: &mut Retries,
+  ) -> Result<Permit<T, L, Y>, TryReserveError> {
     let record = self.record.as_mut().ok_or(TryReserveError::NoSubscribers)?;
-    record.try_now(take, Some(self.broadcast))?;
+    record.try_now(take, retries, Some(self.broadcast))?;
     self
       .record
       .take()
@@ -2286,13 +2547,17 @@ impl<'a, T, L: Lane, Y: Policy<L>> Direct<'a, T, L, Y> {
     }
   }
 
-  /// The send's walk that joins no line, taking at each subscriber as `take` says: `Ok` where the
-  /// record holds one unit in every subscriber, granted, for the commit. Where one has none,
-  /// `Full`, and the record keeps what the walk took, to wait there; `NoSubscribers` where the
-  /// broadcast has none.
-  pub(crate) fn try_now(&mut self, take: Take) -> Result<(), TryReserveError> {
+  /// The send's walk that joins no line, taking at each subscriber as `take` says, and going back
+  /// for the present set where `retries` let it: `Ok` where the record holds one unit in every
+  /// subscriber, granted, for the commit. Where one has none, `Full`, and the record keeps what
+  /// the walk took, to wait there; `NoSubscribers` where the broadcast has none.
+  pub(crate) fn try_now(
+    &mut self,
+    take: Take,
+    retries: &mut Retries,
+  ) -> Result<(), TryReserveError> {
     match &mut self.record {
-      Some(record) => record.try_now(take, Some(self.broadcast)),
+      Some(record) => record.try_now(take, retries, Some(self.broadcast)),
       None => Err(TryReserveError::NoSubscribers),
     }
   }

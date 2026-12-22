@@ -34,6 +34,10 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - A broadcast's blocking doors, its doors with a limit and its timed doors keep the room their
   first walk took where a subscriber has none, and wait there, as `reserve` does. 0.1 tried once,
   gave that room back, and took it again in its wait.
+- A broadcast's send that waits goes back for the set of subscribers once at most in each poll,
+  besides the subscribers it finds closed: where the set changes again while a poll runs, that poll
+  wakes its own waker and answers `Pending`, holding what it holds. So no stream of changes of the
+  set holds a poll, or keeps a door with a deadline or a limit from it.
 - A send through a broadcast begins with the set of subscribers its handle last saw, and takes the
   broadcast's lock to begin only where the set has changed since, where 0.1 took it at the start
   of every send. Each handle has a small lock of its own for that: producers that share one handle

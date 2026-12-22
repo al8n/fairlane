@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index db8d287..397801d 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1202,7 +1202,6 @@ fn entries<T, L: Lane, Y: Policy<L>>(snapshot: &Option<List<T, L, Y>>) -> &[Entr
+ /// answers `Pending`. So its driver reads its deadline, or polls its limit, and only then polls
+ /// again, with a budget of its own ([`Retries`]).
+ fn yielded<R>(cx: &Context<'_>) -> Poll<R> {
+-  cx.waker().wake_by_ref();
+   Poll::Pending
+ }
+ 
