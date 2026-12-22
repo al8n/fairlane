@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 066210c..715939d 100644
+index 851298a..99d3504 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1031,10 +1031,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
-         match entry.sender.shared().lane_at(self.index).try_reserve() {
+@@ -1065,10 +1065,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+         match taken {
            Ok(()) => self.held += 1,
            Err(error::TryReserveError::Full) => {
 -            if self.taken_at(self.shared.set.version()) {

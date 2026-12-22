@@ -634,7 +634,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   ) -> Result<Permit<T, L, Y>, TryReserveError> {
     let mut record = Record::new(self.shared.clone(), index, lane);
     // Refused, the record is dropped here, and its drop gives back what the walk took.
-    record.try_now()?;
+    record.try_now(Take::Once)?;
     Ok(Permit { record })
   }
 
@@ -877,6 +877,24 @@ fn entries<T, L: Lane, Y: Policy<L>>(snapshot: &Option<List<T, L, Y>>) -> &[Entr
   list
 }
 
+/// How a walk that joins no line takes a unit in a subscriber.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Take {
+  /// The lane's take that never waits: a try's, an awaited door's, and a timed door's first walk.
+  Once,
+  /// The lane's blocking take, the one a channel's blocking door makes: made again under one
+  /// bounded backoff while a reserve in line refuses it, or while the lane is nearly full, and
+  /// then made with the truth, whose answer is the take's. Under loom it is the take that never
+  /// waits, as a channel's is.
+  ///
+  /// A fan-out's door that spins holds its prefix: one unit in each subscriber before the one it
+  /// spins at, as it holds them while it waits there, by the type's documented contract ("Holding
+  /// while waiting"). It holds no unit and no place of the lane it spins at, and passes no reserve
+  /// in that lane's line. Its bound is one backoff for each subscriber of its walk, since each
+  /// subscriber's take may spin, each with the prefix held.
+  Spinning,
+}
+
 /// What a walk over a send's subscribers found.
 enum Found {
   /// One unit in every subscriber of the snapshot.
@@ -1013,7 +1031,8 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
   ///   its drop gives back what the walk took.
   /// - **A door's first walk,** a blocking door's, or a door's with a limit or a deadline: this walk
   ///   too, and the door keeps the record as its wait, holding what the walk took, and waits at the
-  ///   subscriber that refused it ([`Reserve::try_now`]).
+  ///   subscriber that refused it ([`Reserve::try_now`]). A blocking door's first walk takes as a
+  ///   channel's blocking door does ([`Take::Spinning`]), and may spin at each subscriber.
   /// - **A wait's own walk** ([`poll`](Self::poll)): it holds what it took, and joins the line of
   ///   the subscriber that refused it.
   ///
@@ -1024,7 +1043,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
   /// the version before its mark can be read ([`hold`]): a lane read full after
   /// anything that the mark let happen, such as a fill that came after a commit passed the
   /// channel over and answered, is followed by a read of the version that finds it moved.
-  fn try_now(&mut self) -> Result<(), TryReserveError> {
+  fn try_now(&mut self, take: Take) -> Result<(), TryReserveError> {
     'walk: loop {
       if !self.taken_at(self.shared.set.version()) {
         self.reconcile(false);
@@ -1038,7 +1057,12 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
         let Some(entry) = list.get(self.held) else {
           break false;
         };
-        match entry.sender.shared().lane_at(self.index).try_reserve() {
+        let lane = entry.sender.shared().lane_at(self.index);
+        let taken = match take {
+          Take::Once => lane.try_reserve(),
+          Take::Spinning => lane.reserve_behind_a_line(),
+        };
+        match taken {
           Ok(()) => self.held += 1,
           Err(error::TryReserveError::Full) => {
             if self.taken_at(self.shared.set.version()) {
@@ -1584,8 +1608,8 @@ pub struct Reserve<'a, T, L: Lane, Y: Policy<L>> {
 impl<T, L: Lane, Y: Policy<L>> Unpin for Reserve<'_, T, L, Y> {}
 
 impl<T, L: Lane, Y: Policy<L>> Reserve<'_, T, L, Y> {
-  /// A door's first walk, on the reserve's own record, joining no line: a [`Permit`] where every
-  /// subscriber has room. Where one has none, `Full`, and the reserve keeps what the walk took,
+  /// A door's first walk, on the reserve's own record, joining no line, taking at each subscriber
+  /// as `take` says: a [`Permit`] where every subscriber has room. Where one has none, `Full`, and the reserve keeps what the walk took,
   /// one unit in each subscriber before that one: the door waits there, by polling this same
   /// reserve, or drops it, which gives those units back. `NoSubscribers` where the broadcast has
   /// none. A reserve that has answered holds no record, and answers `NoSubscribers`.
@@ -1593,14 +1617,25 @@ impl<T, L: Lane, Y: Policy<L>> Reserve<'_, T, L, Y> {
   /// Between this walk and the reserve's first poll, the record is in no line and in no list: it
   /// holds its units as a permit does. That poll reads the set's version before anything else, so
   /// a change of the set in between is seen there.
-  pub(crate) fn try_now(&mut self) -> Result<Permit<T, L, Y>, TryReserveError> {
+  pub(crate) fn try_now(&mut self, take: Take) -> Result<Permit<T, L, Y>, TryReserveError> {
     let record = self.record.as_mut().ok_or(TryReserveError::NoSubscribers)?;
-    record.try_now()?;
+    record.try_now(take)?;
     self
       .record
       .take()
       .map(|record| Permit { record })
       .ok_or(TryReserveError::NoSubscribers)
+  }
+
+  /// Whether the reserve's place, in the line of the subscriber it waits at, stands behind
+  /// another, as its join read: what a blocking door's driver asks after each poll that answered
+  /// `Pending`, to spin on its flag before it parks.
+  #[inline]
+  pub(crate) fn behind(&self) -> bool {
+    self
+      .record
+      .as_ref()
+      .is_some_and(|record| record.wait.behind())
   }
 }
 
