@@ -1,0 +1,15 @@
+diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
+index e979785..e72d3dd 100644
+--- a/fairlane/src/reserves/mod.rs
++++ b/fairlane/src/reserves/mod.rs
+@@ -371,10 +371,6 @@ impl Reserves {
+     };
+     let mut fresh: Option<Waker> = None;
+     loop {
+-      if grants.sealed().is_some() {
+-        spare.keep(fresh);
+-        return;
+-      }
+       #[cfg(all(test, not(loom)))]
+       if fresh.is_some() {
+         run_before_a_relock();

@@ -217,6 +217,42 @@ impl<T, S> LaneState<T, S> {
     self.reserves.leave(&self.grants, wait)
   }
 
+  /// The waker of the reserve at `wait`, where it waits in the lane's line, made `waker`: its most
+  /// recent poll's. A grant in its place is not collected, and its turn in line is kept. Where the
+  /// lane's room reads sealed, it takes no lock and changes nothing. It runs no waker: the one
+  /// replaced, and a clone not stored, go to `spare`, for the caller to drop once every lock is let
+  /// go.
+  #[inline]
+  pub(crate) fn rewake_reserve(&self, wait: &Wait, waker: &Waker, spare: &mut Spare) {
+    self.reserves.rewake(&self.grants, wait, waker, spare);
+  }
+
+  /// Seals the lane's room as a close does, and lets the line's lock go with the wakes the seal
+  /// left owed still in their places: the first half of a closer, whose delivery comes later
+  /// ([`deliver_by_hand`](Self::deliver_by_hand)). Answers whether this call sealed the room.
+  #[cfg(all(test, not(loom)))]
+  pub(crate) fn seal_by_hand(&self) -> bool {
+    self.reserves.close(&self.grants).1
+  }
+
+  /// The second half of the closer that sealed the lane's room: every wake owed in its reserve
+  /// line, delivered, a chunk at a time, each after the line's lock.
+  #[cfg(all(test, not(loom)))]
+  pub(crate) fn deliver_by_hand(&self) {
+    let mut wakes = Wakes::new();
+    self.reserves.dispatch(&mut wakes);
+    wakes.finish();
+  }
+
+  /// Seals the lane's room as a close does, then holds its reserve line's lock: a closer paused
+  /// inside its hold, its seal set and its ring not marked yet. How a law stands a call beside a
+  /// closer that has not let the lock go; the lock is let go with the guard.
+  #[cfg(all(test, not(loom)))]
+  pub(crate) fn seal_and_hold(&self) -> crate::sync::MutexGuard<'_, crate::waiters::Waiters> {
+    let _sealed = self.reserves.close(&self.grants);
+    self.reserves.hold()
+  }
+
   /// Wakes the reserves whose wakes are owed in the lane's line, a chunk at a time, each chunk
   /// after the line's lock: what a pass that granted more than one reserve left for its caller. It
   /// is the delivery of a call that did not seal the lane's room, and it stops at the seal: from

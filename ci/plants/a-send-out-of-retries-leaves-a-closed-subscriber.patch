@@ -1,0 +1,32 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 0ae4447..a99571d 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1515,11 +1515,10 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+         // The channel's own door answered it: the subscriber leaves, always, in the hold that
+         // takes the present set. The send then goes on where its budget lets it, and else yields.
+         Found::Closed => {
+-          let goes_on = retries.may(Back::Departed);
+-          self.reconcile(true, handle);
+-          if !goes_on {
++          if !retries.may(Back::Departed) {
+             return self.yielded(cx);
+           }
++          self.reconcile(true, handle);
+         }
+         Found::Waiting => {
+           #[cfg(all(test, not(loom)))]
+@@ -1656,11 +1655,10 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+       }
+       // The subscriber leaves, always: its departure is recorded in the hold that takes the present
+       // set. The walk then goes on over what is left where `retries` let it, and else stops there.
+-      let goes_on = retries.may(Back::Departed);
+-      self.reconcile(true, handle);
+-      if !goes_on {
++      if !retries.may(Back::Departed) {
+         return Err(self.stopped());
+       }
++      self.reconcile(true, handle);
+     }
+   }
+ 
