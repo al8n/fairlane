@@ -37,6 +37,11 @@ use crate::{
 /// an express lane behind one that is not; a capacity that cannot be held as a ring, laid out or
 /// allocated.
 ///
+/// # Panics
+///
+/// The construction reads no clock. Where std has none, as on `wasm32-unknown-unknown`, a commit
+/// to a lane that takes stamps ([`Policy::stamp`]) panics in `Instant::now`.
+///
 /// ```
 /// use core::num::NonZeroUsize;
 ///
