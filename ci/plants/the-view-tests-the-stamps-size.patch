@@ -1,13 +1,13 @@
 diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
-index d6a7438..1a32757 100644
+index b5983ac..ddab986 100644
 --- a/fairlane/src/receiver.rs
 +++ b/fairlane/src/receiver.rs
-@@ -375,7 +375,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+@@ -372,7 +372,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
                // A lane in the view holds an item, so it shows an oldest: `now` where nothing is
                // recorded. The lane's flag says so, and not the stamp's size: a stamp of any size
                // may be one that its policy never reads.
 -              let oldest = if state.fixed.lookahead {
 +              let oldest = if size_of::<Y::Stamp>() != 0 {
-                 ahead.and_then(|popped| popped.stamp)
+                 ahead.as_ref().and_then(|popped| popped.stamp)
                } else {
                  Some(now)

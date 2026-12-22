@@ -1,0 +1,23 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index b5983ac..2c8b8f6 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -401,14 +401,16 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+         break;
+       }
+       let state = self.lane_at(chosen);
+-      let popped = match choice.ahead[chosen].take() {
++      let ahead = choice.ahead[chosen].take();
++      let looked = ahead.is_some();
++      let popped = match ahead {
+         Some(popped) => popped,
+         None => match state.ring.pop() {
+           Some(popped) => popped,
+           None => break,
+         },
+       };
+-      if state.fixed.lookahead {
++      if looked {
+         // Stored whether the item came from the slot or straight from the ring, and only by this
+         // lock's holder, in ordinal order: the lane's `received` never goes backward. `SeqCst`: on
+         // a lane that looks ahead this store is how the item's room comes back, and one half of
