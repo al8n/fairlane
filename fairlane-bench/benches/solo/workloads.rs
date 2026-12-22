@@ -158,8 +158,8 @@ fn still_policy<L: Lane>() -> StillPolicy<L> {
   )
 }
 
-/// Builds a one-lane channel of `capacity` without touching `Monotonic::new()` at construction,
-/// while keeping `DefaultPolicy`'s stamp type.
+/// Builds a one-lane channel of `capacity` under `DefaultPolicy`'s rules and stamp type, on the
+/// still clock.
 fn single_channel(capacity: usize) -> (SingleSender, SingleReceiver) {
   let capacity = NonZeroUsize::new(capacity).expect("workload capacity is non-zero");
   let options = Options::<Single>::from_fn(|Single| LaneOptions::new(capacity));

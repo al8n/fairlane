@@ -54,6 +54,18 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   subscribers beyond the fifth in that handle, for its next send, where 0.1 allocated them at each
   send; and it keeps the wakers it takes out in those slots, where 0.1 allocated above eight. So a
   handle keeps the room of its largest send while it is idle.
+- `Policy::needs_stamp`, new: whether a choice of the policy may read its stamps. A channel asks it
+  once, when it is built. The default answers `true` for a stamp that has a size, and a policy that
+  wraps another answers the other's.
+- A commit takes a policy's `stamp` only where a choice can read it: in a lane that is not express,
+  beside another that is not, under a policy that needs stamps. 0.1 took one at every commit to a
+  lane that is not express, in a channel of two lanes or more. Where none is recorded, a view shows
+  its `now` as each lane's oldest, whatever the stamp's size.
+- Every `Monotonic` counts from one start, the first reading of any of them in the process, so the
+  moments of any two compare; 0.1 started each at its `new`. `Monotonic::new` is `const`, and reads
+  no clock. So on a target with no clock, such as `wasm32-unknown-unknown`, `channel` builds a
+  channel, whose first commit to a lane that takes stamps panics, where 0.1 panicked in `channel`.
+- `Stamps::new`, for a view built by hand in a test of a `FirstOf`.
 
 ## 0.1.1 (2026-12-04)
 

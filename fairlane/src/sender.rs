@@ -536,8 +536,8 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// Where it gives up, it takes the item out of the wait before it drops the wait, and the error
   /// carries the item. A zero timeout makes it [`try_send`](Self::try_send), answering `Timeout`
   /// where that answers `Full`, and takes no deadline, so the door reads no clock for one; a policy
-  /// that stamps from a clock, as `Elapsed` does, still reads it to stamp the item. A timeout too
-  /// large to add to now is no limit, and it waits as `send_blocking` does.
+  /// that stamps from a clock, as `Elapsed` does, may still read it to stamp the item. A timeout
+  /// too large to add to now is no limit, and it waits as `send_blocking` does.
   ///
   /// On a channel of routed messages, the lane given is used as it is: the message's own lane is
   /// not read.
