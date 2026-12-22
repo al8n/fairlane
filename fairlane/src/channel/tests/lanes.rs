@@ -295,6 +295,41 @@ fn a_plain_lane_beside_express_lanes_takes_no_stamp() {
   );
 }
 
+/// A receive that has no two plain lanes to choose between pops nothing ahead: both plain lanes
+/// look ahead, and the express lane and lane B hold an item.
+#[test]
+fn a_choice_that_reads_no_stamp_pops_nothing_ahead() {
+  let (tx, rx) = channel_with::<u32, Three, _>(three(1, true), CountsStamps::default()).unwrap();
+  let shared = tx.shared();
+  assert!(shared.lane_at(1).fixed.lookahead && shared.lane_at(2).fixed.lookahead);
+  tx.try_send(Three::B, 2).unwrap();
+  tx.try_send(Three::A, 1).unwrap();
+  assert_eq!(rx.try_recv().unwrap().unwrap().lane(), Three::A);
+  assert!(
+    lock(shared.choice().unwrap()).ahead[1].is_none(),
+    "an express receive popped lane B's item ahead"
+  );
+  assert_eq!(rx.try_recv().unwrap().unwrap().lane(), Three::B);
+}
+
+/// An item taken straight from the ring of a lane that looks ahead, the one lane in view, is
+/// counted as received and gives its room back.
+#[test]
+fn an_item_taken_past_the_lookahead_gives_its_room_back() {
+  let (tx, rx) = channel_with::<u32, Three, _>(three(1, false), CountsStamps::default()).unwrap();
+  assert!(tx.shared().lane_at(1).fixed.lookahead);
+  for item in 0..3 {
+    assert_eq!(tx.try_send(Three::B, item), Ok(()), "B's room is back");
+    assert_eq!(rx.try_recv().unwrap().unwrap().into_item(), item);
+    let snapshot = tx.snapshot();
+    assert_eq!(
+      (snapshot.received(Three::B), snapshot.remaining(Three::B)),
+      (u64::from(item) + 1, 1),
+      "an item taken straight from the ring is not counted as received"
+    );
+  }
+}
+
 /// A policy that breaks its contract: its `needs_stamp` answers `true`, then `false`, in turn. It
 /// counts the calls.
 #[derive(Default)]

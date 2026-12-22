@@ -279,3 +279,5 @@ first-of-needs-stamps-for-its-first-alone.patch channel::tests::lanes::a_policy_
 first-of-needs-stamps-for-its-first-alone.patch policy::tests::first_of_needs_a_stamp_where_either_part_does
 either-needs-stamps-by-their-size.patch policy::tests::either_tests::either_needs_a_stamp_where_its_side_does
 the-view-tests-the-stamps-size.patch channel::tests::lanes::a_policy_that_needs_no_stamp_is_shown_now
+the-cut-pops-ahead.patch channel::tests::lanes::a_choice_that_reads_no_stamp_pops_nothing_ahead
+a-take-past-the-lookahead-is-not-counted.patch channel::tests::lanes::an_item_taken_past_the_lookahead_gives_its_room_back

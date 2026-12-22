@@ -8,14 +8,16 @@ use core::{
 use loom::{
   sync::{
     Arc,
-    atomic::{AtomicBool, Ordering::SeqCst},
+    atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
   },
   thread,
 };
 
 use super::model;
 use crate::{
-  LaneOptions, Options, PassLimit, Quota, Receiver, Sender, Strict, channel_with, testing::Three,
+  LaneOptions, Options, PassLimit, Policy, Quota, Receiver, Sender, Strict, channel_with,
+  model::check::{Event, Op, linearizable, perform},
+  testing::Three,
 };
 
 /// Three lanes of capacity 1; lane A express where `express`.
@@ -338,14 +340,34 @@ fn mt5_a_batch_counts_a_lane_committed_before_its_first_item() {
   });
 }
 
+/// Performs `ops` one after another, each between two instants of `clock`: one thread's part of a
+/// history.
+fn record<Y: Policy<Three>>(
+  tx: &Sender<u64, Three, Y>,
+  rx: &Receiver<u64, Three, Y>,
+  clock: &AtomicU64,
+  ops: Vec<Op<Three>>,
+) -> Vec<Event<Three>> {
+  ops
+    .into_iter()
+    .map(|op| {
+      let call = clock.fetch_add(1, SeqCst);
+      let answer = perform(tx, rx, &op);
+      let ret = clock.fetch_add(1, SeqCst);
+      Event {
+        call,
+        ret,
+        op,
+        answer,
+      }
+    })
+    .collect()
+}
+
 /// Linearizability under loom: every interleaving of two threads, two operations each, over three
 /// lanes of capacity 1, is linearizable against the model.
 #[test]
 fn x2_small_histories_are_linearizable() {
-  use loom::sync::atomic::AtomicU64;
-
-  use crate::model::check::{Event, Op, linearizable, perform};
-
   model(|| {
     let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
     let (tx, rx) = channel_with::<u64, Three, _>(options.clone(), Strict).unwrap();
@@ -374,22 +396,7 @@ fn x2_small_histories_are_linearizable() {
       .into_iter()
       .map(|ops| {
         let (tx, rx, clock) = (tx.clone(), rx.clone(), clock.clone());
-        thread::spawn(move || {
-          ops
-            .into_iter()
-            .map(|op| {
-              let call = clock.fetch_add(1, SeqCst);
-              let answer = perform(&tx, &rx, &op);
-              let ret = clock.fetch_add(1, SeqCst);
-              Event {
-                call,
-                ret,
-                op,
-                answer,
-              }
-            })
-            .collect::<Vec<_>>()
-        })
+        thread::spawn(move || record(&tx, &rx, &clock, ops))
       })
       .collect();
     let history: Vec<Event<Three>> = handles
@@ -408,7 +415,7 @@ fn x2_small_histories_are_linearizable() {
 /// through its lookahead.
 struct Stamped;
 
-impl crate::Policy<Three> for Stamped {
+impl Policy<Three> for Stamped {
   type Stamp = u8;
 
   fn stamp(&self) -> u8 {
@@ -418,6 +425,40 @@ impl crate::Policy<Three> for Stamped {
   fn owed(&self, _: &crate::LaneView<Three, u8>) -> Option<Three> {
     None
   }
+}
+
+/// Lane B holds an item, the one lane in view, while lane A's first commit races a receive: the
+/// receive takes B's item straight from its ring, or finds two lanes in view and looks ahead. A
+/// second receive and a second send to A, of capacity 1, follow it, so A's room is in the history
+/// whichever way its first item was taken. Every history is linearizable against `Strict`.
+#[test]
+fn mt6_a_commit_beside_a_choice_of_one_lane_is_linearizable() {
+  model(|| {
+    let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
+    let (tx, rx) = channel_with::<u64, Three, Stamped>(options.clone(), Stamped).unwrap();
+    let clock = Arc::new(AtomicU64::new(0));
+    let send = |lane, item| Op::Send { lane, item };
+    let receive = || Op::Recv {
+      quota: Quota::up_to(1),
+    };
+    let mut history = record(&tx, &rx, &clock, vec![send(Three::B, 1)]);
+    let shapes = [
+      vec![send(Three::A, 2)],
+      vec![receive(), receive(), send(Three::A, 3)],
+    ];
+    let handles = shapes.map(|ops| {
+      let (tx, rx, clock) = (tx.clone(), rx.clone(), clock.clone());
+      thread::spawn(move || record(&tx, &rx, &clock, ops))
+    });
+    for handle in handles {
+      history.extend(handle.join().unwrap());
+    }
+    assert!(
+      linearizable(&options, &Strict, &history),
+      "no order of the model explains {history:#?}"
+    );
+    drop((tx, rx));
+  });
 }
 
 /// Snapshots beside receives that move items through the lookahead: `received` never goes

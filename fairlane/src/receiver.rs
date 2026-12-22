@@ -288,7 +288,8 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   ///    empty one may hold an item by then. Only the lock's holder pops, so a lane can gain items
   ///    and not lose any: the lanes read as holding are exactly those that held an item at one
   ///    instant of the reading. The policy's view adds how many items each holds, read after
-  ///    that instant, and the stamp of its oldest;
+  ///    that instant, and the stamp of its oldest, popped ahead to be read: only where the view
+  ///    holds two lanes or more;
   /// 2. the first express lane that holds an item is chosen; else the lane the policy says is owed;
   ///    else the first lane that holds an item;
   /// 3. where taking it would break the chosen lane's limit, the batch STOPS: it never takes
@@ -332,19 +333,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     while held < limit {
       let cut = Cut::<L>::read(
         |index| quota.admits_at(index),
-        |index| {
-          let state = self.lane_at(index);
-          let ahead = &mut choice.ahead[index];
-          let mut holds = ahead.is_some() || !state.ring.is_empty();
-          if holds && ahead.is_none() && state.fixed.lookahead {
-            // The oldest stamp is read from the item itself: pop it ahead. Only this lock's holder
-            // pops, so the ring keeps the item it showed.
-            counters::hit(Event::LookaheadPop);
-            *ahead = state.ring.pop();
-            holds = ahead.is_some();
-          }
-          holds
-        },
+        |index| choice.ahead[index].is_some() || !self.lane_at(index).ring.is_empty(),
       );
       let express = (0..count).find(|&index| cut.holds(index) && self.is_express_at(index));
       // The view: the admitted lanes that hold an item and are not express.
@@ -366,7 +355,15 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
             let mut lane_view = LaneView::new(now);
             for index in (0..count).filter(|&index| in_view(index)) {
               let state = self.lane_at(index);
-              let ahead = choice.ahead[index].as_ref();
+              let ahead = &mut choice.ahead[index];
+              if state.fixed.lookahead && ahead.is_none() {
+                // The oldest stamp is read from the item itself: pop it ahead. The cut read the
+                // ring's tail past its head, and only this lock's holder moves the head, so the
+                // pop finds the item, or waits for its publication.
+                counters::hit(Event::LookaheadPop);
+                *ahead = state.ring.pop();
+                debug_assert!(ahead.is_some(), "a lane of the cut holds an item");
+              }
               let queued = state
                 .ring
                 .committed()
@@ -376,7 +373,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
               // recorded. The lane's flag says so, and not the stamp's size: a stamp of any size
               // may be one that its policy never reads.
               let oldest = if state.fixed.lookahead {
-                ahead.and_then(|popped| popped.stamp)
+                ahead.as_ref().and_then(|popped| popped.stamp)
               } else {
                 Some(now)
               };
@@ -412,10 +409,11 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         },
       };
       if state.fixed.lookahead {
-        // Stored only by this lock's holder, in ordinal order: the lane's `received` never goes
-        // backward. `SeqCst`: on a lane that looks ahead this store is how the item's room comes
-        // back, and one half of the pair whose other half is a reserve's count of itself in line.
-        // The pass this room owes loads that count after it, once the lock is let go.
+        // Stored whether the item came from the slot or straight from the ring, and only by this
+        // lock's holder, in ordinal order: the lane's `received` never goes backward. `SeqCst`: on
+        // a lane that looks ahead this store is how the item's room comes back, and one half of
+        // the pair whose other half is a reserve's count of itself in line. The pass this room
+        // owes loads that count after it, once the lock is let go.
         state.taken.store(popped.ordinal + 1, Ordering::SeqCst);
       }
       passes.owe(chosen);

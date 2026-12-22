@@ -1,0 +1,21 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index b5983ac..6d584f3 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -333,7 +333,15 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+     while held < limit {
+       let cut = Cut::<L>::read(
+         |index| quota.admits_at(index),
+-        |index| choice.ahead[index].is_some() || !self.lane_at(index).ring.is_empty(),
++        |index| {
++          let state = self.lane_at(index);
++          let ahead = &mut choice.ahead[index];
++          let holds = ahead.is_some() || !state.ring.is_empty();
++          if holds && ahead.is_none() && state.fixed.lookahead {
++            *ahead = state.ring.pop();
++          }
++          holds
++        },
+       );
+       let express = (0..count).find(|&index| cut.holds(index) && self.is_express_at(index));
+       // The view: the admitted lanes that hold an item and are not express.
