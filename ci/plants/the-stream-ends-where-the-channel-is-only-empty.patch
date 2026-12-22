@@ -1,11 +1,11 @@
 diff --git a/fairlane/src/stream/mod.rs b/fairlane/src/stream/mod.rs
-index 7708680..eb539c8 100644
+index 942d92f..2c9cdfd 100644
 --- a/fairlane/src/stream/mod.rs
 +++ b/fairlane/src/stream/mod.rs
-@@ -95,7 +95,10 @@ impl<T, L: Lane, Y: Policy<L>> Stream for RecvStream<T, L, Y> {
+@@ -91,7 +91,10 @@ impl<T, L: Lane, Y: Policy<L>> Stream for RecvStream<T, L, Y> {
        return Poll::Ready(None);
      }
-     match this.wait.poll_one(this.receiver.shared(), &this.quota, cx) {
+     match this.wait.poll_one(this.receiver.shared(), cx) {
 -      Poll::Pending => Poll::Pending,
 +      Poll::Pending => {
 +        this.ended = true;

@@ -1171,7 +1171,6 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   pub fn recv(&self) -> Recv<'_, T, L, Y> {
     Recv {
       shared: &self.shared,
-      quota: Quota::up_to(1),
       wait: Arrival::new(),
     }
   }
@@ -1617,7 +1616,7 @@ impl<L: Lane> Arrival<L> {
     wakes.wake(passed);
   }
 
-  /// Polls a single receive to its end: `recv`'s, and a stream's.
+  /// Polls a single receive of any lane to its end: `recv`'s, and a stream's.
   ///
   /// A receive in no line looks first through the door that never waits; only where that finds
   /// nothing does the poll make its guards and wait ([`wait`](Self::wait)). So a poll that finds
@@ -1627,7 +1626,6 @@ impl<L: Lane> Arrival<L> {
   pub(crate) fn poll_one<T, Y: Policy<L>>(
     &mut self,
     shared: &Shared<T, L, Y>,
-    quota: &Quota<L>,
     cx: &mut Context<'_>,
   ) -> Poll<Result<Received<T, L>, Ended>> {
     if !self.asleep {
@@ -1638,7 +1636,7 @@ impl<L: Lane> Arrival<L> {
       }
     }
     let mut slot = None;
-    match self.wait(shared, quota, cx, &mut slot) {
+    match self.wait(shared, &Quota::up_to(1), cx, &mut slot) {
       Poll::Pending => Poll::Pending,
       Poll::Ready(Ok(_)) => match slot {
         Some(received) => Poll::Ready(Ok(received)),
@@ -1802,7 +1800,6 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for RecvMany<'_, T, L, Y> {
 #[must_use = "a future does nothing unless polled"]
 pub struct Recv<'a, T, L: Lane, Y: Policy<L>> {
   shared: &'a Shared<T, L, Y>,
-  quota: Quota<L>,
   wait: Arrival<L>,
 }
 
@@ -1814,7 +1811,7 @@ impl<T, L: Lane, Y: Policy<L>> Future for Recv<'_, T, L, Y> {
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    this.wait.poll_one(this.shared, &this.quota, cx)
+    this.wait.poll_one(this.shared, cx)
   }
 }
 
