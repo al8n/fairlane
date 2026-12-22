@@ -306,6 +306,31 @@ fn first_of_stamps_one_of_each_and_lends_both_parts() {
   assert_eq!(policy.first().limit(Three::B), None);
 }
 
+/// `needs_stamp` answers by the stamp's size unless a policy says otherwise, through a `dyn`
+/// policy too.
+#[test]
+fn needs_stamp_reads_the_stamps_size() {
+  let strict: &dyn Policy<Three, Stamp = ()> = &Strict;
+  let elapsed: &dyn Policy<Three, Stamp = Moment> =
+    &Elapsed::<Three>::new(DEFAULT_MAX_WAIT).with_lane(Three::B, None);
+  assert!(!strict.needs_stamp());
+  assert!(elapsed.needs_stamp());
+}
+
+#[test]
+fn first_of_needs_a_stamp_where_either_part_does() {
+  let elapsed = || Elapsed::<Three>::new(DEFAULT_MAX_WAIT);
+  assert!(
+    Policy::<Three>::needs_stamp(&FirstOf::new(Strict, elapsed())),
+    "the second part needs one"
+  );
+  assert!(
+    Policy::<Three>::needs_stamp(&FirstOf::new(elapsed(), Strict)),
+    "the first part needs one"
+  );
+  assert!(!Policy::<Three>::needs_stamp(&FirstOf::new(Strict, Strict)));
+}
+
 /// A policy that always names one lane, in the view or not.
 struct Names(Three);
 
@@ -362,6 +387,27 @@ mod either_tests {
     let right: Either<PassLimit<Three>, Strict> = Either::Right(Strict);
     let view = counts(0, 2, 0).map(Either::Right);
     assert_eq!(right.owed(&view), None);
+  }
+
+  /// `Either` answers for the side it holds, whatever the size of its own stamp.
+  #[test]
+  fn either_needs_a_stamp_where_its_side_does() {
+    let elapsed = || Elapsed::<Three>::new(DEFAULT_MAX_WAIT);
+    let left: [Either<Elapsed<Three>, Strict>; 2] =
+      [Either::Left(elapsed()), Either::Right(Strict)];
+    assert_eq!(
+      left.map(|policy| Policy::<Three>::needs_stamp(&policy)),
+      [true, false]
+    );
+    let right: [Either<Strict, Elapsed<Three>>; 2] =
+      [Either::Left(Strict), Either::Right(elapsed())];
+    assert_eq!(
+      right.map(|policy| Policy::<Three>::needs_stamp(&policy)),
+      [false, true]
+    );
+    let neither: Either<Strict, Strict> = Either::Left(Strict);
+    assert_eq!(size_of_val(&Policy::<Three>::stamp(&neither)), 1);
+    assert!(!Policy::<Three>::needs_stamp(&neither));
   }
 
   #[test]

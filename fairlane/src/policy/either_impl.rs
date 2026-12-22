@@ -16,6 +16,14 @@ impl<L: Lane, A: Policy<L>, B: Policy<L>> Policy<L> for Either<A, B> {
     }
   }
 
+  #[inline]
+  fn needs_stamp(&self) -> bool {
+    match self {
+      Either::Left(left) => left.needs_stamp(),
+      Either::Right(right) => right.needs_stamp(),
+    }
+  }
+
   /// A stamp of the other side cannot come from this policy, whose side is fixed for its life; one
   /// would be read as `now`, which is never owed.
   fn owed(&self, view: &LaneView<L, Self::Stamp>) -> Option<L> {

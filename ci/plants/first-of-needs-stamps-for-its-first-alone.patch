@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/policy/mod.rs b/fairlane/src/policy/mod.rs
+index e2d3ff7..0a45fb3 100644
+--- a/fairlane/src/policy/mod.rs
++++ b/fairlane/src/policy/mod.rs
+@@ -607,7 +607,7 @@ impl<L: Lane, A: Policy<L>, B: Policy<L>> Policy<L> for FirstOf<A, B> {
+ 
+   #[inline]
+   fn needs_stamp(&self) -> bool {
+-    self.first.needs_stamp() || self.second.needs_stamp()
++    self.first.needs_stamp()
+   }
+ 
+   /// A lane `first` names outside the view is ignored, as [`choose`](crate::choice::choose)

@@ -45,15 +45,30 @@ pub const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(2);
 /// [`queued`](LaneView::queued) is read after that instant: it may count an item committed since,
 /// and is never below what the lane held then.
 pub trait Policy<L: Lane>: Send + Sync + 'static {
-  /// What is recorded with each item at its commit. `()` records nothing and costs nothing.
+  /// What is recorded with an item at its commit to a lane that takes stamps
+  /// ([`stamp`](Self::stamp)). `()` records nothing and costs nothing.
   ///
   /// It should be small, a few words: a receive's view of the lanes holds one reading per lane,
   /// each with a stamp, on the stack.
   type Stamp: Copy + Send + 'static;
 
-  /// A stamp for an item being committed now. The receiving side also takes one per receive, as
-  /// the view's [`now`](LaneView::now).
+  /// A stamp for this instant. A channel takes one:
+  ///
+  /// - at each commit to a lane whose stamps a choice can read: a lane that is not express, beside
+  ///   another that is not, under a policy that [needs stamps](Self::needs_stamp);
+  /// - once for a receive whose view holds two lanes or more, as the view's
+  ///   [`now`](LaneView::now).
   fn stamp(&self) -> Self::Stamp;
+
+  /// Whether a choice of this policy may read the stamps. A channel asks once, when it is built,
+  /// and records no stamp where the answer is no: a view then shows `now` as each lane's oldest.
+  ///
+  /// The answer must stay the same for the policy's whole life. A policy that wraps another answers
+  /// the other's: the default reads the size of the wrapper's own stamp.
+  #[inline]
+  fn needs_stamp(&self) -> bool {
+    size_of::<Self::Stamp>() != 0
+  }
 
   /// The lane that is owed service, or `None` to serve in priority order. A lane that is not in
   /// the view is ignored.
@@ -588,6 +603,11 @@ impl<L: Lane, A: Policy<L>, B: Policy<L>> Policy<L> for FirstOf<A, B> {
       first: self.first.stamp(),
       second: self.second.stamp(),
     }
+  }
+
+  #[inline]
+  fn needs_stamp(&self) -> bool {
+    self.first.needs_stamp() || self.second.needs_stamp()
   }
 
   /// A lane `first` names outside the view is ignored, as [`choose`](crate::choice::choose)
