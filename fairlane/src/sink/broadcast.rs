@@ -46,12 +46,17 @@ impl<T, L: Lane, Y: Policy<L>> Target for Broadcast<T, L, Y> {
     OwnedReserve::new(self, index, lane)
   }
 
+  /// The wait begins through this handle, the broadcast the sink holds: with the list it last saw,
+  /// where that is still the present set, and so with no lock of the fan-out's.
   #[inline]
   fn poll(
+    &self,
     wait: &mut OwnedReserve<T, L, Y>,
     cx: &mut Context<'_>,
   ) -> Poll<Result<Permit<T, L, Y>, Refused>> {
-    wait.poll(cx).map(|granted| granted.map_err(|_| Refused))
+    wait
+      .poll_from(self, cx)
+      .map(|granted| granted.map_err(|_| Refused))
   }
 
   #[inline]

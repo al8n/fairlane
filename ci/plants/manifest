@@ -241,3 +241,9 @@ a-broadcasts-blocking-door-takes-once.patch broadcast::tests::doors::a_blocking_
 a-broadcasts-blocking-door-takes-once.patch broadcast::tests::doors::a_blocking_door_of_a_broadcast_waits_out_its_bound_at_a_full_subscriber
 a-broadcasts-timed-door-spins-before-its-deadline.patch broadcast::tests::doors::a_timed_door_of_a_broadcast_whose_deadline_has_passed_does_not_spin
 a-direct-door-keeps-a-count-of-the-broadcast.patch broadcast::tests::doors::a_direct_door_moves_no_count_of_the_broadcast
+a-send-never-begins-with-its-handles-list.patch broadcast::tests::a_send_through_a_handle_that_has_seen_the_set_takes_no_lock
+a-handle-never-learns-the-list-its-send-took.patch broadcast::tests::a_send_through_a_handle_that_has_seen_the_set_takes_no_lock
+a-handle-never-learns-the-list-its-send-took.patch broadcast::tests::a_handle_learns_the_set_its_send_reconciles_to
+a-handles-list-is-taken-with-no-compare.patch broadcast::tests::a_send_that_begins_after_a_leave_takes_nothing_in_the_channel_that_left
+a-cloned-handle-has-seen-nothing.patch broadcast::tests::a_clone_of_a_handle_begins_with_what_its_source_saw
+a-sinks-wait-begins-without-its-handle.patch sink::tests::broadcast::a_lane_sinks_later_items_take_no_lock_of_the_broadcast

@@ -134,6 +134,34 @@ pub(crate) fn poll_with<F: core::future::Future + Unpin>(
   core::pin::Pin::new(future).poll(&mut core::task::Context::from_waker(waker))
 }
 
+/// Runs `send` on a thread of its own beside a plain hold of the lock of `broadcast`'s fan-out,
+/// held on this thread: the hold is taken, the thread starts, and this thread waits for it under a
+/// bound of five seconds. Then the hold ends, and the thread is joined. Answers whether `send` had
+/// finished while the lock was held, beside what `send` answered: the caller asserts only after
+/// this returns. So a send that waits for the lock ends once the lock is let go, and a law fails by
+/// its own assertion, never by a hang.
+#[cfg(not(loom))]
+pub(crate) fn beside_a_held_lock<T, L: Lane, Y: crate::Policy<L>, R: Send>(
+  broadcast: &crate::Broadcast<T, L, Y>,
+  send: impl FnOnce() -> R + Send,
+) -> (bool, R) {
+  std::thread::scope(|scope| {
+    let (done, finished) = std::sync::mpsc::channel();
+    let (worker, beside) = broadcast.hold_by_hand(|| {
+      let worker = scope.spawn(move || {
+        let answer = send();
+        // Nobody may wait for it any more: the bound has passed.
+        let _ = done.send(());
+        answer
+      });
+      let beside = finished.recv_timeout(Duration::from_secs(5)).is_ok();
+      (worker, beside)
+    });
+    let answer = worker.join().unwrap();
+    (beside, answer)
+  })
+}
+
 /// What a script counts, read by the test while the script is out with a door.
 #[derive(Default)]
 pub(crate) struct Tally {
