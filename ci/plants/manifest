@@ -250,3 +250,11 @@ a-sinks-wait-begins-without-its-handle.patch sink::tests::broadcast::a_lane_sink
 a-commit-leaves-a-waker-in-its-slot.patch broadcast::tests::a_commit_wakes_each_waiting_subscriber_once
 a-commit-hands-its-slots-to-nobody.patch broadcast::tests::a_handle_keeps_the_slots_of_its_last_commit
 a-commit-makes-its-wakes-where-it-holds-none.patch broadcast::tests::a_send_that_lets_no_waker_go_makes_no_wakes
+all-is-written-as-a-bound.patch broadcast::tests::departures::a_new_broadcast_keeps_the_latest_1024
+a-trim-counts-nothing.patch broadcast::tests::departures::a_departure_past_the_bound_drops_the_oldest_name
+a-departure-does-not-read-the-setting.patch broadcast::tests::departures::a_departure_past_the_bound_drops_the_oldest_name
+a-departure-does-not-read-the-setting.patch broadcast::tests::departures::the_departures_room_does_not_grow_with_departures_untaken
+a-take-does-not-read-the-setting.patch broadcast::tests::departures::a_take_trims_to_a_smaller_bound
+a-discarded-departure-is-not-counted.patch broadcast::tests::departures::discard_keeps_no_name_and_counts_each
+a-trim-leaves-the-count-of-names-as-it-was.patch broadcast::tests::departures::a_trim_lowers_the_count_that_answers_none
+a-discarded-departure-trims-nothing.patch broadcast::tests::departures::a_departure_under_discard_drops_the_names_an_earlier_setting_kept

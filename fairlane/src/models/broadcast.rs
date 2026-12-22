@@ -27,7 +27,8 @@ use super::{Fuse, model_with_branches};
 use crate::{
   Broadcast, DefaultPolicy, Receiver, Sender, Single, bounded,
   broadcast::{
-    NoSubscribers, Permit, ReserveTimeoutError, SubscriberId, TryReserveError, shared::OwnedReserve,
+    Departures, NoSubscribers, Permit, ReserveTimeoutError, SubscriberId, TryReserveError,
+    shared::OwnedReserve,
   },
   testing::poll_with,
 };
@@ -673,6 +674,124 @@ fn mf10_a_send_through_a_handle_whose_list_is_stale() {
       broadcast.take_departed(),
       None,
       "an `unsubscribe` is no departure"
+    );
+  });
+}
+
+/// A commit that passes a subscriber over reads that departure counted: recorded, under
+/// `Departures::All`, or missed, under `Departures::Discard`; the body runs under each. X at the
+/// first place and A at the second, each of capacity 1, and a permit P granted on both; then X's
+/// receiver closes X's channel. C owns P and a clone of the handle: it sends 7 through P, and then
+/// takes a departure, under `All`, or reads the count of those missed, under `Discard`. D, through
+/// a clone, asks for room without waiting: its walk meets X closed, and a permit it gets is
+/// dropped.
+///
+/// A departure is counted in the hold that marks it, before the mark. So where C's commit reads
+/// X's mark set, and passes X over, X's departure is counted by then; and where C's push is refused
+/// by X's closed channel, C's own hold records X, or finds it recorded by a hold that has ended.
+/// Either way, the call C makes after its send's answer finds X's departure counted, once.
+#[test]
+fn mf11_a_commit_that_passes_a_subscriber_over_reads_its_departure_counted() {
+  for setting in [Departures::All, Departures::Discard] {
+    model_with_branches(20_000, move || {
+      let mut channels = [channel(), channel()];
+      channels.sort_by_key(|(tx, _)| tx.shared().address());
+      let [(x_tx, x_rx), (a_tx, a_rx)] = channels;
+      let broadcast = Broadcast::<u8>::with_departures(setting);
+      let x_id = broadcast.subscribe(x_tx.clone()).unwrap();
+      broadcast.subscribe(a_tx.clone()).unwrap();
+      let permit = broadcast.try_reserve(Single).unwrap();
+      assert!(x_rx.close());
+
+      let committer = {
+        let broadcast = broadcast.clone();
+        thread::spawn(move || {
+          let sent = permit.send(7);
+          let counted = match setting {
+            Departures::All => broadcast.take_departed() == Some(x_id),
+            _ => broadcast.missed_departures() == 1,
+          };
+          (sent, counted)
+        })
+      };
+      let departer = {
+        let broadcast = broadcast.clone();
+        thread::spawn(move || drop(broadcast.try_reserve(Single)))
+      };
+      let (sent, counted) = committer.join().unwrap();
+      departer.join().unwrap();
+
+      assert_eq!(sent, Ok(()), "the subscriber that stayed took the item");
+      assert!(
+        counted,
+        "a commit passed a subscriber over, and its departure was not counted"
+      );
+      let missed = match setting {
+        Departures::All => 0,
+        _ => 1,
+      };
+      assert_eq!(
+        (broadcast.take_departed(), broadcast.missed_departures()),
+        (None, missed),
+        "a departure was counted twice"
+      );
+      assert_eq!(take(&a_rx), Some(7));
+      assert_eq!(broadcast.subscriber_count(), 1);
+      drop((x_tx, a_tx));
+    });
+  }
+}
+
+/// A name that a trim drops untaken is counted missed before it leaves the count of departures
+/// that can be taken. A broadcast under `Departures::All`, with one subscriber X, whose receiver
+/// closes its channel; a `try_reserve` meets X closed, and records its departure. Then the setting
+/// becomes `Departures::Discard`, which keeps none. T, through a clone, takes a departure. O,
+/// through a clone, takes one, and then reads the count of those missed.
+///
+/// Whichever take comes to the lock first trims X: the pop, then the count of those missed, then
+/// the count of those that can be taken. O's first read of the latter is one, and O goes to the
+/// lock and answers under it; or it is zero, read after T lowered it, and then T had counted X
+/// missed before. Either way O reads one after its `None`.
+#[test]
+fn mf12_a_name_dropped_untaken_is_counted_before_it_leaves_the_count() {
+  model_with_branches(20_000, || {
+    let broadcast = Broadcast::<u8>::with_departures(Departures::All);
+    let (x_tx, x_rx) = channel();
+    broadcast.subscribe(x_tx).unwrap();
+    assert!(x_rx.close());
+    assert!(matches!(
+      broadcast.try_reserve(Single),
+      Err(TryReserveError::NoSubscribers)
+    ));
+    broadcast.set_departures(Departures::Discard);
+
+    let taker = {
+      let broadcast = broadcast.clone();
+      thread::spawn(move || broadcast.take_departed())
+    };
+    let other = {
+      let broadcast = broadcast.clone();
+      thread::spawn(move || {
+        let taken = broadcast.take_departed();
+        (taken, broadcast.missed_departures())
+      })
+    };
+    let taken = taker.join().unwrap();
+    let (other_taken, other_missed) = other.join().unwrap();
+
+    assert_eq!(
+      (taken, other_taken),
+      (None, None),
+      "a name past the bound was answered"
+    );
+    assert_eq!(
+      other_missed, 1,
+      "a name left the count before it was counted as missed"
+    );
+    assert_eq!(
+      broadcast.missed_departures(),
+      1,
+      "a name dropped untaken was counted twice, or never"
     );
   });
 }

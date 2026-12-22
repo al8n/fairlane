@@ -274,6 +274,10 @@ assert_eq!(broadcast.send_blocking(Single, 3).unwrap_err().into_inner(), 3);
   2^61 − 1 items, though the channel's other lanes are open. A departure is found only by a send:
   fairlane runs no task of its own, so a subscriber whose channel has closed is still counted, and
   is not named, until a send meets it.
+- **`Departures`** says how many of those ids a broadcast keeps until they are taken: `All`,
+  `Latest(n)` or `Discard`. `Broadcast::new()` keeps the latest 1024; `with_departures` and
+  `set_departures` choose, and `departures` reads the setting back. Each id dropped untaken, past
+  the bound or under `Discard`, is counted, and `missed_departures()` reads the count.
 - **`subscriber_count()`** is one reading, true at one instant during the call.
 
 A broadcast has the sender's doors, each over every subscriber: `reserve`, `send` and `route`,
