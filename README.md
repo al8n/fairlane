@@ -400,6 +400,11 @@ to `send_until` as its limit.
 `channel_with(options, policy)` takes any of them, or your own `Policy`. A policy is pure: it reads
 a view of the waiting lanes and names the one owed, or none.
 
+A channel takes a policy's `stamp` only where a choice can read it: at a commit to a lane that is
+not express, beside another that is not, under a policy whose `needs_stamp` answers `true`; and once
+for a receive that finds two such lanes or more holding an item. So a channel of one lane, or of
+express lanes and one other, never reads the default policy's clock.
+
 ## Wakers, policies and items
 
 A channel, or a broadcast, runs six kinds of your code while it works: the `Waker`s of the tasks

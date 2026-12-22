@@ -106,6 +106,10 @@ impl<L: Lane, S: Copy> LaneView<L, S> {
 
   /// The same view with `lane` in it: `queued` items, the oldest stamped `oldest`, passed over
   /// `passed_over` times since its last item was taken. A lane given twice keeps the second.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
   #[must_use]
   #[inline]
   pub fn with_lane(mut self, lane: L, queued: usize, oldest: Option<S>, passed_over: u64) -> Self {
@@ -157,9 +161,11 @@ impl<L: Lane, S: Copy> LaneView<L, S> {
     self.reading(lane).map_or(0, |reading| reading.queued)
   }
 
-  /// The stamp of `lane`'s oldest item, where the view has one. The channel's views have one for
-  /// every lane in them; for a zero-sized stamp it is the one value there is, whether the policy is
-  /// asked directly or through [`FirstOf`] or `Either`.
+  /// The stamp of `lane`'s oldest item, where the view has one; `None` for a lane not in the view.
+  ///
+  /// The channel's views have one for every lane in them. Under a policy that needs no stamp
+  /// ([`Policy::needs_stamp`]) nothing is recorded, and it is the view's [`now`](Self::now),
+  /// whatever the stamp's size.
   #[inline]
   pub fn oldest(&self, lane: L) -> Option<S> {
     self.reading(lane).and_then(|reading| reading.oldest)
@@ -297,6 +303,10 @@ impl<L: Lane> PassLimit<L> {
   }
 
   /// The same policy with `lane`'s limit replaced; `None` lets the lane starve.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
   #[must_use]
   #[inline]
   pub fn with_lane(self, lane: L, limit: Option<NonZeroU32>) -> Self {
@@ -305,12 +315,20 @@ impl<L: Lane> PassLimit<L> {
   }
 
   /// `lane`'s limit, where it has one.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
   #[inline]
   pub fn limit(&self, lane: L) -> Option<NonZeroU32> {
     NonZeroU32::new(self.limits.get(lane).load(Ordering::Relaxed))
   }
 
   /// Replaces `lane`'s limit, live: the next choice reads it.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`: nothing is set.
   #[inline]
   pub fn set_limit(&self, lane: L, limit: Option<NonZeroU32>) {
     self
@@ -464,6 +482,10 @@ impl<L: Lane, C> Elapsed<L, C> {
   }
 
   /// The same policy with `lane`'s wait replaced; `None` lets the lane starve.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
   #[must_use]
   #[inline]
   pub fn with_lane(self, lane: L, max_wait: Option<Duration>) -> Self {
@@ -472,12 +494,20 @@ impl<L: Lane, C> Elapsed<L, C> {
   }
 
   /// `lane`'s longest wait, where it has one: as it was set, up to `u64::MAX` nanoseconds.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
   #[inline]
   pub fn max_wait(&self, lane: L) -> Option<Duration> {
     self.max_waits.get(lane).get().map(Duration::from_nanos)
   }
 
   /// Replaces `lane`'s longest wait, live: the next choice reads it.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`: nothing is set.
   #[inline]
   pub fn set_max_wait(&self, lane: L, max_wait: Option<Duration>) {
     self.max_waits.get(lane).set(max_wait);
@@ -580,6 +610,24 @@ pub struct Stamps<A, B> {
   second: B,
 }
 
+impl<A, B> Stamps<A, B> {
+  /// A stamp of `first` and `second`: for a view built by hand, as in a test of a [`FirstOf`].
+  ///
+  /// ```
+  /// use fairlane::{DefaultPolicy, LaneView, Moment, Policy, Single, Stamps};
+  ///
+  /// let policy = DefaultPolicy::<Single>::default();
+  /// let at = |seconds: u64| Stamps::new((), Moment::from_nanos(seconds * 1_000_000_000));
+  /// // The lane's oldest item has waited 3 seconds, past the default's 2.
+  /// let view = LaneView::new(at(5)).with_lane(Single, 1, Some(at(2)), 0);
+  /// assert_eq!(policy.owed(&view), Some(Single));
+  /// ```
+  #[inline]
+  pub const fn new(first: A, second: B) -> Self {
+    Self { first, second }
+  }
+}
+
 impl<A: Copy, B: Copy> Stamps<A, B> {
   /// The stamp of the policy asked first.
   #[inline]
@@ -599,10 +647,7 @@ impl<L: Lane, A: Policy<L>, B: Policy<L>> Policy<L> for FirstOf<A, B> {
 
   #[inline]
   fn stamp(&self) -> Self::Stamp {
-    Stamps {
-      first: self.first.stamp(),
-      second: self.second.stamp(),
-    }
+    Stamps::new(self.first.stamp(), self.second.stamp())
   }
 
   #[inline]

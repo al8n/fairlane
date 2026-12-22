@@ -411,8 +411,8 @@ fn x2_small_histories_are_linearizable() {
   });
 }
 
-/// A policy whose stamp is not zero-sized, so the receiving side moves each lane's oldest item
-/// through its lookahead.
+/// A policy that needs stamps, of one byte, so a receive with two lanes in view moves the oldest
+/// item of each through its lookahead.
 struct Stamped;
 
 impl Policy<Three> for Stamped {
