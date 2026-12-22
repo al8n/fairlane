@@ -758,6 +758,56 @@ fn a_timed_door_of_a_broadcast_whose_deadline_has_passed_does_not_spin() {
   );
 }
 
+/// A direct door moves no count of the broadcast: its record borrows the fan-out's shared state.
+/// The count of the state's handles reads the same before and after `try_send`, `try_route` and
+/// `send_blocking`, and while a `send` future waits at a full subscriber. It reads one more while
+/// a permit of `try_reserve` is out, which owns a count, and the same again once that permit is
+/// sent.
+#[cfg(not(loom))]
+#[test]
+fn a_direct_door_moves_no_count_of_the_broadcast() {
+  let (broadcast, subs) = fanout::<Job>(&[4, 4]);
+  let count = broadcast.shared_count();
+  assert!(broadcast.try_send(Single, Job(1)).is_ok());
+  assert_eq!(broadcast.shared_count(), count, "`try_send` moved a count");
+  assert!(broadcast.try_route(Job(2)).is_ok());
+  assert_eq!(broadcast.shared_count(), count, "`try_route` moved a count");
+  assert!(broadcast.send_blocking(Single, Job(3)).is_ok());
+  assert_eq!(
+    broadcast.shared_count(),
+    count,
+    "`send_blocking` moved a count"
+  );
+
+  subs[1].tx.try_send(Single, Job(0)).unwrap();
+  let (_, waker) = Probe::new();
+  let mut send = broadcast.send(Single, Job(4));
+  assert!(
+    poll_with(&mut send, &waker).is_pending(),
+    "the send waits at the second subscriber, which is full"
+  );
+  assert_eq!(
+    broadcast.shared_count(),
+    count,
+    "a `send` that waits holds a count"
+  );
+  drop(send);
+
+  assert_eq!(take(&subs[1]), Some(Job(1)));
+  let permit = broadcast.try_reserve(Single).unwrap();
+  assert_eq!(
+    broadcast.shared_count(),
+    count + 1,
+    "a permit owns a count of the broadcast's state"
+  );
+  assert_eq!(permit.send(Job(5)), Ok(()));
+  assert_eq!(
+    broadcast.shared_count(),
+    count,
+    "a sent permit let go of its count"
+  );
+}
+
 /// A door with a limit that has answered polls nothing more. A reserve that its wait answered,
 /// once a receive granted it, and a send that its try answered: each, polled once more, answers
 /// `Pending`, and its limit's looks stay as they were.

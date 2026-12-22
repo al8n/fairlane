@@ -240,3 +240,4 @@ a-refused-walk-gives-back-before-its-door-waits.patch broadcast::tests::doors::a
 a-broadcasts-blocking-door-takes-once.patch broadcast::tests::doors::a_blocking_door_of_a_broadcast_spins_behind_a_line_before_it_joins
 a-broadcasts-blocking-door-takes-once.patch broadcast::tests::doors::a_blocking_door_of_a_broadcast_waits_out_its_bound_at_a_full_subscriber
 a-broadcasts-timed-door-spins-before-its-deadline.patch broadcast::tests::doors::a_timed_door_of_a_broadcast_whose_deadline_has_passed_does_not_spin
+a-direct-door-keeps-a-count-of-the-broadcast.patch broadcast::tests::doors::a_direct_door_moves_no_count_of_the_broadcast

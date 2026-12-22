@@ -50,6 +50,7 @@ use core::{
   fmt,
   future::Future,
   marker::PhantomData,
+  ops::Deref,
   pin::Pin,
   task::{Context, Poll, Waker},
 };
@@ -818,6 +819,13 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     }
   }
 
+  /// The count of handles on the fan-out's shared state: this one, its clones, and each record that
+  /// owns a count of it.
+  #[cfg(not(loom))]
+  pub(crate) fn shared_count(&self) -> usize {
+    Arc::strong_count(&self.shared)
+  }
+
   /// The sends' reconciles so far, each counted as it comes to the fan-out's lock.
   #[cfg(not(loom))]
   pub(crate) fn reconciles(&self) -> usize {
@@ -913,9 +921,20 @@ enum Found {
 /// a send can hold: its units, its place in a subscriber's line, and its place in the list of
 /// waiting sends.
 ///
-/// It owns a count of the fan-out's shared state, so that a permit borrows nothing.
-struct Record<T, L: Lane, Y: Policy<L>> {
-  shared: Arc<Shared<T, L, Y>>,
+/// `H` is what it holds of the fan-out's shared state, and one body serves both forms: nothing of
+/// the walk, the reconcile, the commit or the drop knows which it holds.
+///
+/// - **A count, `Arc<Shared>`** ([`Owned`]): the record of `try_reserve`, of `reserve` with its
+///   limited, timed and blocking forms, and of a sink's wait. Its permit leaves the call that made
+///   it, so it borrows nothing.
+/// - **A borrow, `&Shared`** ([`Borrowed`], held by [`Direct`]): the record of a door that sends in one call, or in a
+///   future that borrows its broadcast. It never leaves that borrow, so it moves no count of the
+///   state that every producer shares: a count's two moves for each send are spared.
+///
+/// No record changes its form: one made over a count keeps it to its end, and so does one made
+/// over a borrow.
+struct Record<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> {
+  shared: H,
   /// The lane's index, resolved once, at the door: every reserve, the commit and each give-back
   /// name this lane, whatever `Lane::index` answers later.
   index: usize,
@@ -936,10 +955,17 @@ struct Record<T, L: Lane, Y: Policy<L>> {
   listed: Option<Key>,
 }
 
-impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+/// A record that owns a count of the fan-out's shared state: a permit's, which leaves its call.
+type Owned<T, L, Y> = Record<T, L, Y, Arc<Shared<T, L, Y>>>;
+
+/// A record over a borrow of the fan-out's shared state: a direct door's, which never leaves that
+/// borrow.
+type Borrowed<'a, T, L, Y> = Record<T, L, Y, &'a Shared<T, L, Y>>;
+
+impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L, Y, H> {
   /// A send that has not begun: it holds nothing, and has no snapshot.
   #[inline]
-  fn new(shared: Arc<Shared<T, L, Y>>, index: usize, lane: L) -> Self {
+  fn new(shared: H, index: usize, lane: L) -> Self {
     Self {
       shared,
       index,
@@ -1267,6 +1293,26 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
     wakes.finish();
   }
 
+  /// The commit through this record, which holds one unit in every subscriber of its snapshot: the
+  /// prepare, the original into its slot, and the settle. A permit's `send` is this, and so is a
+  /// direct door's commit at its grant, through the record that waited: no permit is made there.
+  fn send(self, item: T) -> Result<(), SendError<T>>
+  where
+    T: Clone,
+  {
+    // The slots are declared first, and the record moves into a local after them. The locals
+    // drop in reverse, and the parameters after every local. So where the prepare unwinds, out
+    // of the item's `Clone` or a policy's `stamp`, the record goes first: every unit goes back,
+    // and the reserves they are granted to are woken. Then the copies made so far are dropped,
+    // and the item after them.
+    let mut slots: Slots<T, Y::Stamp> = Slots::new(entries(&self.snapshot).len());
+    let record = self;
+    record.prepare(&item, &mut slots);
+    // The prepare is over: from here to the last push, nothing of the caller's runs.
+    slots.hold(item);
+    record.settle(slots)
+  }
+
   /// A commit's first step, where the caller's code runs. Every subscriber's mark is read first,
   /// once, with none of the caller's code between; a subscriber whose mark is set has left, and is
   /// passed over from then on: it takes no copy, and its policy is asked for no stamp. Then a copy
@@ -1399,7 +1445,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
 /// do the wakers run, each under its own catch: the reserves the units and the grant went to are
 /// woken, and the send's own two wakers are dropped. So a waker that panics loses no unit. The
 /// snapshot is let go after them, and the first panic is raised last.
-impl<T, L: Lane, Y: Policy<L>> Drop for Record<T, L, Y> {
+impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Drop for Record<T, L, Y, H> {
   fn drop(&mut self) {
     let Some(list) = self.snapshot.take() else {
       // The send never began: it holds nothing.
@@ -1570,7 +1616,7 @@ fn paired<'a, T, L: Lane, Y: Policy<L>>(
 
 /// The poll of a reserve, for the future and for the owned form alike: both are one record.
 fn poll_record<T, L: Lane, Y: Policy<L>>(
-  place: &mut Option<Record<T, L, Y>>,
+  place: &mut Option<Owned<T, L, Y>>,
   cx: &mut Context<'_>,
 ) -> Poll<Result<Permit<T, L, Y>, NoSubscribers>> {
   // Polled after it has answered: the future's contract leaves this open, and it never wakes.
@@ -1598,7 +1644,7 @@ fn poll_record<T, L: Lane, Y: Policy<L>>(
 #[must_use = "a future does nothing unless polled"]
 pub struct Reserve<'a, T, L: Lane, Y: Policy<L>> {
   /// `None` once it has answered: the permit took it.
-  record: Option<Record<T, L, Y>>,
+  record: Option<Owned<T, L, Y>>,
   /// The future borrows its broadcast, as a channel's reserve borrows its sender, though the
   /// record owns what it needs: a form that truly borrows can then come later, and break nobody.
   _borrow: PhantomData<&'a Broadcast<T, L, Y>>,
@@ -1665,7 +1711,7 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Reserve<'_, T, L, Y> {
 #[cfg_attr(not(any(test, feature = "futures-sink")), allow(dead_code))]
 pub(crate) struct OwnedReserve<T, L: Lane, Y: Policy<L>> {
   /// `None` once it has answered: the permit took it.
-  record: Option<Record<T, L, Y>>,
+  record: Option<Owned<T, L, Y>>,
 }
 
 #[cfg_attr(not(any(test, feature = "futures-sink")), allow(dead_code))]
@@ -1686,6 +1732,80 @@ impl<T, L: Lane, Y: Policy<L>> OwnedReserve<T, L, Y> {
   }
 }
 
+/// A direct door's send: one record over a borrow of its broadcast, which never leaves that borrow,
+/// and both the reserve and the commit of that record. A door that sends in one call, or in a
+/// future that borrows its broadcast, holds this, and no permit: at its grant it commits through
+/// the record that waited, so nothing moves between two records. It moves no count of the
+/// fan-out's shared state.
+///
+/// Dropped before it commits, its record gives back every unit it holds, and leaves the line it
+/// waits in.
+pub(crate) struct Direct<'a, T, L: Lane, Y: Policy<L>> {
+  /// `None` once it has committed, or answered that the broadcast has no subscriber.
+  record: Option<Borrowed<'a, T, L, Y>>,
+}
+
+impl<'a, T, L: Lane, Y: Policy<L>> Direct<'a, T, L, Y> {
+  /// A direct send through `broadcast`, for the lane at `index` as a door resolved it.
+  #[inline]
+  pub(crate) fn new(broadcast: &'a Broadcast<T, L, Y>, index: usize, lane: L) -> Self {
+    Self {
+      record: Some(Record::new(&*broadcast.shared, index, lane)),
+    }
+  }
+
+  /// The send's walk that joins no line, taking at each subscriber as `take` says: `Ok` where the
+  /// record holds one unit in every subscriber, granted, for the commit. Where one has none,
+  /// `Full`, and the record keeps what the walk took, to wait there; `NoSubscribers` where the
+  /// broadcast has none.
+  pub(crate) fn try_now(&mut self, take: Take) -> Result<(), TryReserveError> {
+    match &mut self.record {
+      Some(record) => record.try_now(take),
+      None => Err(TryReserveError::NoSubscribers),
+    }
+  }
+
+  /// The send's wait: `Ready(Ok)` once the record holds one unit in every subscriber, granted, for
+  /// the commit; `Ready(Err)`, letting the record go, where the broadcast has no subscriber. The
+  /// record stays in its place while it is polled, so a poll that unwinds out of a waker leaves it
+  /// to this value's drop. A send that has answered answers `Pending`.
+  pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), NoSubscribers>> {
+    let Some(record) = self.record.as_mut() else {
+      return Poll::Pending;
+    };
+    let verdict = match record.poll(cx) {
+      Poll::Ready(verdict) => verdict,
+      Poll::Pending => return Poll::Pending,
+    };
+    if verdict.is_err() {
+      self.record = None;
+    }
+    Poll::Ready(verdict)
+  }
+
+  /// Whether the send's place, in the line of the subscriber it waits at, stands behind another
+  /// ([`Reserve::behind`]).
+  #[inline]
+  pub(crate) fn behind(&self) -> bool {
+    self
+      .record
+      .as_ref()
+      .is_some_and(|record| record.wait.behind())
+  }
+
+  /// The commit of `item`, through the record that a walk or the wait granted: the same commit as a
+  /// permit's [`send`](Permit::send). A send that has no record hands the item back.
+  pub(crate) fn send(&mut self, item: T) -> Result<(), SendError<T>>
+  where
+    T: Clone,
+  {
+    match self.record.take() {
+      Some(record) => record.send(item),
+      None => Err(SendError(item)),
+    }
+  }
+}
+
 /// Room held in one lane of every subscriber of a [`Broadcast`]. Its [`send`](Self::send) commits
 /// an item to all of them, and never waits for room.
 ///
@@ -1696,7 +1816,7 @@ impl<T, L: Lane, Y: Policy<L>> OwnedReserve<T, L, Y> {
 /// Dropping it unsent gives every unit back, each to its lane's oldest waiting reserve first.
 #[must_use = "dropping a permit gives its room back unused"]
 pub struct Permit<T, L: Lane, Y: Policy<L>> {
-  record: Record<T, L, Y>,
+  record: Owned<T, L, Y>,
 }
 
 impl<T, L: Lane, Y: Policy<L>> Permit<T, L, Y> {
@@ -1773,17 +1893,7 @@ impl<T, L: Lane, Y: Policy<L>> Permit<T, L, Y> {
   where
     T: Clone,
   {
-    // The slots are declared first, and the record moves into a local after them. The locals
-    // drop in reverse, and the parameters after every local. So where the prepare unwinds, out
-    // of the item's `Clone` or a policy's `stamp`, the record goes first: every unit goes back,
-    // and the reserves they are granted to are woken. Then the copies made so far are dropped,
-    // and the item after them.
-    let mut slots: Slots<T, Y::Stamp> = Slots::new(entries(&self.record.snapshot).len());
-    let record = self.record;
-    record.prepare(&item, &mut slots);
-    // The prepare is over: from here to the last push, nothing of the caller's runs.
-    slots.hold(item);
-    record.settle(slots)
+    self.record.send(item)
   }
 }
 

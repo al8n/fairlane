@@ -20,7 +20,7 @@ use std::time::Instant;
 use super::{
   NoSubscribers, ReserveTimeoutError, RouteError, SendError, SendTimeoutError, TryReserveError,
   TrySendError,
-  shared::{Broadcast, Permit, Reserve, Take},
+  shared::{Broadcast, Direct, Permit, Reserve, Take},
 };
 use crate::{
   lane::{Lane, index_of},
@@ -274,7 +274,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   #[inline]
   fn sending_at(&self, index: usize, lane: L, item: T) -> Sending<'_, T, L, Y> {
     Sending {
-      reserve: self.reserve_at(index, lane),
+      direct: Direct::new(self, index, lane),
       lane,
       item: Some(item),
     }
@@ -359,9 +359,13 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   }
 
   /// [`try_send`](Self::try_send), for the lane at `index` as a door resolved it.
+  ///
+  /// Its record borrows the broadcast, and commits through itself: no permit is made. Refused, it is
+  /// dropped with the answer, and gives back what its walk took.
   fn try_send_at(&self, index: usize, lane: L, item: T) -> Result<(), TrySendError<T>> {
-    match self.try_reserve_at(index, lane) {
-      Ok(permit) => permit
+    let mut direct = Direct::new(self, index, lane);
+    match direct.try_now(Take::Once) {
+      Ok(()) => direct
         .send(item)
         .map_err(|SendError(item)| TrySendError::NoSubscribers(item)),
       Err(TryReserveError::Full) => Err(TrySendError::Full(item)),
@@ -400,14 +404,14 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// every subscriber it could, and where the answer was an error, the item it was handing back is
   /// dropped by that unwind.
   pub fn send_blocking(&self, lane: L, item: T) -> Result<(), SendError<T>> {
-    let mut reserve = self.reserve_at(index_of(lane), lane);
-    match reserve.try_now(Take::Spinning) {
-      Ok(permit) => permit.send(item),
+    let mut direct = Direct::new(self, index_of(lane), lane);
+    match direct.try_now(Take::Spinning) {
+      Ok(()) => direct.send(item),
       Err(TryReserveError::NoSubscribers) => Err(SendError(item)),
       // The send keeps what its first walk took, with its item, and waits there.
       Err(TryReserveError::Full) => park_on_spinning(
         Sending {
-          reserve,
+          direct,
           lane,
           item: Some(item),
         },
@@ -651,25 +655,25 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     item: T,
     deadline: &impl Deadline,
   ) -> Result<(), SendTimeoutError<T>> {
-    let mut reserve = self.reserve_at(index_of(lane), lane);
-    match reserve.try_now(Take::Once) {
-      Ok(permit) => return permit.send(item).map_err(SendTimeoutError::from),
+    let mut direct = Direct::new(self, index_of(lane), lane);
+    match direct.try_now(Take::Once) {
+      Ok(()) => return direct.send(item).map_err(SendTimeoutError::from),
       Err(TryReserveError::NoSubscribers) => return Err(SendTimeoutError::NoSubscribers(item)),
       Err(TryReserveError::Full) => {}
     }
     if deadline.left().is_none() {
-      drop(reserve);
+      drop(direct);
       return Err(SendTimeoutError::Timeout(item));
     }
     // Time is left: the same walk goes on, from the subscriber where it stopped, taking as a
     // channel's blocking door takes. The item is not moved while it spins.
-    match reserve.try_now(Take::Spinning) {
-      Ok(permit) => return permit.send(item).map_err(SendTimeoutError::from),
+    match direct.try_now(Take::Spinning) {
+      Ok(()) => return direct.send(item).map_err(SendTimeoutError::from),
       Err(TryReserveError::NoSubscribers) => return Err(SendTimeoutError::NoSubscribers(item)),
       Err(TryReserveError::Full) => {}
     }
     let mut sending = Sending {
-      reserve,
+      direct,
       lane,
       item: Some(item),
     };
@@ -1037,9 +1041,10 @@ fn zero_timeout<T>(refused: TrySendError<T>) -> SendTimeoutError<T> {
 /// then its item is dropped.
 #[must_use = "a future does nothing unless polled"]
 pub struct Sending<'a, T, L: Lane, Y: Policy<L>> {
-  /// The send's room, taken in every subscriber. It is declared first, so that a dropped send
+  /// The send's record, over a borrow of its broadcast: it waits for room in every subscriber, and
+  /// commits the item through itself at its grant. It is declared first, so that a dropped send
   /// gives its room back before its item is dropped.
-  reserve: Reserve<'a, T, L, Y>,
+  direct: Direct<'a, T, L, Y>,
   /// The lane, as the door was given it.
   lane: L,
   /// `None` once sent, or handed back.
@@ -1054,17 +1059,21 @@ impl<T: Clone, L: Lane, Y: Policy<L>> Future for Sending<'_, T, L, Y> {
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    let verdict = match Pin::new(&mut this.reserve).poll(cx) {
+    // A send that has answered holds no item: polled again, it answers `Pending`. So does one whose
+    // item was taken out to be handed back, which is dropped unpolled, and gives its room back.
+    if this.item.is_none() {
+      return Poll::Pending;
+    }
+    let verdict = match this.direct.poll(cx) {
       Poll::Pending => return Poll::Pending,
       Poll::Ready(verdict) => verdict,
     };
-    // Only a send whose item was taken out to be handed back has none, and it is dropped unpolled:
-    // the permit's room goes back with the verdict.
     let Some(item) = this.item.take() else {
       return Poll::Pending;
     };
     Poll::Ready(match verdict {
-      Ok(permit) => permit.send(item),
+      // The grant: the commit, through the record that waited.
+      Ok(()) => this.direct.send(item),
       Err(NoSubscribers(_)) => Err(SendError(item)),
     })
   }
@@ -1075,7 +1084,7 @@ impl<T, L: Lane, Y: Policy<L>> Sending<'_, T, L, Y> {
   /// ([`Reserve::behind`]).
   #[inline]
   pub(crate) fn behind(&self) -> bool {
-    self.reserve.behind()
+    self.direct.behind()
   }
 
   /// The item, out of a send that is about to be dropped unsent: the drop would drop it. A door
@@ -1209,13 +1218,13 @@ impl<'a, T: Clone, L: Lane, Y: Policy<L>> Door for SendDoor<'a, T, L, Y> {
     let Stage::Start(item) = mem::replace(stage, Stage::Answered) else {
       return None;
     };
-    let mut reserve = self.broadcast.reserve_at(self.index, self.lane);
-    match reserve.try_now(Take::Once) {
-      Ok(permit) => Some(permit.send(item).map_err(SendTimeoutError::from)),
+    let mut direct = Direct::new(self.broadcast, self.index, self.lane);
+    match direct.try_now(Take::Once) {
+      Ok(()) => Some(direct.send(item).map_err(SendTimeoutError::from)),
       Err(TryReserveError::NoSubscribers) => Some(Err(SendTimeoutError::NoSubscribers(item))),
       Err(TryReserveError::Full) => {
         *stage = Stage::Waiting(Sending {
-          reserve,
+          direct,
           lane: self.lane,
           item: Some(item),
         });
