@@ -4,17 +4,26 @@
 //!   `Malformed::Capacity`, without aborting. During a call fairlane allocates as std does.
 //! - **A batch with nobody waiting** makes no allocator request: no waker is kept for a unit given
 //!   back to nobody.
+//! - **A broadcast's send through a warm handle** makes no allocator request: to eight subscribers,
+//!   whose slots beyond the inline ones are the handle's, kept from its last send; and to sixteen,
+//!   with a receive asleep in each, whose wakers the send keeps in those slots.
 //!
 //! A global allocator counts every request, and refuses the one it is armed for. The binary has no
 //! test harness, so no other thread allocates meanwhile, and the requests are counted exactly.
 
 use std::{
   alloc::{GlobalAlloc, Layout, System},
+  future::Future,
   num::NonZeroUsize,
+  pin::Pin,
   sync::atomic::{AtomicUsize, Ordering::SeqCst},
+  task::{Context, Poll, Waker},
 };
 
-use fairlane::{Lane, LaneOptions, Malformed, Options, Received, Single, Strict, channel_with};
+use fairlane::{
+  Broadcast, Lane, LaneOptions, Malformed, Options, Received, Receiver, Single, Strict,
+  channel_with,
+};
 
 /// The requests seen since the allocator was last armed.
 static SEEN: AtomicUsize = AtomicUsize::new(0);
@@ -177,8 +186,70 @@ fn a_batch_with_nobody_waiting_makes_no_allocator_request() {
   assert_eq!(requests, 0, "two lanes and more: no allocator request");
 }
 
+/// A broadcast of `subscribers` channels of capacity 4, and their receivers.
+fn fan_out(subscribers: usize) -> (Broadcast<u64>, Vec<Receiver<u64>>) {
+  let broadcast = Broadcast::<u64>::new();
+  let receivers = (0..subscribers)
+    .map(|_| {
+      let (tx, rx) = fairlane::bounded::<u64>(NonZeroUsize::new(4).unwrap()).unwrap();
+      broadcast.subscribe(tx).unwrap();
+      rx
+    })
+    .collect();
+  (broadcast, receivers)
+}
+
+/// A send through a handle to eight subscribers makes no allocator request, once one send has
+/// warmed the handle: the slots of the three subscribers beyond those a commit keeps inline are
+/// the handle's, kept from that send. The subscribers are made, and the first send taken out of
+/// each, before the count starts.
+fn a_broadcast_send_to_eight_makes_no_allocator_request() {
+  let (broadcast, receivers) = fan_out(8);
+  broadcast.try_send(Single, 0).unwrap();
+  for rx in &receivers {
+    assert!(rx.try_recv().unwrap().is_some());
+  }
+  let (sent, requests) = refusing(usize::MAX, || broadcast.try_send(Single, 1).is_ok());
+  assert!(sent, "every subscriber has room");
+  assert_eq!(requests, 0, "eight subscribers: no allocator request");
+}
+
+/// A send through a handle to sixteen subscribers, a receive asleep in each, makes no allocator
+/// request, once one round has warmed the handle and each receive's line: the send keeps the
+/// sixteen wakers it takes out in its slots, and wakes each. Each round puts a receive to sleep in
+/// every subscriber, sends, and takes the item; only the second round's send is counted.
+fn a_broadcast_send_that_wakes_sixteen_makes_no_allocator_request() {
+  let (broadcast, receivers) = fan_out(16);
+  let mut cx = Context::from_waker(Waker::noop());
+  for round in 0..2 {
+    let mut receives: Vec<_> = receivers.iter().map(Receiver::recv).collect();
+    for receive in &mut receives {
+      assert!(Pin::new(receive).poll(&mut cx).is_pending());
+    }
+    let (sent, requests) = refusing(usize::MAX, || broadcast.try_send(Single, round).is_ok());
+    assert!(sent, "every subscriber has room");
+    if round == 1 {
+      assert_eq!(
+        requests, 0,
+        "sixteen subscribers, each with a receive asleep: no allocator request"
+      );
+    }
+    for receive in &mut receives {
+      assert!(matches!(
+        Pin::new(receive).poll(&mut cx),
+        Poll::Ready(Ok(_))
+      ));
+    }
+  }
+}
+
 fn main() {
   construction_refuses_each_table_by_lane();
   a_batch_with_nobody_waiting_makes_no_allocator_request();
-  println!("alloc_refusal: every construction refusal answered, and a batch allocated nothing");
+  a_broadcast_send_to_eight_makes_no_allocator_request();
+  a_broadcast_send_that_wakes_sixteen_makes_no_allocator_request();
+  println!(
+    "alloc_refusal: every construction refusal answered, and a batch and a broadcast's send \
+     allocated nothing"
+  );
 }

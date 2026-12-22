@@ -1,0 +1,16 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index 12b1af7..f621de8 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -1668,10 +1668,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+     drop(owed);
+     more.clear();
+     // The heap slots, empty now, back to the handle the commit came through.
+-    match handle {
+-      Some(handle) if more.capacity() > 0 => handle.keep_slots(more),
+-      _ => drop(more),
+-    }
++    drop(more);
+     // The record, which holds no unit now, with its snapshot; and the list the marks replaced.
+     drop(self);
+     drop(replaced);

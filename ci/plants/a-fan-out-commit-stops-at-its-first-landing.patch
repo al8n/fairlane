@@ -1,16 +1,14 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..f803586 100644
+index 12b1af7..ac72f89 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1071,7 +1071,10 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
-       staged.keep(waker);
-       slot.shut = shut;
-       match pushed {
--        Ok(()) => landed = true,
-+        Ok(()) => {
-+          landed = true;
-+          break;
-+        }
-         // The channel refused: it closed after the grant, or the lane has spent its positions.
-         // The settle gave the unit back, and the copy came home.
-         Err(copy) => {
+@@ -1600,6 +1600,9 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+     // room, and no waker run.
+     let from = &mut self.from;
+     owed.each(|at, entry, slot| {
++      if landed {
++        return;
++      }
+       // The record lets go of this one unit. From here it is the push's, or it goes back below:
+       // a unit never has two owners, and never none.
+       *from = at + 1;
