@@ -1,11 +1,11 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 066210c..9ffcb7f 100644
+index 12b1af7..436e048 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1251,7 +1251,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1549,7 +1549,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
      let list = entries(&self.snapshot);
      let mut last = None;
-     for (at, (entry, slot)) in paired(list, slots).enumerate() {
+     each(list, slots, |at, entry, slot| {
 -      slot.passed = entry.left.is_set();
 +      slot.passed = false;
        if !slot.passed {

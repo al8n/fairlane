@@ -1,16 +1,19 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 066210c..4a5413a 100644
+index 12b1af7..e23db20 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1347,7 +1347,10 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
-     let original = if landed { None } else { slots.original() };
-     // The copies that were not delivered are dropped as a `Vec` drops its items, under no catch:
-     // every waker has run, and no waker's panic is raised yet.
--    drop(slots);
-+    let mut slots = core::mem::ManuallyDrop::new(slots);
-+    for slot in slots.iter_mut() {
+@@ -1665,7 +1665,14 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+     // every waker has run, and no waker's panic is raised yet. The inline slots' go with the
+     // guard, and then the heap slots'.
+     let mut more = mem::take(&mut owed.slots.more);
++    let mut inline = core::mem::ManuallyDrop::new(mem::replace(
++      &mut owed.slots.inline,
++      core::array::from_fn(|_| Slot::new()),
++    ));
+     drop(owed);
++    for slot in inline.iter_mut() {
 +      drop(slot.item.take());
 +    }
-     // The record, which holds no unit now, with its snapshot; and the list the marks replaced.
-     drop(self);
-     drop(replaced);
+     more.clear();
+     // The heap slots, empty now, back to the handle the commit came through.
+     match handle {

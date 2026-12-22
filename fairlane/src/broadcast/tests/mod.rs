@@ -1839,6 +1839,100 @@ fn spied(seen: &Seen) -> Spied {
   channel_with(options, SpyPolicy(seen.clone())).unwrap()
 }
 
+/// A commit wakes each subscriber's receive that waits, once. Sixteen subscribers, a receive
+/// asleep in each under a waker of its own: the commit keeps each waker that its landings took
+/// out of their places in that subscriber's slot, inline or on the heap. One `try_send`: each
+/// waker was woken once, and each receive, polled again, takes the item.
+#[test]
+fn a_commit_wakes_each_waiting_subscriber_once() {
+  let (broadcast, subs) = fanout::<u32>(&[1; 16]);
+  let wakers: Vec<StdArc<Faults>> = subs
+    .iter()
+    .map(|_| StdArc::new(Faults::default()))
+    .collect();
+  let mut receives: Vec<_> = subs.iter().map(|sub| sub.rx.recv()).collect();
+  for (receive, faults) in receives.iter_mut().zip(&wakers) {
+    assert!(poll_with(receive, &faults.waker()).is_pending());
+  }
+  assert!(broadcast.try_send(Single, 7).is_ok());
+  for (at, faults) in wakers.iter().enumerate() {
+    assert_eq!(
+      faults.wakes.load(SeqCst),
+      1,
+      "the receive at the subscriber in place {at} was woken once"
+    );
+  }
+  let (_, fine) = Probe::new();
+  for receive in &mut receives {
+    let Poll::Ready(Ok(received)) = poll_with(receive, &fine) else {
+      panic!("each subscriber holds the item");
+    };
+    assert_eq!(received.into_item(), 7);
+  }
+}
+
+/// A handle keeps the slots of its last commit. Eight subscribers: the handle's first `try_send`
+/// makes the heap slots of the three beyond the inline ones, and its next three make none. A
+/// permit's own `send`, which has no handle in reach, makes them each time.
+#[cfg(not(loom))]
+#[test]
+fn a_handle_keeps_the_slots_of_its_last_commit() {
+  use super::shared::slots_made;
+
+  let (broadcast, _subs) = fanout::<u32>(&[8; 8]);
+  let made = slots_made();
+  assert!(broadcast.try_send(Single, 0).is_ok());
+  assert_eq!(
+    slots_made(),
+    made + 1,
+    "the handle's first commit made its heap slots"
+  );
+  for item in 1..4 {
+    assert!(broadcast.try_send(Single, item).is_ok());
+  }
+  assert_eq!(
+    slots_made(),
+    made + 1,
+    "the handle's next three commits made none"
+  );
+  for item in 4..6 {
+    let permit = broadcast.try_reserve(Single).unwrap();
+    assert_eq!(permit.send(item), Ok(()));
+  }
+  assert_eq!(
+    slots_made(),
+    made + 3,
+    "a permit's own send made its heap slots each time"
+  );
+}
+
+/// A send that lets no waker go makes no `Wakes`. Two subscribers with room, and nobody waits
+/// anywhere: a `try_send` through a handle that has seen no set yet; a `try_reserve` and its
+/// permit's `send`; a `send` future polled to its answer and dropped; and a permit dropped unsent,
+/// whose units go back to empty lines. None of them makes a `Wakes` on this thread.
+#[cfg(not(loom))]
+#[test]
+fn a_send_that_lets_no_waker_go_makes_no_wakes() {
+  let (broadcast, _subs) = fanout::<u32>(&[4, 4]);
+  let made = crate::wake::made();
+  assert!(broadcast.try_send(Single, 1).is_ok());
+  let permit = broadcast.try_reserve(Single).unwrap();
+  assert_eq!(permit.send(2), Ok(()));
+  {
+    let mut send = broadcast.send(Single, 3);
+    assert!(matches!(
+      poll_with(&mut send, core::task::Waker::noop()),
+      Poll::Ready(Ok(()))
+    ));
+  }
+  drop(broadcast.try_reserve(Single).unwrap());
+  assert_eq!(
+    crate::wake::made(),
+    made,
+    "a send that let no waker go made a `Wakes`"
+  );
+}
+
 /// A send through a handle that has seen the set takes no lock of the fan-out's. Two subscribers
 /// with room for four items, and one `try_send` through a handle, which takes the set under the
 /// lock and tells the handle. Then, beside a held lock, through that handle: a `try_send`, a
@@ -2368,19 +2462,25 @@ fn the_handles_cross_threads_where_a_sender_does() {
 /// and give back through one `Drop`, the record's. Read from the text of `shared.rs` and of the
 /// hold's module: neither names the values whose drop runs a waker inside a give-back or a leave,
 /// a channel's permit, an owned wait, a unit; neither calls the channel's commit nor the free
-/// `wake`; and "Drop for" stands once in each, the record's in `shared.rs`, which is the fan-out's
-/// one give-back, and the hold's in its module, which gives nothing back. Each reaches a
-/// subscriber's sender only for its channel's shared state, or to ask whether two senders are of
-/// one channel: a sender's own doors make those same values, which a call need not name. And the
-/// hold's module and the cells' module have no child, which would read all that each keeps
-/// private.
+/// `wake`. Each has the `Drop`s it names and no other: in `shared.rs` the record's, which is the
+/// fan-out's one give-back, and a commit's guard's, which wakes and gives nothing back; in the
+/// hold's module the hold's, which gives nothing back either. So no `Drop` but the record's names
+/// a door of a channel that gives a unit back. Each reaches a subscriber's sender only for its
+/// channel's shared state, or to ask whether two senders are of one channel: a sender's own doors
+/// make those same values, which a call need not name. And the hold's module and the cells' module
+/// have no child, which would read all that each keeps private.
 #[test]
 fn the_fan_out_reaches_a_channel_through_its_doors_alone() {
-  for (file, source) in [
-    ("broadcast/shared.rs", include_str!("../shared.rs")),
+  for (file, source, drops) in [
+    (
+      "broadcast/shared.rs",
+      include_str!("../shared.rs"),
+      &["Record", "Owed"][..],
+    ),
     (
       "broadcast/shared/hold.rs",
       include_str!("../shared/hold.rs"),
+      &["Hold"][..],
     ),
   ] {
     for word in [
@@ -2408,11 +2508,31 @@ fn the_fan_out_reaches_a_channel_through_its_doors_alone() {
         );
       }
     }
+    // Each `Drop` of the file, by its type's name, with the text of its impl.
+    let impls: Vec<(&str, &str)> = source
+      .split("Drop for ")
+      .skip(1)
+      .map(|rest| {
+        let name = rest.split(['<', ' ']).next().unwrap_or_default();
+        (name, rest.split("\n}\n").next().unwrap_or_default())
+      })
+      .collect();
+    let names: Vec<&str> = impls.iter().map(|(name, _)| *name).collect();
     assert_eq!(
-      source.matches("Drop for").count(),
-      1,
-      "`{file}` has one `Drop`: the record's, or the hold's"
+      names, drops,
+      "`{file}` has the `Drop`s it names, and no other"
     );
+    for (name, body) in impls {
+      if name == "Record" {
+        continue;
+      }
+      for door in ["release", "leave_reserve"] {
+        assert!(
+          !body.contains(door),
+          "`{file}`: the drop of `{name}` gives back, through `{door}`"
+        );
+      }
+    }
     // Read with the white space taken out, so that a call broken over lines is read as one.
     let dense: String = source.split_whitespace().collect();
     for after in dense.split(".sender.").skip(1) {

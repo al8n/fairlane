@@ -40,6 +40,10 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   by reference meet there, so each should keep a clone. A send that is just beginning can hold, for
   an instant, a set that an `unsubscribe` or a departure has replaced: it takes no room in the
   subscriber that left, and delivers nothing to it.
+- A send through a broadcast's handle to more than five subscribers leaves the slots of the
+  subscribers beyond the fifth in that handle, for its next send, where 0.1 allocated them at each
+  send; and it keeps the wakers it takes out in those slots, where 0.1 allocated above eight. So a
+  handle keeps the room of its largest send while it is idle.
 
 ## 0.1.1 (2026-12-04)
 

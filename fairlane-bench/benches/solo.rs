@@ -12,12 +12,14 @@
 //!   `awaited_fill_drain` and `handoff_reserve`) allocate nothing inside their measured region, so
 //!   the counting allocator's bookkeeping enters none of their instruction counts.
 //! - Two workloads allocate inside their region, and run the identical counting allocator on both
-//!   sides of every A/B comparison: `handoff_recv`, one allocation for each receive that waits, and
-//!   `broadcast_1_8`, one for each commit, for the slots of the subscribers beyond those a commit
-//!   keeps inline. Where both sides allocate alike, both carry that fixed bookkeeping equally.
-//!   Where one side allocates fewer times, its instruction count carries less of it: the
-//!   allocations job is then the exact reading, and the instruction counts are read with that
-//!   said.
+//!   sides of every A/B comparison: `handoff_recv`, one allocation for each receive that waits; and
+//!   `broadcast_1_8`, for the slots of the subscribers beyond those a commit keeps inline. A build
+//!   whose broadcast handle keeps those slots between its sends allocates them once, at its
+//!   handle's first commit, which the allocations job's warm-up iteration takes; a build whose
+//!   handle keeps none allocates them at every commit. Where both sides allocate alike, both
+//!   carry that fixed bookkeeping equally. Where one side allocates fewer times, its instruction
+//!   count carries less of it: the allocations job is then the exact reading, and the instruction
+//!   counts are read with that said.
 //!
 //! # Modes
 //!
