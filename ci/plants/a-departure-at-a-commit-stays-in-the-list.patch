@@ -1,14 +1,13 @@
-diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..8548194 100644
---- a/fairlane/src/broadcast/shared.rs
-+++ b/fairlane/src/broadcast/shared.rs
-@@ -1094,7 +1094,8 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
-         }
-       }
-       if marked {
--        Some(subscribers.shed(shared))
-+        let kept = subscribers.list.clone();
-+        Some(subscribers.install(shared, kept))
-       } else {
-         None
-       }
+diff --git a/fairlane/src/broadcast/shared/hold.rs b/fairlane/src/broadcast/shared/hold.rs
+index 70889c7..5ac8c79 100644
+--- a/fairlane/src/broadcast/shared/hold.rs
++++ b/fairlane/src/broadcast/shared/hold.rs
+@@ -217,7 +217,7 @@ fn built<T, L: Lane, Y: Policy<L>>(
+   newcomer: Option<Entry<T, L, Y>>,
+ ) -> List<T, L, Y> {
+   let mut next = Vec::with_capacity(list.len() + usize::from(newcomer.is_some()));
+-  next.extend(list.iter().filter(|entry| !entry.left.is_set()).cloned());
++  next.extend(list.iter().cloned());
+   if let Some(newcomer) = newcomer {
+     let address = newcomer.address();
+     let before = next

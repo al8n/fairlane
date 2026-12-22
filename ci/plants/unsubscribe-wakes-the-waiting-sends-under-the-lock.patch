@@ -1,21 +1,21 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index d5baeed..61c9919 100644
+index 066210c..dc0c230 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -622,7 +622,15 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
-       if !subscribers.take_out(shared, id) {
-         return false;
-       }
--      subscribers.shed(shared)
-+      let old = subscribers.shed(shared);
-+      let mut chunk: [Option<Waker>; CHUNK] = [const { None }; CHUNK];
-+      let taken = subscribers.waiting.take_owed(&mut chunk);
-+      for waker in chunk.iter_mut().take(taken) {
-+        if let Some(waker) = waker.take() {
-+          waker.wake();
-+        }
+@@ -545,7 +545,15 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+     }
+     // The list without it is installed at the hold's end, which lets the lock go before it
+     // answers the list it replaced.
+-    if let Some(old) = hold.end() {
++    let old = hold.install();
++    let mut chunk: [Option<Waker>; waiters::CHUNK] = [const { None }; waiters::CHUNK];
++    let taken = hold.waiting().take_owed(&mut chunk);
++    for waker in chunk.iter_mut().take(taken) {
++      if let Some(waker) = waker.take() {
++        waker.wake();
 +      }
-+      old
-     };
-     shared.changed(old);
++    }
++    if let Some(old) = hold.end().or(Some(old)) {
+       shared.changed(old);
+     }
      true

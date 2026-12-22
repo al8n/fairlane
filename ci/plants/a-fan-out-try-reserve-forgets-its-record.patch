@@ -1,15 +1,15 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..5f1e462 100644
+index 066210c..dd52a9f 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -574,8 +574,10 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+@@ -633,8 +633,10 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
      lane: L,
    ) -> Result<Permit<T, L, Y>, TryReserveError> {
      let mut record = Record::new(self.shared.clone(), index, lane);
 -    // Refused, the record is dropped here, and its drop gives back what the walk took.
 -    record.try_now()?;
 +    if let Err(refused) = record.try_now() {
-+      mem::forget(record);
++      core::mem::forget(record);
 +      return Err(refused);
 +    }
      Ok(Permit { record })

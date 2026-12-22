@@ -230,3 +230,6 @@ a-join-makes-no-room-for-its-departure.patch broadcast::tests::a_commit_that_los
 a-join-with-no-room-adds-its-subscriber.patch broadcast::tests::a_join_with_no_room_for_its_departure_changes_nothing
 the-merge-compares-by-address-alone.patch broadcast::tests::the_merge_keeps_what_the_scan_keeps
 a-commit-copies-for-a-subscriber-that-left.patch broadcast::tests::a_commit_copies_for_no_subscriber_that_has_left
+a-hold-that-unwinds-leaves-the-version-withdrawn.patch broadcast::tests::a_hold_that_unwinds_withdrawn_installs_a_list
+an-install-leaves-its-hold-withdrawn.patch broadcast::tests::paused::a_mark_after_an_install_withdraws_the_version_again
+a-refused-join-lets-its-sender-go-under-the-lock.patch broadcast::tests::a_join_with_no_room_for_its_departure_changes_nothing

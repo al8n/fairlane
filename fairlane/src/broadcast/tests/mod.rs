@@ -1010,25 +1010,95 @@ fn two_commits_that_meet_one_closed_subscriber_record_it_once() {
 }
 
 /// A join that cannot make room for its subscriber's departure changes nothing, and panics only
-/// once the lock is let go: the set stands as it was, the sender given is let go, and a later
-/// join, with room, is a subscriber.
+/// once the lock is let go: the set stands as it was, and a later join, with room, is a
+/// subscriber. The sender given is its channel's last, with a receive asleep on that channel: the
+/// refused join lets that sender go only after its hold has ended, so the close it makes wakes the
+/// receive with the fan-out's lock free.
 #[cfg(not(loom))]
 #[test]
 fn a_join_with_no_room_for_its_departure_changes_nothing() {
   let (broadcast, _subs) = fanout::<u32>(&[1]);
-  let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  let woken_free = StdArc::new(StdMutex::new(None));
+  let waker = {
+    let (broadcast, woken_free) = (broadcast.clone(), woken_free.clone());
+    core::task::Waker::from(StdArc::new(OnWake(Box::new(move || {
+      *woken_free.lock().unwrap() = Some(broadcast.lock_is_free());
+    }))))
+  };
+  let mut receive = rx.recv();
+  assert!(poll_with(&mut receive, &waker).is_pending());
+
   broadcast.refuse_room(true);
-  let joined = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
-    broadcast.subscribe(tx.clone())
-  }));
+  let joined = catch_unwind(AssertUnwindSafe(|| broadcast.subscribe(tx)));
   assert!(joined.is_err(), "the join panics");
   assert!(broadcast.lock_is_free(), "the panic left no lock held");
   assert_eq!(broadcast.subscriber_count(), 1, "nothing was changed");
-  assert_eq!(tx.sender_count(), 1, "the sender it was given was let go");
+  assert_eq!(
+    *woken_free.lock().unwrap(),
+    Some(true),
+    "the sender given, its channel's last, was let go under the fan-out's lock"
+  );
 
   broadcast.refuse_room(false);
+  let (tx, _rx) = bounded::<u32>(cap(1)).unwrap();
   assert!(broadcast.subscribe(tx).is_ok());
   assert_eq!(broadcast.subscriber_count(), 2);
+}
+
+/// A waker that runs a closure at each wake.
+#[cfg(not(loom))]
+struct OnWake(Box<dyn Fn() + Send + Sync>);
+
+#[cfg(not(loom))]
+impl std::task::Wake for OnWake {
+  fn wake(self: StdArc<Self>) {
+    (self.0)();
+  }
+
+  fn wake_by_ref(self: &StdArc<Self>) {
+    (self.0)();
+  }
+}
+
+/// A hold that unwinds with the set's version withdrawn still installs a list. Three subscribers,
+/// and a send that waits at the second, which is full, under a probe. A hold takes the third out
+/// and panics inside, and the law catches that panic outside. Then, in this order: the version is
+/// a list's; the third is out of the set; the waiting send was woken; the lock is free; and a
+/// `try_reserve` answers.
+#[cfg(not(loom))]
+#[test]
+fn a_hold_that_unwinds_withdrawn_installs_a_list() {
+  let (broadcast, subs) = fanout::<u32>(&[1, 1, 1]);
+  subs[1].tx.try_send(Single, 0).unwrap();
+  let (probe, waker) = Probe::new();
+  let mut reserve = broadcast.reserve(Single);
+  assert!(
+    poll_with(&mut reserve, &waker).is_pending(),
+    "the send waits at the second subscriber"
+  );
+
+  let unwound = catch_unwind(AssertUnwindSafe(|| {
+    broadcast.unwind_by_hand(subs[2].id);
+  }));
+  assert!(unwound.is_err(), "the hold unwound");
+  assert!(
+    broadcast.version_is_a_lists(),
+    "a hold that unwound left the set's version withdrawn"
+  );
+  assert_eq!(
+    broadcast.order(),
+    [subs[0].id, subs[1].id],
+    "the third is out of the set"
+  );
+  assert!(probe.take(), "the change woke the send that waits");
+  assert!(broadcast.lock_is_free());
+  assert_eq!(
+    broadcast.try_reserve(Single).unwrap_err(),
+    TryReserveError::Full,
+    "the send that waits holds the first subscriber's unit"
+  );
+  drop(reserve);
 }
 
 /// A commit that shuts a subscriber's lane wakes that lane's waiters. A subscriber of one
@@ -2114,57 +2184,73 @@ fn the_handles_cross_threads_where_a_sender_does() {
   shows::<Reserve>();
 }
 
-/// `shared.rs` reaches a channel only through the channel's doors that answer their wakers,
-/// and gives back through one `Drop`. Read from the file's text: it names none of the values
-/// whose drop runs a waker inside a give-back or a leave, a channel's permit, an owned wait, a
-/// unit; it calls neither the channel's commit nor the free `wake`; and "Drop for" stands in it
-/// once. And it reaches a subscriber's sender only for its channel's shared state, or to ask
-/// whether two senders are of one channel: a sender's own doors make those same values, which a
-/// call need not name.
+/// The fan-out's files reach a channel only through the channel's doors that answer their wakers,
+/// and give back through one `Drop`, the record's. Read from the text of `shared.rs` and of the
+/// hold's module: neither names the values whose drop runs a waker inside a give-back or a leave,
+/// a channel's permit, an owned wait, a unit; neither calls the channel's commit nor the free
+/// `wake`; and "Drop for" stands once in each, the record's in `shared.rs`, which is the fan-out's
+/// one give-back, and the hold's in its module, which gives nothing back. Each reaches a
+/// subscriber's sender only for its channel's shared state, or to ask whether two senders are of
+/// one channel: a sender's own doors make those same values, which a call need not name. And the
+/// hold's module and the cells' module have no child, which would read all that each keeps
+/// private.
 #[test]
 fn the_fan_out_reaches_a_channel_through_its_doors_alone() {
-  let source = include_str!("../shared.rs");
-  for word in [
-    ".commit(",
-    "fn commit",
-    "permit::",
-    "crate::Permit",
-    "Permit as",
-    "OwnedPermit",
-    "OwnedWait",
-    "ReserveOwned",
-    "Unit::",
-    "Unit<",
-    "wake::wake",
-    "wake::*",
+  for (file, source) in [
+    ("broadcast/shared.rs", include_str!("../shared.rs")),
+    (
+      "broadcast/shared/hold.rs",
+      include_str!("../shared/hold.rs"),
+    ),
   ] {
-    assert!(
-      !source.contains(word),
-      "`broadcast/shared.rs` names `{word}`"
+    for word in [
+      ".commit(",
+      "fn commit",
+      "permit::",
+      "crate::Permit",
+      "Permit as",
+      "OwnedPermit",
+      "OwnedWait",
+      "ReserveOwned",
+      "Unit::",
+      "Unit<",
+      "wake::wake",
+      "wake::*",
+    ] {
+      assert!(!source.contains(word), "`{file}` names `{word}`");
+    }
+    for list in source.split("wake::{").skip(1) {
+      let items = list.split('}').next().unwrap_or_default();
+      for item in items.split(',').map(str::trim) {
+        assert!(
+          item != "wake" && !item.starts_with("wake as"),
+          "`{file}` takes the free `wake` from `wake::{{{items}}}`"
+        );
+      }
+    }
+    assert_eq!(
+      source.matches("Drop for").count(),
+      1,
+      "`{file}` has one `Drop`: the record's, or the hold's"
     );
-  }
-  for list in source.split("wake::{").skip(1) {
-    let items = list.split('}').next().unwrap_or_default();
-    for item in items.split(',').map(str::trim) {
+    // Read with the white space taken out, so that a call broken over lines is read as one.
+    let dense: String = source.split_whitespace().collect();
+    for after in dense.split(".sender.").skip(1) {
+      let door: String = after.chars().take(24).collect();
       assert!(
-        item != "wake" && !item.starts_with("wake as"),
-        "`broadcast/shared.rs` takes the free `wake` from `wake::{{{items}}}`"
+        after.starts_with("shared()") || after.starts_with("same_channel("),
+        "`{file}` calls a door of a subscriber's sender: `.sender.{door}`"
       );
     }
   }
-  assert_eq!(
-    source.matches("Drop for").count(),
-    1,
-    "`broadcast/shared.rs` has one `Drop`: the record's"
-  );
-  // Read with the white space taken out, so that a call broken over lines is read as one.
-  let dense: String = source.split_whitespace().collect();
-  for after in dense.split(".sender.").skip(1) {
-    let door: String = after.chars().take(24).collect();
-    assert!(
-      after.starts_with("shared()") || after.starts_with("same_channel("),
-      "`broadcast/shared.rs` calls a door of a subscriber's sender: `.sender.{door}`"
-    );
+  for (file, source) in [
+    (
+      "broadcast/shared/hold.rs",
+      include_str!("../shared/hold.rs"),
+    ),
+    ("sync/seq.rs", include_str!("../../sync/seq.rs")),
+  ] {
+    assert!(!source.contains("mod "), "`{file}` has a child module");
   }
 }
 
@@ -2340,7 +2426,7 @@ impl std::task::Wake for Hook {
 /// change's dispatch, made here by hand, then wakes each of them once.
 #[test]
 fn a_changes_dispatch_takes_no_wake_that_a_later_change_left_owed() {
-  let chunk = super::shared::CHUNK;
+  let chunk = crate::waiters::CHUNK;
   let broadcast = Broadcast::<u32>::new();
   let early = StdArc::new(Counts(AtomicUsize::new(0)));
   let later = StdArc::new(Counts(AtomicUsize::new(0)));

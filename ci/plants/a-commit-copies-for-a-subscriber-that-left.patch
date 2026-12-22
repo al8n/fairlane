@@ -1,12 +1,12 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index ae7646d..ebcc02b 100644
+index 066210c..9ffcb7f 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1439,7 +1439,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1251,7 +1251,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      let list = entries(&self.snapshot);
      let mut last = None;
      for (at, (entry, slot)) in paired(list, slots).enumerate() {
--      slot.passed = entry.left.load(Ordering::SeqCst);
+-      slot.passed = entry.left.is_set();
 +      slot.passed = false;
        if !slot.passed {
          last = Some(at);

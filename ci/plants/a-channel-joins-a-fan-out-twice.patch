@@ -1,17 +1,17 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index f80e455..cc41853 100644
+index 066210c..f67d24b 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -600,11 +600,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
-     let outcome = {
-       counters::hit(Event::BroadcastLock);
-       let mut subscribers = lock(&shared.subscribers);
--      let present = subscribers
--        .list
--        .iter()
--        .find(|entry| entry.sender.same_channel(&sender))
--        .map(|entry| entry.id);
-+      let present: Option<SubscriberId> = None;
-       match present {
-         // A refusal changes nothing. The sender is handed back once the lock is let go.
-         Some(id) => Ok((Err(AlreadySubscribed::new(id, sender)), None)),
+@@ -467,11 +467,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+     // the hold ends before anything it hands back is let go or raised: a refused sender may be its
+     // channel's last, whose drop closes the channel and runs that close's wakers.
+     let mut hold = shared.hold();
+-    let present = hold
+-      .list()
+-      .iter()
+-      .find(|entry| entry.sender.same_channel(&sender))
+-      .map(|entry| entry.id);
++    let present: Option<SubscriberId> = None;
+     let joined = match present {
+       // A refusal changes nothing. The sender is handed back once the lock is let go.
+       Some(id) => Err(Err(AlreadySubscribed::new(id, sender))),
