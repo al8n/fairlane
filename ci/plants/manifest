@@ -229,3 +229,4 @@ a-change-marks-a-subscriber-before-it-moves-the-version.patch broadcast::tests::
 a-join-makes-no-room-for-its-departure.patch broadcast::tests::a_commit_that_loses_many_subscribers_grows_no_queue_while_the_version_is_withdrawn
 a-join-with-no-room-adds-its-subscriber.patch broadcast::tests::a_join_with_no_room_for_its_departure_changes_nothing
 the-merge-compares-by-address-alone.patch broadcast::tests::the_merge_keeps_what_the_scan_keeps
+a-commit-copies-for-a-subscriber-that-left.patch broadcast::tests::a_commit_copies_for_no_subscriber_that_has_left

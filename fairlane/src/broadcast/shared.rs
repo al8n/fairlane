@@ -69,9 +69,9 @@ use crate::{
 /// How many owed wakers a change's dispatch takes out under the lock at a time.
 pub(super) const CHUNK: usize = 32;
 
-/// How many slots a send keeps inline for the subscribers before the last one: a send to one
-/// subscriber more than this allocates nothing for them.
-const SLOTS_INLINE: usize = 4;
+/// How many slots a commit keeps inline, one for each subscriber: a commit to more subscribers
+/// than this allocates the slots of the rest.
+const SLOTS_INLINE: usize = 5;
 
 /// The set's version while a change that takes a subscriber out is under way, inside its hold:
 /// zero, which is no list's address ([`version_of`]), so that no send's snapshot is the present
@@ -1421,20 +1421,39 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
     wakes.finish();
   }
 
-  /// A commit's first step, where the caller's code runs: a copy of the item for every subscriber
-  /// but the last, and then each subscriber's stamp, read from that subscriber's own policy into
-  /// that subscriber's own slot. Every copy and every stamp is made before the first push, so an
-  /// unwind here commits nothing anywhere.
+  /// A commit's first step, where the caller's code runs. Every subscriber's mark is read first,
+  /// once, with none of the caller's code between; a subscriber whose mark is set has left, and is
+  /// passed over from then on: it takes no copy, and its policy is asked for no stamp. Then a copy
+  /// of the item for every other subscriber but the last of them, and then each other
+  /// subscriber's stamp, read from that subscriber's own policy into its own slot. Every copy and
+  /// every stamp is made before the first push, so an unwind here commits nothing anywhere.
+  ///
+  /// The marks are read before the first copy so that the last subscriber that has not left is
+  /// known: the original goes to it, once the prepare is over. A mark only ever goes one way, so a
+  /// subscriber passed over here is passed over at its push; the push reads the mark again, for
+  /// one that left while the caller's code ran.
   fn prepare(&self, item: &T, slots: &mut Slots<T, Y::Stamp>)
   where
     T: Clone,
   {
     let list = entries(&self.snapshot);
-    for _ in 1..list.len() {
-      slots.push(item.clone());
+    let mut last = None;
+    for (at, (entry, slot)) in paired(list, slots).enumerate() {
+      slot.passed = entry.left.load(Ordering::SeqCst);
+      if !slot.passed {
+        last = Some(at);
+      }
+    }
+    slots.last = last;
+    for (at, slot) in slots.iter_mut().enumerate() {
+      if !slot.passed && Some(at) != last {
+        slot.item = Some(item.clone());
+      }
     }
     for (entry, slot) in paired(list, slots) {
-      slot.stamp = entry.sender.shared().stamp(self.index);
+      if !slot.passed {
+        slot.stamp = entry.sender.shared().stamp(self.index);
+      }
     }
   }
 
@@ -1454,9 +1473,10 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
       // a unit never has two owners, and never none.
       self.from = at + 1;
       let channel = entry.sender.shared();
-      // The mark is read once, beside the push. A subscriber that has left is passed over, and
-      // its copy stays in its slot.
-      let copy = if entry.left.load(Ordering::SeqCst) {
+      // The mark is read again, beside the push. A subscriber that the prepare passed over is
+      // passed over here, and so is one that left while the caller's code ran; a copy it has
+      // stays in its slot.
+      let copy = if slot.passed || entry.left.load(Ordering::SeqCst) {
         None
       } else {
         slot.item.take()
@@ -1516,9 +1536,10 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
         entry.sender.shared().dispatch_lane(shut, &mut wakes);
       }
     }
-    // Where no push landed, every copy is still in its slot, and the last subscriber's is the
-    // original: it is the answer.
-    let original = if landed { None } else { slots.last.item.take() };
+    // Where no push landed, the original is still the commit's: in the slot of the last
+    // subscriber that had not left at the prepare, or its own where every one had left. It is the
+    // answer, and never a copy.
+    let original = if landed { None } else { slots.original() };
     // The copies that were not delivered are dropped as a `Vec` drops its items, under no catch:
     // every waker has run, and no waker's panic is raised yet.
     drop(slots);
@@ -1597,8 +1618,9 @@ impl<T, L: Lane, Y: Policy<L>> Drop for Record<T, L, Y> {
 /// the lane: dispatched by another, it would leave that lane's reserves asleep for good. Every
 /// walk of a commit takes a subscriber with this slot of its own, from [`paired`].
 struct Slot<T, S> {
-  /// The subscriber's copy: here until its push takes it, and here again where the push handed it
-  /// back. A copy still here once the commit's wakers have run was not delivered, and is dropped.
+  /// The subscriber's copy, or the original: here until its push takes it, and here again where
+  /// the push handed it back. A copy still here once the commit's wakers have run was not
+  /// delivered, and is dropped.
   item: Option<T>,
   /// The stamp read from the subscriber's policy, where its lane takes stamps.
   stamp: Option<S>,
@@ -1606,49 +1628,55 @@ struct Slot<T, S> {
   shut: Option<Shut>,
   /// Whether the subscriber's channel refused the push: it has departed.
   refused: bool,
+  /// Whether the prepare read the subscriber's mark set: it had left, and is passed over. It
+  /// takes no copy and no stamp, and its unit goes back at its push.
+  passed: bool,
 }
 
 impl<T, S> Slot<T, S> {
   #[inline]
-  fn new(item: Option<T>) -> Self {
+  fn new() -> Self {
     Self {
-      item,
+      item: None,
       stamp: None,
       shut: None,
       refused: false,
+      passed: false,
     }
   }
 }
 
-/// A commit's slots, one for each subscriber of its snapshot, in the snapshot's order.
+/// A commit's slots, one for each subscriber of its snapshot, in the snapshot's order. No slot
+/// is the last subscriber's by its place: the original goes to the last subscriber that the
+/// prepare found not left.
 ///
 /// It is plain data, and its drop is the compiler's: the copies still in it are dropped front to
 /// back, as a `Vec` drops its items, and where one destructor panics, the rest are still dropped.
 struct Slots<T, S> {
-  /// The slots of every subscriber but the last: the first few inline, the rest on the heap.
-  inline: [Option<Slot<T, S>>; SLOTS_INLINE],
+  /// The slots of the first subscribers.
+  inline: [Slot<T, S>; SLOTS_INLINE],
+  /// The slots of the rest, on the heap.
   more: Vec<Slot<T, S>>,
-  /// The last subscriber's slot. Its copy is the original, which moves in once the prepare is
-  /// over.
-  last: Slot<T, S>,
+  /// How many subscribers the commit has: its slots are the first this many.
+  len: usize,
+  /// The place of the last subscriber that the prepare found not left, where there is one: its
+  /// slot holds the original once the prepare is over.
+  last: Option<usize>,
+  /// The original, where the prepare found every subscriber left: no slot takes it, and it is the
+  /// commit's answer.
+  own: Option<T>,
 }
 
 impl<T, S> Slots<T, S> {
-  /// Slots for a send to `subscribers` subscribers: the last one's, and room for the others'.
+  /// Slots for a commit to `subscribers` subscribers: the first few inline, and the rest on the
+  /// heap.
   fn new(subscribers: usize) -> Self {
     Self {
-      inline: core::array::from_fn(|_| None),
-      more: Vec::with_capacity(subscribers.saturating_sub(1 + SLOTS_INLINE)),
-      last: Slot::new(None),
-    }
-  }
-
-  /// The slot of the next subscriber before the last, with its copy.
-  fn push(&mut self, copy: T) {
-    let slot = Slot::new(Some(copy));
-    match self.inline.iter_mut().find(|place| place.is_none()) {
-      Some(place) => *place = Some(slot),
-      None => self.more.push(slot),
+      inline: core::array::from_fn(|_| Slot::new()),
+      more: (SLOTS_INLINE..subscribers).map(|_| Slot::new()).collect(),
+      len: subscribers,
+      last: None,
+      own: None,
     }
   }
 
@@ -1657,9 +1685,34 @@ impl<T, S> Slots<T, S> {
     self
       .inline
       .iter_mut()
-      .flatten()
+      .take(self.len)
       .chain(self.more.iter_mut())
-      .chain(core::iter::once(&mut self.last))
+  }
+
+  /// The slot of the last subscriber that the prepare found not left, where there is one.
+  fn last_slot(&mut self) -> Option<&mut Slot<T, S>> {
+    match self.last {
+      Some(at) if at < SLOTS_INLINE => self.inline.get_mut(at),
+      Some(at) => self.more.get_mut(at - SLOTS_INLINE),
+      None => None,
+    }
+  }
+
+  /// Takes the original, once the prepare is over: into the slot of the last subscriber that had
+  /// not left, or the commit's own where every one had left.
+  fn hold(&mut self, original: T) {
+    match self.last_slot() {
+      Some(slot) => slot.item = Some(original),
+      None => self.own = Some(original),
+    }
+  }
+
+  /// The original back, for a commit that landed nowhere: its own, or still in its slot.
+  fn original(&mut self) -> Option<T> {
+    match self.own.take() {
+      Some(own) => Some(own),
+      None => self.last_slot().and_then(|slot| slot.item.take()),
+    }
   }
 }
 
@@ -1789,10 +1842,10 @@ impl<T, L: Lane, Y: Policy<L>> Permit<T, L, Y> {
     self.record.index
   }
 
-  /// Commits `item` to the permit's lane in every subscriber: each takes a copy, and the last one
-  /// the original. It never waits for room: the permit holds it. Where a position wraps onto a
-  /// cell that a receiver is still freeing, a push spins, then yields its thread, as the send of
-  /// a channel's permit does.
+  /// Commits `item` to the permit's lane in every subscriber: each that has not left takes a
+  /// copy, and the last of them the original. It never waits for room: the permit holds it. Where
+  /// a position wraps onto a cell that a receiver is still freeing, a push spins, then yields its
+  /// thread, as the send of a channel's permit does.
   ///
   /// A subscriber that has left since the permit was granted is passed over, and its unit goes
   /// back: one that was taken out by [`unsubscribe`](Broadcast::unsubscribe); and one whose
@@ -1800,9 +1853,9 @@ impl<T, L: Lane, Y: Policy<L>> Permit<T, L, Y> {
   /// The others have the item all the same.
   ///
   /// The caller's code runs first, while the send holds room in every subscriber: the item's
-  /// `Clone`, once for each subscriber but the last, and then each subscriber's policy's `stamp`.
-  /// Neither must block on anyone who waits for that room. Every copy and every stamp is made
-  /// before the item is committed anywhere.
+  /// `Clone`, once for each subscriber that has not left but the last of them, and then the
+  /// `stamp` of each such subscriber's policy. A subscriber that has left by then takes no copy,
+  /// and its policy is asked for no stamp. Neither must block on anyone who waits for that room. Every copy and every stamp is made before the item is committed anywhere.
   ///
   /// # Errors
   ///
@@ -1859,7 +1912,7 @@ impl<T, L: Lane, Y: Policy<L>> Permit<T, L, Y> {
     let record = self.record;
     record.prepare(&item, &mut slots);
     // The prepare is over: from here to the last push, nothing of the caller's runs.
-    slots.last.item = Some(item);
+    slots.hold(item);
     record.settle(slots)
   }
 }

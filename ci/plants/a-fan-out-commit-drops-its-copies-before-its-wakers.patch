@@ -1,12 +1,12 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..927b281 100644
+index ae7646d..9670df4 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1102,6 +1102,9 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1521,6 +1521,9 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
        None
      };
  
-+    for slot in slots.inline.iter_mut().flatten().chain(slots.more.iter_mut()) {
++    for slot in slots.iter_mut() {
 +      drop(slot.item.take());
 +    }
      // Afterwards, every state change is made, and the caller's code runs again. The wakers
