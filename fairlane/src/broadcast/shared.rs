@@ -52,6 +52,7 @@ use core::{
   mem,
   num::NonZeroUsize,
   ops::Deref,
+  panic::{RefUnwindSafe, UnwindSafe},
   pin::Pin,
   task::{Context, Poll, Waker},
 };
@@ -1088,6 +1089,25 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
     *lock(&self.shared.after_a_take) = Some(Box::new(hook));
   }
 }
+
+// A `Broadcast` crosses `catch_unwind` under either lock. What the two impls claim: a panic that
+// unwinds through a call on a broadcast leaves it sound to use. The crate claims that of every
+// lock it has, and so reads std's poison through: each critical section leaves its state whole
+// before it can unwind. For the fan-out, a hold that unwinds with the set's version withdrawn
+// still installs a list; a commit's wakers are woken on every exit; and a record's drop gives
+// back all it holds.
+//
+// They are written by hand because the default lock, `parking_lot`'s, has neither trait, where
+// std's has both whatever it holds; and the feature that picks the lock must not change what
+// compiles.
+//
+// Written so, they stop the compiler from reading the type's fields for either trait: the fields
+// there are, and every field that comes later. So every field added later to `Broadcast`, or to
+// the state its handles share, must keep the claim, for the compiler no longer asks. A field that
+// a panic can leave in a state from which a later call would answer wrongly gets a critical
+// section that is whole, or these two impls go.
+impl<T, L: Lane, Y: Policy<L>> UnwindSafe for Broadcast<T, L, Y> {}
+impl<T, L: Lane, Y: Policy<L>> RefUnwindSafe for Broadcast<T, L, Y> {}
 
 impl<T, L: Lane, Y: Policy<L>> Default for Broadcast<T, L, Y> {
   #[inline]
