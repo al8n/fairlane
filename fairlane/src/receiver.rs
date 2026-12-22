@@ -372,13 +372,13 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
                 .committed()
                 .saturating_sub(state.ring.received())
                 .saturating_add(u64::from(ahead.is_some()));
-              // A lane in the view holds an item. A zero-sized stamp is not looked ahead at,
-              // since it records nothing: its one value, `now`, is the oldest item's, as a
-              // projection of the same policy through a larger stamp reads it.
-              let oldest = if size_of::<Y::Stamp>() == 0 {
-                Some(now)
-              } else {
+              // A lane in the view holds an item, so it shows an oldest: `now` where nothing is
+              // recorded. The lane's flag says so, and not the stamp's size: a stamp of any size
+              // may be one that its policy never reads.
+              let oldest = if state.fixed.lookahead {
                 ahead.and_then(|popped| popped.stamp)
+              } else {
+                Some(now)
               };
               lane_view = lane_view.with_index(
                 index,

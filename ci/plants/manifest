@@ -273,3 +273,9 @@ a-refresh-of-a-waker-waits-for-the-lines-lock.patch broadcast::tests::doors::a_p
 a-refresh-takes-the-waker-of-a-closed-place.patch broadcast::tests::doors::a_refresh_leaves_a_closed_place_and_its_wake_to_the_closer
 a-walk-that-spins-spins-again-after-a-reconcile.patch broadcast::tests::doors::a_walk_that_spins_spins_at_a_subscriber_once_whatever_it_reconciles
 a-timed-door-walks-on-past-its-budgets-stop.patch broadcast::tests::doors::a_timed_door_stopped_by_its_budget_goes_straight_to_its_wait
+a-lone-plain-lane-is-stamped.patch channel::tests::lanes::a_plain_lane_beside_express_lanes_takes_no_stamp
+the-policy-is-asked-for-its-stamps-at-each-use.patch channel::tests::lanes::a_channel_asks_once_whether_its_policy_needs_stamps
+first-of-needs-stamps-for-its-first-alone.patch channel::tests::lanes::a_policy_of_two_parts_is_stamped_for_its_second
+first-of-needs-stamps-for-its-first-alone.patch policy::tests::first_of_needs_a_stamp_where_either_part_does
+either-needs-stamps-by-their-size.patch policy::tests::either_tests::either_needs_a_stamp_where_its_side_does
+the-view-tests-the-stamps-size.patch channel::tests::lanes::a_policy_that_needs_no_stamp_is_shown_now

@@ -3,7 +3,7 @@
 use core::{
   num::{NonZeroU32, NonZeroUsize},
   panic::AssertUnwindSafe,
-  sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+  sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::panic::catch_unwind;
 
@@ -233,6 +233,196 @@ fn x3_o5_the_time_bounds_a_lanes_wait() {
   clock.advance(Duration::from_millis(11));
   while tx.try_send(Three::A, 7).is_ok() {}
   assert_eq!(rx.try_recv().unwrap().unwrap().lane(), Three::C, "overdue");
+}
+
+/// Three plain lanes under a policy of two parts, of which only the second needs stamps: the
+/// lanes are stamped, and the second part owes the lane that waited too long.
+#[cfg(feature = "test-util")]
+#[test]
+fn a_policy_of_two_parts_is_stamped_for_its_second() {
+  use core::time::Duration;
+
+  use crate::{Elapsed, ManualClock};
+
+  let clock = ManualClock::new();
+  let elapsed = Elapsed::<Three, _>::with_clock(Duration::from_millis(10), clock.clone());
+  let policy = FirstOf::new(Strict, elapsed);
+  let (tx, rx) = channel_with::<u32, Three, _>(three(4, false), policy).unwrap();
+  tx.try_send(Three::C, 1).unwrap();
+  clock.advance(Duration::from_millis(11));
+  tx.try_send(Three::A, 2).unwrap();
+  assert_eq!(
+    rx.try_recv().unwrap().unwrap().lane(),
+    Three::C,
+    "C waited past its wait, and the second part was shown no stamp of it"
+  );
+}
+
+/// A policy that counts its stamps, and never owes.
+#[derive(Default)]
+struct CountsStamps(AtomicUsize);
+
+impl Policy<Three> for CountsStamps {
+  type Stamp = u64;
+
+  fn stamp(&self) -> u64 {
+    self.0.fetch_add(1, Ordering::SeqCst);
+    0
+  }
+
+  fn owed(&self, _: &LaneView<Three, u64>) -> Option<Three> {
+    None
+  }
+}
+
+/// Only one lane is not express: no choice can read its stamps, so no commit and no receive
+/// takes one.
+#[test]
+fn a_plain_lane_beside_express_lanes_takes_no_stamp() {
+  let options = three(4, true).with_lane(Three::B, LaneOptions::new(cap(4)).with_express(true));
+  let (tx, rx) = channel_with::<u32, Three, _>(options, CountsStamps::default()).unwrap();
+  for item in 0..2 {
+    for lane in Three::ALL {
+      tx.try_send(lane, item).unwrap();
+    }
+  }
+  let mut batch = Vec::new();
+  assert_eq!(rx.try_recv_many(&mut batch, 8), Ok(6));
+  assert_eq!(
+    rx.policy().0.load(Ordering::SeqCst),
+    0,
+    "a stamp was taken that no choice can read"
+  );
+}
+
+/// A policy that breaks its contract: its `needs_stamp` answers `true`, then `false`, in turn. It
+/// counts the calls.
+#[derive(Default)]
+struct Wavers(AtomicUsize);
+
+impl<L: Lane> Policy<L> for Wavers {
+  type Stamp = u64;
+
+  fn stamp(&self) -> u64 {
+    0
+  }
+
+  fn needs_stamp(&self) -> bool {
+    self.0.fetch_add(1, Ordering::SeqCst).is_multiple_of(2)
+  }
+
+  fn owed(&self, _: &LaneView<L, u64>) -> Option<L> {
+    None
+  }
+}
+
+/// A channel asks `needs_stamp` once, so each lane looks ahead exactly where its ring keeps
+/// stamps, even under a policy that changes its answer.
+#[test]
+fn a_channel_asks_once_whether_its_policy_needs_stamps() {
+  let (tx, rx) = channel_with::<u32, Three, _>(three(1, false), Wavers::default()).unwrap();
+  assert_eq!(rx.policy().0.load(Ordering::SeqCst), 1, "asked once");
+  for index in 0..3 {
+    let state = tx.shared().lane_at(index);
+    assert!(state.fixed.lookahead, "lane {index} looks ahead");
+    assert_eq!(
+      state.ring.takes_stamp(),
+      state.fixed.lookahead,
+      "lane {index}"
+    );
+  }
+  let options = Options::<Single>::from_fn(|_| LaneOptions::new(cap(1)));
+  let (_tx, rx) = channel_with::<u32, Single, _>(options, Wavers::default()).unwrap();
+  assert_eq!(
+    rx.policy().0.load(Ordering::SeqCst),
+    1,
+    "a channel of one lane asks once too"
+  );
+}
+
+/// What a view showed: `now`, and the oldest of lanes A and B.
+type Shown = (u64, Option<u64>, Option<u64>);
+
+/// A policy whose stamp has a size, and which says that it needs none. It counts its stamps, and
+/// keeps what each view showed.
+#[derive(Default)]
+struct NeedsNone {
+  stamps: AtomicU64,
+  shown: std::sync::Mutex<Vec<Shown>>,
+}
+
+impl Policy<Three> for NeedsNone {
+  type Stamp = u64;
+
+  fn stamp(&self) -> u64 {
+    self.stamps.fetch_add(1, Ordering::SeqCst) + 1
+  }
+
+  fn needs_stamp(&self) -> bool {
+    false
+  }
+
+  fn owed(&self, view: &LaneView<Three, u64>) -> Option<Three> {
+    self
+      .shown
+      .lock()
+      .unwrap()
+      .push((view.now(), view.oldest(Three::A), view.oldest(Three::B)));
+    None
+  }
+}
+
+/// Under a policy that needs no stamp, whatever its stamp's size, no commit takes one, and the
+/// view shows `now` as each lane's oldest.
+#[test]
+fn a_policy_that_needs_no_stamp_is_shown_now() {
+  let (tx, rx) = channel_with::<u32, Three, _>(three(1, false), NeedsNone::default()).unwrap();
+  tx.try_send(Three::A, 1).unwrap();
+  tx.try_send(Three::B, 2).unwrap();
+  assert_eq!(
+    rx.policy().stamps.load(Ordering::SeqCst),
+    0,
+    "a commit took a stamp"
+  );
+  assert_eq!(rx.try_recv().unwrap().unwrap().lane(), Three::A);
+  assert_eq!(
+    *rx.policy().shown.lock().unwrap(),
+    [(1, Some(1), Some(1))],
+    "one stamp for the receive, shown as each lane's oldest"
+  );
+}
+
+/// A policy whose stamp has no size, and which says that it needs one.
+struct NeedsUnit;
+
+impl Policy<Three> for NeedsUnit {
+  type Stamp = ();
+
+  fn stamp(&self) {}
+
+  fn needs_stamp(&self) -> bool {
+    true
+  }
+
+  fn owed(&self, _: &LaneView<Three, ()>) -> Option<Three> {
+    None
+  }
+}
+
+/// A lane may look ahead for a stamp that has no size: two such lanes keep their order.
+#[test]
+fn a_zero_sized_stamp_may_be_needed() {
+  let options = three(4, true);
+  let (tx, rx) = channel_with::<u32, Three, _>(options, NeedsUnit).unwrap();
+  assert!(tx.shared().lane_at(1).fixed.lookahead);
+  for item in 0..4 {
+    tx.try_send(Three::B, item).unwrap();
+    tx.try_send(Three::C, 10 + item).unwrap();
+  }
+  let mut batch = Vec::new();
+  assert_eq!(rx.try_recv_many(&mut batch, 8), Ok(8));
+  let items: Vec<u32> = batch.into_iter().map(Received::into_item).collect();
+  assert_eq!(items, [0, 1, 2, 3, 10, 11, 12, 13]);
 }
 
 /// A receive asleep on every lane, dropped with a waker whose drop panics: it leaves every lane,

@@ -199,9 +199,9 @@ pub(crate) struct LaneState<T, S> {
 pub(crate) struct Fixed {
   /// The units of room the lane holds.
   pub(crate) capacity: usize,
-  /// Whether the receiving side pops this lane's oldest item ahead, to read its stamp: a lane
-  /// that is not express, of a channel of two lanes or more, under a policy whose stamp is not
-  /// zero-sized.
+  /// Whether the receiving side pops this lane's oldest item ahead, to read its stamp: exactly
+  /// where the lane's ring keeps stamps. That is a lane that is not express, beside another that
+  /// is not, under a policy that needs stamps.
   pub(crate) lookahead: bool,
   /// The units that a blocking door at a full cache waits to see freed before it takes with the
   /// truth: an eighth of the capacity, and one where that is less.
@@ -647,9 +647,12 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     let count = lane_count::<L>();
     let lanes = count >= 2;
     let express = PerLane::from_array(Array::from_fn(|index| options.is_express_at(index)));
-    // A stamp matters only to the policy, which never sees an express lane, nor the one lane of a
-    // channel of one.
-    let stamped = |index: usize| lanes && !*express.at(index);
+    // The policy is asked once, so that a lane's ring and its lookahead cannot differ.
+    let needs_stamp = policy.needs_stamp();
+    // The policy is asked only of two lanes or more that are not express, so no choice reads the
+    // stamp of an express lane, or of the one lane that is not.
+    let plain = (0..count).filter(|&index| !*express.at(index)).count();
+    let stamped = |index: usize| needs_stamp && !*express.at(index) && plain >= 2;
     let capacity = |index: usize| options.lane_at(index).capacity().get();
     // Every ring's layout is checked before the first ring is allocated, so a lane that cannot be
     // held is refused with nothing built.
@@ -673,7 +676,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         taken: CachePadded::new(AtomicU64::new(0)),
         fixed: CachePadded::new(Fixed {
           capacity: capacity(index),
-          lookahead: stamped(index) && size_of::<Y::Stamp>() != 0,
+          lookahead: stamped(index),
           share: (capacity(index) / 8).max(1),
         }),
       });

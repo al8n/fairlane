@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
+index 40dc644..a35f76d 100644
+--- a/fairlane/src/channel/mod.rs
++++ b/fairlane/src/channel/mod.rs
+@@ -652,7 +652,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+     // The policy is asked only of two lanes or more that are not express, so no choice reads the
+     // stamp of an express lane, or of the one lane that is not.
+     let plain = (0..count).filter(|&index| !*express.at(index)).count();
+-    let stamped = |index: usize| needs_stamp && !*express.at(index) && plain >= 2;
++    let stamped = |index: usize| needs_stamp && !*express.at(index);
+     let capacity = |index: usize| options.lane_at(index).capacity().get();
+     // Every ring's layout is checked before the first ring is allocated, so a lane that cannot be
+     // held is refused with nothing built.
