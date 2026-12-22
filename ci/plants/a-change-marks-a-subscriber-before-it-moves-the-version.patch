@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/broadcast/shared/hold.rs b/fairlane/src/broadcast/shared/hold.rs
-index 70889c7..9ce72e5 100644
+index f3ab237..0720c10 100644
 --- a/fairlane/src/broadcast/shared/hold.rs
 +++ b/fairlane/src/broadcast/shared/hold.rs
-@@ -183,7 +183,6 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
- /// present set, under the lock.
+@@ -192,7 +192,6 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+ /// the present set, under the lock.
  fn withdraw<T, L: Lane, Y: Policy<L>>(set: &Set<T, L, Y>, withdrawn: &mut bool) {
    if !*withdrawn {
 -    set.version.store(WITHDRAWN);

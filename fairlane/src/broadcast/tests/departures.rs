@@ -1,6 +1,4 @@
-//! Laws of the departures a broadcast keeps, as the caller sets them. Each law makes its
-//! departures as a send does: a subscriber whose channel is closed, and a `try_reserve` that meets
-//! it.
+//! Laws of the departures a broadcast keeps, as the caller sets them.
 
 use super::*;
 use crate::broadcast::Departures;
@@ -9,9 +7,8 @@ fn latest(n: usize) -> Departures {
   Departures::Latest(NonZeroUsize::new(n).unwrap())
 }
 
-/// `count` departures, each as a send makes one: a channel subscribes, its receiver closes it, and
-/// a `try_reserve` meets it closed. Answers their ids, oldest first. A permit that the reserve gets
-/// from the other subscribers is dropped.
+/// Makes `count` departures, each by a `try_reserve` that meets a subscriber closed. Answers their
+/// ids, oldest first.
 fn depart(broadcast: &Broadcast<u32>, count: usize) -> Vec<SubscriberId> {
   (0..count)
     .map(|_| {
@@ -24,8 +21,8 @@ fn depart(broadcast: &Broadcast<u32>, count: usize) -> Vec<SubscriberId> {
     .collect()
 }
 
-/// A new broadcast keeps the latest 1024 departures. `with_departures` and `set_departures` read
-/// back each of the three settings, and `Latest(usize::MAX)` reads back as `All`.
+/// A new broadcast keeps the latest 1024 departures. Each setting reads back as it was given, but
+/// `Latest(usize::MAX)` as `All`.
 #[test]
 fn a_new_broadcast_keeps_the_latest_1024() {
   assert_eq!(Broadcast::<u32>::new().departures(), latest(1024));
@@ -48,9 +45,7 @@ fn a_new_broadcast_keeps_the_latest_1024() {
   assert_eq!(broadcast.departures(), Departures::All);
 }
 
-/// A departure past the bound drops the oldest name, and counts it. Under `Latest(2)`, three
-/// departures nobody takes: one name was dropped, the first; `take_departed` answers the second,
-/// the third, and then `None`.
+/// A departure past the bound drops the oldest name, and counts it.
 #[test]
 fn a_departure_past_the_bound_drops_the_oldest_name() {
   let broadcast = Broadcast::<u32>::with_departures(latest(2));
@@ -65,10 +60,8 @@ fn a_departure_past_the_bound_drops_the_oldest_name() {
   assert_eq!(broadcast.take_departed(), None);
 }
 
-/// The departures' room does not grow with the departures nobody takes. Under `Latest(8)`, with
-/// two subscribers at a time, one of them leaving at each departure: the queue's room reads the
-/// same after 64 departures as after 1,024, and the queue never holds more than 8 names at a
-/// look.
+/// The departures' room does not grow with the departures nobody takes: under `Latest(8)`, it reads
+/// the same after 64 departures as after 1,024, and the queue never holds more than 8 names.
 #[cfg(not(loom))]
 #[test]
 fn the_departures_room_does_not_grow_with_departures_untaken() {
@@ -93,9 +86,8 @@ fn the_departures_room_does_not_grow_with_departures_untaken() {
   );
 }
 
-/// A take trims to a smaller bound. Under `All`, five departures nobody takes. `set_departures` to
-/// `Latest(2)` drops nothing by itself. A take drops the three oldest, counts them, and answers the
-/// fourth; then the fifth; then `None`.
+/// A take trims to a smaller bound. `set_departures` drops nothing by itself; the next take drops
+/// the oldest, counts them, and answers the first one left.
 #[test]
 fn a_take_trims_to_a_smaller_bound() {
   let broadcast = Broadcast::<u32>::with_departures(Departures::All);
@@ -112,8 +104,7 @@ fn a_take_trims_to_a_smaller_bound() {
   assert_eq!(broadcast.take_departed(), None);
 }
 
-/// `Discard` keeps no name, and counts each. Three departures: `take_departed` answers `None`,
-/// and the count reads 3.
+/// `Discard` keeps no name, and counts each.
 #[test]
 fn discard_keeps_no_name_and_counts_each() {
   let broadcast = Broadcast::<u32>::with_departures(Departures::Discard);
@@ -126,10 +117,8 @@ fn discard_keeps_no_name_and_counts_each() {
   );
 }
 
-/// A departure under `Discard` drops the names an earlier setting kept. Under `All`, three
-/// departures nobody takes; `set_departures` to `Discard` drops nothing by itself. A fourth
-/// departure: the count reads 4, its own and the three it dropped. Then, beside a held lock,
-/// `take_departed` answers `None`, from its count alone.
+/// A departure under `Discard` drops the names an earlier setting kept, and counts them with its
+/// own. Then `take_departed` answers `None` beside a held lock, from its count alone.
 #[cfg(not(loom))]
 #[cfg_attr(miri, ignore = "real threads and a timeout")]
 #[test]
@@ -157,8 +146,7 @@ fn a_departure_under_discard_drops_the_names_an_earlier_setting_kept() {
   assert_eq!(taken, None);
 }
 
-/// `All` keeps every name. Forty departures nobody takes: each is answered, in order, the first
-/// among them, and none was dropped.
+/// `All` keeps every name, in order.
 #[test]
 fn all_keeps_every_name() {
   let broadcast = Broadcast::<u32>::with_departures(Departures::All);
@@ -170,9 +158,8 @@ fn all_keeps_every_name() {
   assert_eq!(broadcast.missed_departures(), 0);
 }
 
-/// A trim lowers the count that answers `None`. Three departures nobody takes; `set_departures` to
-/// `Discard`; a take drops all three and answers `None`. Then, beside a held lock, a second take
-/// answers `None` from its count alone: the trim lowered it.
+/// A trim lowers the count that answers `None`: after a take under `Discard` dropped every name, a
+/// second take answers `None` beside a held lock.
 #[cfg(not(loom))]
 #[cfg_attr(miri, ignore = "real threads and a timeout")]
 #[test]

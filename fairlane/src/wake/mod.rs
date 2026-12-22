@@ -198,7 +198,6 @@ impl Staged {
     }
   }
 
-  /// Whether it keeps no waker.
   #[inline]
   pub(crate) fn is_empty(&self) -> bool {
     self.filled == 0 && self.more.is_empty()
@@ -214,8 +213,7 @@ impl Staged {
 }
 
 impl Drop for Staged {
-  /// A waker kept is a grant's: it is woken, never dropped unwoken. One that keeps none returns at
-  /// once, and makes no `Wakes`.
+  /// A waker kept is a grant's: it is woken, never dropped unwoken.
   fn drop(&mut self) {
     if self.is_empty() {
       return;

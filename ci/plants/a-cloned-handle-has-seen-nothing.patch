@@ -1,10 +1,10 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index e34be5e..ccbbcdb 100644
+index bf68f4f..e4e8bfd 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -947,7 +947,7 @@ impl<T, L: Lane, Y: Policy<L>> Clone for Broadcast<T, L, Y> {
-     // The copy is made under this handle's lock, in a statement of its own, so that the lock is let
-     // go before the new handle is built.
+@@ -1145,7 +1145,7 @@ impl<T, L: Lane, Y: Policy<L>> Clone for Broadcast<T, L, Y> {
+   fn clone(&self) -> Self {
+     // In a statement of its own, so that the lock is let go before the new handle is built.
      counters::hit(Event::HandleLock);
 -    let seen = lock(&self.seen).as_ref().cloned();
 +    let seen = None;

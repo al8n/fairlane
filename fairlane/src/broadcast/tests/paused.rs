@@ -217,10 +217,8 @@ fn a_reserve_that_spans_an_unsubscribe_answers_full_of_no_channel_that_left() {
   assert_eq!(broadcast.subscriber_count(), 0);
 }
 
-/// A mark that follows an install of the same hold withdraws the set's version again. Three
-/// subscribers. One hold takes the first out, installs the list without it, and takes the second
-/// out; inside the hold, after that second mark, the version reads no list's address. Once the
-/// hold has ended, the third is the set, the version is a list's, and the lock is free.
+/// A mark that follows an install of the same hold withdraws the set's version again: inside the
+/// hold, after that mark, the version is no list's address. Once the hold has ended, it is.
 #[test]
 fn a_mark_after_an_install_withdraws_the_version_again() {
   let (broadcast, subs) = fanout::<u32>(&[1, 1, 1]);

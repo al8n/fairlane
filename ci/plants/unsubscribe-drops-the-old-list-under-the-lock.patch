@@ -1,11 +1,11 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 066210c..48cfaed 100644
+index bf68f4f..677d4a4 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -545,7 +545,8 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+@@ -750,7 +750,8 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+       return false;
      }
-     // The list without it is installed at the hold's end, which lets the lock go before it
-     // answers the list it replaced.
+     // The hold's end installs the list without it.
 -    if let Some(old) = hold.end() {
 +    drop(hold.install());
 +    if let Some(old) = hold.end().or(Some(crate::sync::arc_slice(Vec::new()))) {

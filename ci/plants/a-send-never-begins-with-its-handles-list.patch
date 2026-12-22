@@ -1,10 +1,10 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 8232713..aa5b554 100644
+index bf68f4f..e956a37 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1241,7 +1241,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
-   ///   each later walk, after a lane reads `Full`, at the grant, and under the lock before it
-   ///   sleeps. A version of zero, inside a hold that takes a subscriber out, is unequal at each.
+@@ -1615,7 +1615,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+   ///   `upgrade` has one because its `None` is an answer. Where it fails, the send goes to the
+   ///   fan-out's lock.
    fn begin(&mut self, handle: Option<&Broadcast<T, L, Y>>) -> bool {
 -    if let Some(list) = handle.and_then(Broadcast::pinned) {
 +    if let Some(list) = None::<List<T, L, Y>> {

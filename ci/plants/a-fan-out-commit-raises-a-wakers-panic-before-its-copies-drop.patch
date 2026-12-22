@@ -1,18 +1,18 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 12b1af7..7103882 100644
+index bf68f4f..389f1fc 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1664,6 +1664,9 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+@@ -1971,6 +1971,9 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+     let original = if landed { None } else { owed.slots.original() };
      // The copies that were not delivered are dropped as a `Vec` drops its items, under no catch:
-     // every waker has run, and no waker's panic is raised yet. The inline slots' go with the
-     // guard, and then the heap slots'.
+     // every waker has run, and no waker's panic is raised yet.
 +    if let Some(wakes) = wakes {
 +      wakes.finish();
 +    }
      let mut more = mem::take(&mut owed.slots.more);
      drop(owed);
      more.clear();
-@@ -1675,9 +1678,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+@@ -1981,9 +1984,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
      // The record, which holds no unit now, with its snapshot; and the list the marks replaced.
      drop(self);
      drop(replaced);

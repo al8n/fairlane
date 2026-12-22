@@ -1,11 +1,11 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 0ae4447..2e99156 100644
+index bf68f4f..6f3ad63 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1514,13 +1514,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+@@ -1441,13 +1441,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+           }
          }
-         // The channel's own door answered it: the subscriber leaves, always, in the hold that
-         // takes the present set. The send then goes on where its budget lets it, and else yields.
+         // The subscriber leaves in any case. The send goes on only where its budget lets it.
 -        Found::Closed => {
 -          let goes_on = retries.may(Back::Departed);
 -          self.reconcile(true, handle);
@@ -17,8 +17,8 @@ index 0ae4447..2e99156 100644
          Found::Waiting => {
            #[cfg(all(test, not(loom)))]
            self.shared.run_before_a_listen();
-@@ -1641,7 +1635,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
-             // The version moved: the head reads it again, and goes back where `retries` let it.
+@@ -1548,7 +1542,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+             }
              continue 'walk;
            }
 -          Err(error::TryReserveError::Closed) => break true,

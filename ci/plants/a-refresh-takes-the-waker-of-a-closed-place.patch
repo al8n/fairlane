@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/reserves/mod.rs b/fairlane/src/reserves/mod.rs
-index e979785..2fa5843 100644
+index e7abd1d..071091f 100644
 --- a/fairlane/src/reserves/mod.rs
 +++ b/fairlane/src/reserves/mod.rs
-@@ -382,8 +382,7 @@ impl Reserves {
+@@ -374,8 +374,7 @@ impl Reserves {
        {
          counters::hit(Event::ReserveLineLock);
          let mut line = lock(&self.line);
@@ -13,11 +13,11 @@ index e979785..2fa5843 100644
            spare.keep(fresh);
            return;
 diff --git a/fairlane/src/waiters/mod.rs b/fairlane/src/waiters/mod.rs
-index dc6f351..3f75d2d 100644
+index f2ece38..36d2711 100644
 --- a/fairlane/src/waiters/mod.rs
 +++ b/fairlane/src/waiters/mod.rs
-@@ -229,8 +229,7 @@ impl<X> Waiters<X> {
-   /// owed in it, are the closer's, and no other call takes either.
+@@ -228,8 +228,7 @@ impl<X> Waiters<X> {
+   /// left owed in it, are the closer's.
    #[inline]
    pub(crate) fn stores_waker(&self, key: &Key) -> bool {
 -    let entry = self.entry(key);
@@ -25,8 +25,8 @@ index dc6f351..3f75d2d 100644
 +    self.entry(key).waker.is_some()
    }
  
-   /// Stores `waker` for the waiter of `key` in place of the waker stored for it, in an open place
-@@ -240,10 +239,7 @@ impl<X> Waiters<X> {
+   /// Stores `waker` in place of the one stored for the waiter of `key`
+@@ -238,10 +237,7 @@ impl<X> Waiters<X> {
    #[inline]
    pub(crate) fn replace_waker(&mut self, key: &Key, waker: Waker) -> Option<Waker> {
      let entry = self.entry_mut(key);

@@ -1,5 +1,5 @@
 diff --git a/fairlane/src/wake/mod.rs b/fairlane/src/wake/mod.rs
-index d9af63f..a15c2ab 100644
+index b791b68..dc3185a 100644
 --- a/fairlane/src/wake/mod.rs
 +++ b/fairlane/src/wake/mod.rs
 @@ -196,6 +196,7 @@ impl Staged {
@@ -9,4 +9,4 @@ index d9af63f..a15c2ab 100644
 +    core::mem::replace(wakes, Wakes::new()).finish();
    }
  
-   /// Whether it keeps no waker.
+   #[inline]

@@ -89,8 +89,7 @@ fn fairlane_channel(producers: u64) {
   });
 }
 
-/// The turns of work that the slow subscriber's receiver does for each item it takes. It is a fixed
-/// amount of work, not a time.
+/// The turns of work that the slow subscriber's receiver does for each item it takes.
 const WORK: u32 = 64;
 
 /// A fixed amount of work, not a time.
@@ -106,8 +105,7 @@ fn work() {
 }
 
 /// `producers` threads send `ITEMS` in all through one broadcast to four channels, each drained by
-/// a thread of its own; the first channel's receiver does `work` for each item it takes. A producer
-/// then waits at that subscriber while it holds room in the others.
+/// a thread of its own; the first channel's receiver does `work` for each item it takes.
 fn fairlane_fan_out_slow(producers: u64) {
   let broadcast = fairlane::Broadcast::<u64>::new();
   thread::scope(|scope| {
@@ -177,9 +175,8 @@ fn fan_out_snapshot_lock(c: &mut Criterion) {
   group.finish();
 }
 
-/// One and four producers through a broadcast of four subscribers, one of which is slow: its
-/// receiver does a fixed amount of work for each item. A producer waits at that subscriber while it
-/// holds room in the others, the fan-out's regime of a slow consumer.
+/// One and four producers through a broadcast of four subscribers, one of which is slow. A producer
+/// waits at that subscriber while it holds room in the others.
 fn fan_out_slow_subscriber(c: &mut Criterion) {
   let mut group = c.benchmark_group("fan_out_slow_subscriber");
   group.throughput(Throughput::Elements(ITEMS));

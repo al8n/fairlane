@@ -1,11 +1,11 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 066210c..99eae42 100644
+index bf68f4f..f0978d0 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1288,7 +1288,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
-       // The mark is read again, beside the push. A subscriber that the prepare passed over is
-       // passed over here, and so is one that left while the caller's code ran; a copy it has
-       // stays in its slot.
+@@ -1919,7 +1919,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+       let channel = entry.sender.shared();
+       // The mark is read again: the subscriber may have left while the caller's code ran. A copy it
+       // has stays in its slot.
 -      let copy = if slot.passed || entry.left.is_set() {
 +      let copy = if slot.passed {
          None

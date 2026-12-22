@@ -1,9 +1,9 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 4a6cca9..cde502e 100644
+index bf68f4f..9e5f825 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -114,7 +114,7 @@ const LATEST: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
- /// the most names kept. So `Latest(usize::MAX)` is the word of `All`.
+@@ -109,7 +109,7 @@ const LATEST: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+ /// the most ids kept.
  fn departures_word(departures: Departures) -> usize {
    match departures {
 -    Departures::All => usize::MAX,

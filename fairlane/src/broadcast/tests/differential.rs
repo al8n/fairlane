@@ -5,7 +5,7 @@
 //! the departures with their setting and their count of names dropped untaken, and, for each send
 //! in flight, what it holds: its snapshot, its prefix of units, and its place in a line. It states
 //! the reserve's walk, the reconcile, the commit and the departures' bound a second time, as plain
-//! sequential code. Its walks start under each of the three settings, and a step changes it.
+//! sequential code.
 //!
 //! A waiting reserve is polled only once its waker was woken, as an executor would. After every
 //! step the woken ones are polled until none is woken. Then no send may be left asleep on a set
@@ -52,7 +52,6 @@ struct Fan {
   missed: u64,
 }
 
-/// The most names a setting keeps.
 fn kept_by(setting: Departures) -> usize {
   match setting {
     Departures::All => usize::MAX,
@@ -61,7 +60,6 @@ fn kept_by(setting: Departures) -> usize {
   }
 }
 
-/// `Latest(n)`.
 fn latest(n: usize) -> Departures {
   Departures::Latest(NonZeroUsize::new(n).unwrap())
 }
@@ -87,9 +85,8 @@ impl Fan {
     true
   }
 
-  /// A send found `entry`'s channel closed: it leaves, where it has not left, and is kept, or
-  /// counted missed where the setting keeps none. The names beyond the setting are dropped then,
-  /// under every setting.
+  /// A send found `entry`'s channel closed: it leaves, where it has not left. The names beyond the
+  /// setting are dropped under every setting.
   fn depart(&mut self, entry: Entry) {
     if let Some(at) = self.present.iter().position(|present| *present == entry) {
       self.present.remove(at);
@@ -103,7 +100,6 @@ impl Fan {
     }
   }
 
-  /// Drops the oldest names beyond the setting, each counted missed.
   fn trim(&mut self) {
     while self.departed.len() > self.setting {
       self.departed.pop_front();
@@ -111,7 +107,6 @@ impl Fan {
     }
   }
 
-  /// A take: the names beyond the setting dropped first, and then the oldest left.
   fn take(&mut self) -> Option<SubscriberId> {
     self.trim();
     self.departed.pop_front()
@@ -338,7 +333,7 @@ fn walk(seed: u64, steps: usize) {
   // failure says which order it walked.
   let mut by_address: Vec<usize> = (0..CHANNELS).collect();
   by_address.sort_by_key(|&channel| fan.addresses[channel]);
-  // Each walk starts under one of the three settings, by its seed.
+  // The seed picks the setting that the walk starts under.
   let start = [Departures::All, latest(3), Departures::Discard][(seed % 3) as usize];
   fan.setting = kept_by(start);
   let broadcast = Broadcast::<u64>::with_departures(start);

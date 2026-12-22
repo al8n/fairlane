@@ -28,6 +28,9 @@ use crate::{
   testing::{Faults, Probe, Three, poll_with},
 };
 
+#[cfg(not(loom))]
+use crate::testing::Disarm;
+
 mod departures;
 mod differential;
 mod doors;
@@ -652,9 +655,8 @@ fn a_stamp_that_panics_commits_nothing() {
 
 /// A commit copies its item for no subscriber that has left, and reads no stamp for one. A permit
 /// over four subscribers, the second and the fourth unsubscribed after the grant: its send runs
-/// `Clone` once and reads two stamps, the first's and the third's, and those two hold the item,
-/// the third the original. Then a permit whose four subscribers have all left: its send runs no
-/// `Clone`, reads no stamp, and its error carries the original.
+/// `Clone` once and reads two stamps, and the third takes the original. Where all four have left,
+/// it runs no `Clone`, reads no stamp, and its error carries the original.
 #[test]
 fn a_commit_copies_for_no_subscriber_that_has_left() {
   let four = || {
@@ -1011,10 +1013,8 @@ fn two_commits_that_meet_one_closed_subscriber_record_it_once() {
 }
 
 /// A join that cannot make room for its subscriber's departure changes nothing, and panics only
-/// once the lock is let go: the set stands as it was, and a later join, with room, is a
-/// subscriber. The sender given is its channel's last, with a receive asleep on that channel: the
-/// refused join lets that sender go only after its hold has ended, so the close it makes wakes the
-/// receive with the fan-out's lock free.
+/// once the lock is let go. The sender given is its channel's last: the close that its drop makes
+/// wakes a receive asleep on that channel with the fan-out's lock free.
 #[cfg(not(loom))]
 #[test]
 fn a_join_with_no_room_for_its_departure_changes_nothing() {
@@ -1062,11 +1062,9 @@ impl std::task::Wake for OnWake {
   }
 }
 
-/// A hold that unwinds with the set's version withdrawn still installs a list. Three subscribers,
-/// and a send that waits at the second, which is full, under a probe. A hold takes the third out
-/// and panics inside, and the law catches that panic outside. Then, in this order: the version is
-/// a list's; the third is out of the set; the waiting send was woken; the lock is free; and a
-/// `try_reserve` answers.
+/// A hold that unwinds with the set's version withdrawn still installs a list. With a send waiting,
+/// a hold takes a subscriber out and panics inside. After it, the version is a list's, the
+/// subscriber is out of the set, the waiting send was woken, and the lock is free.
 #[cfg(not(loom))]
 #[test]
 fn a_hold_that_unwinds_withdrawn_installs_a_list() {
@@ -1236,10 +1234,8 @@ fn a_subscriber_that_joins_after_the_grant_is_not_reached() {
 
 /// A subscriber unsubscribed after the grant is passed over. A permit over A and B;
 /// `unsubscribe(B)`; the send. B holds nothing, and its unit is back.
-///
-/// Then the same, with B unsubscribed while the send's own `Clone` runs: after its prepare read
-/// the marks, so that the push's own read of B's mark is what passes B over. B holds nothing,
-/// and its unit is back.
+/// Then the same, with B unsubscribed while the send's own `Clone` runs, after its prepare read the
+/// marks: the push's own read of B's mark is what passes B over.
 #[test]
 fn a_subscriber_unsubscribed_after_the_grant_is_passed_over() {
   let (broadcast, subs) = fanout::<u32>(&[1, 1]);
@@ -1280,7 +1276,7 @@ fn a_subscriber_unsubscribed_after_the_grant_is_passed_over() {
   );
 }
 
-/// The hook of a [`Hooked`] item: run once, by the first `Clone` of any of its copies.
+/// The hook of a [`Hooked`] item, run once.
 type CloneHook = StdArc<StdMutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 /// An item whose first `Clone` runs a hook: the caller's code, inside a commit's prepare.
@@ -1629,17 +1625,16 @@ fn a_change_elsewhere_keeps_a_waiting_sends_place() {
   ));
 }
 
-/// An entry of the merge's law: a channel's address, and the identity of its entry. One address
-/// under two identities is a channel that left and subscribed again.
+/// A channel's address, and the identity of its entry. One address under two identities is a
+/// channel that left and subscribed again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Listed {
   address: usize,
   identity: usize,
 }
 
-/// What a send keeps by the two scans that the merge replaced: the longest prefix of `present`
-/// whose every entry `mine` holds, by identity; and every entry of `mine` outside that prefix, in
-/// `mine`'s order, which goes back.
+/// What a send keeps and gives back, by the definition: the longest prefix of `present` whose every
+/// entry `mine` holds, by identity; and every entry of `mine` outside it, in `mine`'s order.
 fn scanned(mine: &[Listed], present: &[Listed]) -> (usize, Vec<Listed>) {
   let keep = present
     .iter()
@@ -1658,11 +1653,9 @@ fn scanned(mine: &[Listed], present: &[Listed]) -> (usize, Vec<Listed>) {
   (keep, back)
 }
 
-/// A send's reconcile keeps what the two scans it replaced keep, and gives back the same units in
-/// the same order. Over seeded pairs of lists in address order, with channels that left and joined
-/// again among them, and every prefix of the first list as what the send holds, the merge answers
-/// the scans' `keep` and their units given back. Some pairs hold one address under two
-/// identities, where the merge must compare entries by identity and not by address.
+/// The merge of a send's reconcile answers what two plain scans do, over seeded pairs of lists in
+/// address order, and every prefix of the first as what the send holds. Some pairs hold one address
+/// under two identities, where entries must be compared by identity.
 #[test]
 fn the_merge_keeps_what_the_scan_keeps() {
   let mut rng = crate::testing::Rng::new(0x5eed);
@@ -1714,8 +1707,7 @@ fn the_merge_keeps_what_the_scan_keeps() {
 }
 
 thread_local! {
-  /// What the spies of this thread's law ask: whether the fan-out's lock is free now, and the own
-  /// lock of the handle the law sends through.
+  /// What the spies of this thread's law ask: whether the locks the law asks of are free now.
   static LOCK_IS_FREE: RefCell<Option<Ask>> = const { RefCell::new(None) };
 }
 
@@ -1840,10 +1832,8 @@ fn spied(seen: &Seen) -> Spied {
   channel_with(options, SpyPolicy(seen.clone())).unwrap()
 }
 
-/// A commit wakes each subscriber's receive that waits, once. Sixteen subscribers, a receive
-/// asleep in each under a waker of its own: the commit keeps each waker that its landings took
-/// out of their places in that subscriber's slot, inline or on the heap. One `try_send`: each
-/// waker was woken once, and each receive, polled again, takes the item.
+/// A commit wakes each subscriber's receive that waits, once: sixteen subscribers, for slots inline
+/// and on the heap.
 #[test]
 fn a_commit_wakes_each_waiting_subscriber_once() {
   let (broadcast, subs) = fanout::<u32>(&[1; 16]);
@@ -1872,9 +1862,8 @@ fn a_commit_wakes_each_waiting_subscriber_once() {
   }
 }
 
-/// A handle keeps the slots of its last commit. Eight subscribers: the handle's first `try_send`
-/// makes the heap slots of the three beyond the inline ones, and its next three make none. A
-/// permit's own `send`, which has no handle in reach, makes them each time.
+/// A handle keeps the slots of its last commit: to eight subscribers, its first `try_send` makes
+/// the heap slots, and its next three make none. A permit's own `send` makes them each time.
 #[cfg(not(loom))]
 #[test]
 fn a_handle_keeps_the_slots_of_its_last_commit() {
@@ -1907,10 +1896,8 @@ fn a_handle_keeps_the_slots_of_its_last_commit() {
   );
 }
 
-/// A send that lets no waker go makes no `Wakes`. Two subscribers with room, and nobody waits
-/// anywhere: a `try_send` through a handle that has seen no set yet; a `try_reserve` and its
-/// permit's `send`; a `send` future polled to its answer and dropped; and a permit dropped unsent,
-/// whose units go back to empty lines. None of them makes a `Wakes` on this thread.
+/// A send that lets no waker go makes no `Wakes`: with room and nobody waiting, not a `try_send`, a
+/// permit's `send`, a `send` future, nor a permit dropped unsent.
 #[cfg(not(loom))]
 #[test]
 fn a_send_that_lets_no_waker_go_makes_no_wakes() {
@@ -1934,11 +1921,8 @@ fn a_send_that_lets_no_waker_go_makes_no_wakes() {
   );
 }
 
-/// A send through a handle that has seen the set takes no lock of the fan-out's. Two subscribers
-/// with room for four items, and one `try_send` through a handle, which takes the set under the
-/// lock and tells the handle. Then, beside a held lock, through that handle: a `try_send`, a
-/// `try_reserve` with its permit's `send`, and a `send` future polled to its answer. All three
-/// finish while the lock is held, and each subscriber holds the four items.
+/// A send through a handle that has seen the set takes no lock of the fan-out's: a `try_send`, a
+/// `try_reserve` with its permit's `send`, and a `send` future all finish beside a held lock.
 #[cfg(not(loom))]
 #[cfg_attr(miri, ignore = "real threads and a timeout")]
 #[test]
@@ -1971,11 +1955,9 @@ fn a_send_through_a_handle_that_has_seen_the_set_takes_no_lock() {
   }
 }
 
-/// A handle learns the set that a send through it reconciles to. A send waits at a full
-/// subscriber, and a third channel subscribes. The send, woken and polled again, takes the new set
-/// under the lock, and tells its handle. Then, beside a held lock, a `try_reserve` through the
-/// same handle begins with that set, and answers `Full`: the send holds the room of each subscriber
-/// before the full one, and the full one is still full.
+/// A handle learns the set that a send through it reconciles to. A send waits at a full subscriber,
+/// a third channel subscribes, and the send is polled again. A `try_reserve` through the same
+/// handle then begins with the new set beside a held lock, and answers `Full`.
 #[cfg(not(loom))]
 #[cfg_attr(miri, ignore = "real threads and a timeout")]
 #[test]
@@ -2014,15 +1996,14 @@ fn a_handle_learns_the_set_its_send_reconciles_to() {
   }
 }
 
-/// A send that begins after a leave takes nothing in the channel that left. One subscriber of
-/// capacity 2. A permit through the handle is granted and kept, so that the list the handle saw
-/// stays alive. The subscriber is taken out, and the hook of a walk's take is set to raise a flag.
-/// A `try_reserve` through the handle pins that list, finds it unequal to the set's version, and
-/// takes the present set: it answers `NoSubscribers`, and the flag is not raised.
+/// A send that begins after a leave takes nothing in the channel that left, even where a permit
+/// kept the list that the handle saw alive. The `try_reserve` pins that list, finds it unequal to
+/// the version, and answers `NoSubscribers`; the hook of a walk's take is never run.
 #[cfg(not(loom))]
 #[test]
 fn a_send_that_begins_after_a_leave_takes_nothing_in_the_channel_that_left() {
   let (broadcast, subs) = fanout::<u32>(&[2]);
+  let _hooks = Disarm(&broadcast);
   let permit = broadcast.try_reserve(Single).unwrap();
   assert!(broadcast.unsubscribe(subs[0].id));
   let raised = StdArc::new(AtomicBool::new(false));
@@ -2044,9 +2025,8 @@ fn a_send_that_begins_after_a_leave_takes_nothing_in_the_channel_that_left() {
   );
 }
 
-/// A handle whose list is gone begins under the lock. A handle sends, and a third channel
-/// subscribes: nothing holds the list the handle saw any more, and its weak pointer pins nothing.
-/// The handle's next send takes the present set under the lock, once, and lands in all three.
+/// A handle whose list is gone, which nothing holds after a third channel subscribes, begins under
+/// the lock, once, and lands in all three.
 #[cfg(not(loom))]
 #[test]
 fn a_handle_whose_list_is_gone_begins_under_the_lock() {
@@ -2070,9 +2050,8 @@ fn a_handle_whose_list_is_gone_begins_under_the_lock() {
   );
 }
 
-/// An idle handle keeps no subscriber's sender. A handle sends to a subscriber whose only sender
-/// is the broadcast's, and so has seen the list that holds it. Once `unsubscribe` returns, that
-/// channel reads closed: the handle's weak pointer holds no entry and no sender.
+/// An idle handle keeps no subscriber's sender: a channel whose only sender is the broadcast's
+/// reads closed once `unsubscribe` returns, though the handle has seen the list that held it.
 #[cfg(not(loom))]
 #[test]
 fn an_idle_handle_keeps_no_subscribers_sender() {
@@ -2087,8 +2066,7 @@ fn an_idle_handle_keeps_no_subscribers_sender() {
   );
 }
 
-/// A clone of a handle begins with what its source saw. A handle sends, and is cloned. The clone,
-/// which has sent nothing, sends beside a held lock, and lands in both subscribers.
+/// A clone of a handle begins with what its source saw: its first send lands beside a held lock.
 #[cfg(not(loom))]
 #[cfg_attr(miri, ignore = "real threads and a timeout")]
 #[test]
@@ -2108,13 +2086,11 @@ fn a_clone_of_a_handle_begins_with_what_its_source_saw() {
   }
 }
 
-/// None of the caller's code runs under the fan-out's lock, or under the own lock of a handle. An
-/// item's `Clone` and `Drop`, a waker's `wake`, `clone` and `drop`, and a policy's `stamp` each
-/// write down whether both locks are free when they run. They run over: a reserve that waits; a
-/// `subscribe` and an `unsubscribe` with a send waiting; a departure at a reserve, and one at a
-/// commit; and an `unsubscribe` that drops a channel's last sender, whose close wakes a receive.
-/// Every one of them found the fan-out's lock free, and the own lock of the handle that every send
-/// went through.
+/// None of the caller's code runs under the fan-out's lock, or under the handle's own. An item's
+/// `Clone` and `Drop`, a waker's `wake`, `clone` and `drop`, and a policy's `stamp` each write down
+/// whether both locks are free. They run over: a reserve that waits; a `subscribe` and an
+/// `unsubscribe` with a send waiting; a departure at a reserve, and one at a commit; and an
+/// `unsubscribe` that drops a channel's last sender, whose close wakes a receive.
 #[test]
 fn none_of_the_callers_code_runs_under_the_lock() {
   let seen = Seen::default();
@@ -2459,11 +2435,8 @@ fn the_handles_cross_threads_where_a_sender_does() {
   shows::<Reserve>();
 }
 
-/// A `Broadcast` crosses `catch_unwind` under either lock, as it did when std's lock was its only
-/// one. A law of the compiler's: for every item, lane vocabulary and policy, a function generic
-/// over them, with the struct's bounds and no other, asks for both traits of the broadcast, and it
-/// compiles. And the caller's own line: a `try_send` inside `catch_unwind`, on a broadcast with no
-/// subscriber, answers that error.
+/// A `Broadcast` crosses `catch_unwind` under either lock, for every item, lane vocabulary and
+/// policy, with the struct's bounds and no other.
 #[test]
 fn a_broadcast_crosses_an_unwind_under_either_lock() {
   fn both<X: core::panic::UnwindSafe + core::panic::RefUnwindSafe>() {}
@@ -2478,15 +2451,16 @@ fn a_broadcast_crosses_an_unwind_under_either_lock() {
 
 /// The fan-out's files reach a channel only through the channel's doors that answer their wakers,
 /// and give back through one `Drop`, the record's. Read from the text of `shared.rs` and of the
-/// hold's module: neither names the values whose drop runs a waker inside a give-back or a leave,
-/// a channel's permit, an owned wait, a unit; neither calls the channel's commit nor the free
-/// `wake`. Each has the `Drop`s it names and no other: in `shared.rs` the record's, which is the
-/// fan-out's one give-back, and a commit's guard's, which wakes and gives nothing back; in the
-/// hold's module the hold's, which gives nothing back either. So no `Drop` but the record's names
-/// a door of a channel that gives a unit back. Each reaches a subscriber's sender only for its
-/// channel's shared state, or to ask whether two senders are of one channel: a sender's own doors
-/// make those same values, which a call need not name. And the hold's module and the cells' module
-/// have no child, which would read all that each keeps private.
+/// hold's module:
+///
+/// - neither names a value whose drop runs a waker inside a give-back or a leave (a channel's
+///   permit, an owned wait, a unit), nor calls the channel's commit or the free `wake`;
+/// - each has the `Drop`s listed here and no other, and none but the record's names a door that
+///   gives a unit back;
+/// - each reaches a subscriber's sender only for its channel's shared state, or for `same_channel`:
+///   a sender's own doors make those same values;
+/// - the hold's module and the cells' module have no child, which could read what each keeps
+///   private.
 #[test]
 fn the_fan_out_reaches_a_channel_through_its_doors_alone() {
   for (file, source, drops) in [
@@ -2526,7 +2500,6 @@ fn the_fan_out_reaches_a_channel_through_its_doors_alone() {
         );
       }
     }
-    // Each `Drop` of the file, by its type's name, with the text of its impl.
     let impls: Vec<(&str, &str)> = source
       .split("Drop for ")
       .skip(1)
@@ -2551,7 +2524,7 @@ fn the_fan_out_reaches_a_channel_through_its_doors_alone() {
         );
       }
     }
-    // Read with the white space taken out, so that a call broken over lines is read as one.
+    // Without white space, so that a call broken over lines is read as one.
     let dense: String = source.split_whitespace().collect();
     for after in dense.split(".sender.").skip(1) {
       let door: String = after.chars().take(24).collect();

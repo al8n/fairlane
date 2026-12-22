@@ -1,11 +1,11 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 12b1af7..48d8d03 100644
+index bf68f4f..457650b 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1521,10 +1521,14 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
-     // of the item's `Clone` or a policy's `stamp`, the record goes first: every unit goes back,
-     // and the reserves they are granted to are woken. Then the copies made so far are dropped,
-     // and the item after them.
+@@ -1839,10 +1839,14 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+     // prepare unwinds, out of the item's `Clone` or a policy's `stamp`, the record goes first:
+     // every unit goes back, and the reserves they are granted to are woken. Then the copies made so
+     // far are dropped, and the item after them.
 -    let mut slots: Slots<T, Y::Stamp> = Slots::for_commit(entries(&self.snapshot).len(), || {
 +    let mut record = self;
 +    let present = record.shared.hold().list().clone();
@@ -17,5 +17,5 @@ index 12b1af7..48d8d03 100644
      });
 -    let record = self;
      record.prepare(&item, &mut slots);
-     // The prepare is over: from here to the last push, nothing of the caller's runs.
+     // From here to the last push, nothing of the caller's runs.
      slots.hold(item);

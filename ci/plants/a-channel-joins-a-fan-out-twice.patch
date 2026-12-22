@@ -1,10 +1,10 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 066210c..f67d24b 100644
+index bf68f4f..ddfa91f 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -467,11 +467,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
-     // the hold ends before anything it hands back is let go or raised: a refused sender may be its
-     // channel's last, whose drop closes the channel and runs that close's wakers.
+@@ -670,11 +670,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+     // raised: a refused sender may be its channel's last, whose drop closes the channel and runs
+     // that close's wakers.
      let mut hold = shared.hold();
 -    let present = hold
 -      .list()
@@ -13,5 +13,5 @@ index 066210c..f67d24b 100644
 -      .map(|entry| entry.id);
 +    let present: Option<SubscriberId> = None;
      let joined = match present {
-       // A refusal changes nothing. The sender is handed back once the lock is let go.
        Some(id) => Err(Err(AlreadySubscribed::new(id, sender))),
+       // No room for its departure, and nothing changed: the sender and the panic wait for the lock

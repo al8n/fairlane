@@ -62,17 +62,12 @@ pub(crate) fn arc_slice<T>(items: Vec<T>) -> Arc<[T]> {
 /// loom's `Arc` has no `Weak`. This stand-in, for that build alone, holds a strong `Arc` and
 /// always upgrades.
 ///
-/// - **A weak sender's** loses nothing a model checks: std's `upgrade` fails only once the shared
-///   state is dropped, so only once every handle is gone, the last sender among them. By then the
-///   sender count, fairlane's own atomic, which loom models, reads zero, and the upgrade that
-///   follows answers `None` all the same.
-/// - **A broadcast handle's** keeps alive the list it last saw, until the handle sees another or is
-///   dropped. So a model's handle can hold a list that a change replaced, and the interleavings
-///   of a stale list against a change are explored. The pointer that a swap takes out can then be
-///   the last holder of a list, and its drop can drop a subscriber's sender, close that channel,
-///   and run its wakers: the handle drops it after its lock on every build.
-///
-/// It takes an unsized target, for a list is a slice.
+/// - **A weak sender's** loses nothing a model checks: std's `upgrade` fails only once every handle
+///   is gone, the last sender among them. By then the sender count, which loom models, reads zero,
+///   and the upgrade answers `None` all the same.
+/// - **A broadcast handle's** keeps alive the list it last saw. So a model explores a stale list
+///   against a change, and the pointer that a swap takes out can be the last holder of a list: its
+///   drop can then drop a subscriber's sender, close that channel, and run its wakers.
 #[cfg(loom)]
 mod weak {
   use loom::sync::Arc;

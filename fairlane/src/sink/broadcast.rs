@@ -46,8 +46,8 @@ impl<T, L: Lane, Y: Policy<L>> Target for Broadcast<T, L, Y> {
     OwnedReserve::new(self, index, lane)
   }
 
-  /// The wait begins through this handle, the broadcast the sink holds: with the list it last saw,
-  /// where that is still the present set, and so with no lock of the fan-out's.
+  /// The wait begins with the list this handle last saw, and so with no lock of the fan-out's where
+  /// that is still the present set.
   #[inline]
   fn poll(
     &self,
@@ -164,10 +164,9 @@ impl<T> core::error::Error for SinkError<T> {}
 ///
 /// `poll_ready` waits for one unit of room in the sink's lane of every subscriber, and holds it; a
 /// second `poll_ready` takes no more. `start_send` commits through the room held, as
-/// [`Permit::send`] does: it never waits for room, and the item, copied for every subscriber the
-/// room is held in that has not left but the last of them, is in each of them that has not left
-/// when it returns, or comes back in the error. A subscriber that joined after the room was
-/// granted does not receive it.
+/// [`Permit::send`] does: it never waits for room, and when it returns the item is in each
+/// subscriber that has not left, or comes back in the error. A subscriber that joined after the
+/// room was granted does not receive it.
 /// Nothing is buffered, so dropping the sink loses no item, and `poll_flush` is always ready.
 /// `start_send` with no room held is refused by name, [`SinkError::NotReady`].
 ///
