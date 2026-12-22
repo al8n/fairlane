@@ -27,6 +27,9 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   lane closed, `take_departed`'s `None`, a `WeakSender::upgrade` that answers `None`, and
   `sender_count`, `receiver_count` and `subscriber_count`. On a machine with a weak memory order,
   such as Arm, 0.1 could give any of them out of that order.
+- A broadcast's commit makes a copy of its item, and reads a `stamp`, only for the subscribers
+  that have not left by the time it begins, where 0.1 copied the item for every subscriber but the
+  last, and read every subscriber's stamp.
 
 ## 0.1.1 (2026-12-04)
 

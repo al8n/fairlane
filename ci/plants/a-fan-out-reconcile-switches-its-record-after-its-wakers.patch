@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..b37a400 100644
+index ae7646d..1bdc50d 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1002,11 +1002,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1400,11 +1400,6 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
        }
      }
  
@@ -14,7 +14,7 @@ index 73e0a02..b37a400 100644
      // The wakers: what the mark left owed to the sends that wait, first; then the reserves the
      // units were granted to; then the wakers the send lets go of, dropped.
      let mut wakes = Wakes::new();
-@@ -1018,9 +1013,12 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1416,9 +1411,12 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      wakes.discard(stored);
      // The old snapshot, and the list the mark replaced: either may drop the fan-out's sender of
      // a channel that has left, and so close that channel.
@@ -27,4 +27,4 @@ index 73e0a02..b37a400 100644
 +    drop(old);
    }
  
-   /// A commit's first step, where the caller's code runs: a copy of the item for every subscriber
+   /// A commit's first step, where the caller's code runs. Every subscriber's mark is read first,

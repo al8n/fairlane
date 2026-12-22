@@ -282,9 +282,11 @@ and a `try_` form that never waits for room. Its forms with a limit keep the rul
 a limit". A permit holds room in one lane of each subscriber it was granted in, and its `send` and
 `route` commit to each of those that has not left. It keeps the subscribers as they were when it
 was granted: a subscriber that joins later is not among them. Only the doors that commit ask
-`T: Clone`: each subscriber but the last takes a copy, and the last the original. The doors'
-errors, in `fairlane::broadcast`, are the channel's, with `NoSubscribers` in the place of
-`Closed`: a broadcast with no subscriber takes items again after a `subscribe`.
+`T: Clone`: each subscriber that has not left but the last of them takes a copy, and that last one
+the original. A subscriber that has left by the time the commit begins takes no copy, and its
+policy is asked for no `stamp`. The doors' errors, in `fairlane::broadcast`, are the channel's,
+with `NoSubscribers` in the place of `Closed`: a broadcast with no subscriber takes items again
+after a `subscribe`.
 
 A send takes its subscribers one after another, in one order that every broadcast shares, and
 keeps what it has taken while it waits for the next. So two broadcasts that share subscribers never

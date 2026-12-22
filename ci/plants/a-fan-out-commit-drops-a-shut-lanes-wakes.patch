@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 73e0a02..bb51c8c 100644
+index ae7646d..88fd381 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1114,7 +1114,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1533,7 +1533,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
      staged.wake_into(&mut wakes);
      for (entry, slot) in paired(entries(&self.snapshot), &mut slots) {
        if let Some(shut) = slot.shut.take() {
@@ -10,4 +10,4 @@ index 73e0a02..bb51c8c 100644
 +        drop(shut);
        }
      }
-     // Where no push landed, every copy is still in its slot, and the last subscriber's is the
+     // Where no push landed, the original is still the commit's: in the slot of the last

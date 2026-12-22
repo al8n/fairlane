@@ -160,8 +160,9 @@ impl<T> core::error::Error for SinkError<T> {}
 /// `poll_ready` waits for one unit of room in the sink's lane of every subscriber, and holds it; a
 /// second `poll_ready` takes no more. `start_send` commits through the room held, as
 /// [`Permit::send`] does: it never waits for room, and the item, copied for every subscriber the
-/// room is held in but the last, is in each of them that has not left when it returns, or comes
-/// back in the error. A subscriber that joined after the room was granted does not receive it.
+/// room is held in that has not left but the last of them, is in each of them that has not left
+/// when it returns, or comes back in the error. A subscriber that joined after the room was
+/// granted does not receive it.
 /// Nothing is buffered, so dropping the sink loses no item, and `poll_flush` is always ready.
 /// `start_send` with no room held is refused by name, [`SinkError::NotReady`].
 ///
@@ -318,7 +319,7 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for RoutedSink<T, L, Y> {
 }
 
 /// A broadcast's sinks: each owns a handle on the broadcast, and commits through permits, which
-/// copy the item for every subscriber but the last.
+/// copy the item for every subscriber that has not left but the last of them.
 impl<T: Clone, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// This broadcast as a [`Sink`] of items for `lane`: a [`LaneSink`], whose `poll_ready` reserves
   /// one unit of room in the lane of every subscriber, and whose `start_send` commits through it.
