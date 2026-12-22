@@ -53,9 +53,10 @@ pub(crate) trait Target {
   fn handle(&self) -> Self::Handle;
   /// A wait for room in the lane at `index`, holding `handle`. It joins no line until it is polled.
   fn wait(&self, handle: Self::Handle, index: usize, lane: Self::Lane) -> Self::Wait;
-  /// Polls a wait: the room once it is granted, which takes the wait's handle, or the target's
-  /// refusal.
-  fn poll(wait: &mut Self::Wait, cx: &mut Context<'_>) -> Poll<Result<Self::Unit, Refused>>;
+  /// Polls a wait, made of this target: the room once it is granted, which takes the wait's handle,
+  /// or the target's refusal. A broadcast's wait begins with the list this handle last saw, and
+  /// tells it the set it takes; a sender's reads nothing of `self`.
+  fn poll(&self, wait: &mut Self::Wait, cx: &mut Context<'_>) -> Poll<Result<Self::Unit, Refused>>;
   /// Room now, holding `handle`; or why not, with `handle` back. It joins no line: a routed sink's
   /// `start_send`, which cannot wait, takes room so. A take that walks several queues, and finds a
   /// later one full, gives back what it took in the earlier ones, as a failed try does.
@@ -142,6 +143,7 @@ impl<T, L: Lane, Y: Policy<L>> Target for Sender<T, L, Y> {
 
   #[inline]
   fn poll(
+    &self,
     wait: &mut OwnedWait<T, L, Y>,
     cx: &mut Context<'_>,
   ) -> Poll<Result<Unit<T, L, Y>, Refused>> {
@@ -313,7 +315,7 @@ impl<G: Target> LaneCore<G> {
         }
       }
     };
-    match G::poll(&mut wait, cx) {
+    match target.poll(&mut wait, cx) {
       Poll::Pending => {
         self.held = Held::Waiting(wait);
         Poll::Pending
@@ -437,7 +439,7 @@ where
         target.wait(handle, held.index, held.lane)
       }
     };
-    let verdict = match G::poll(&mut wait, cx) {
+    let verdict = match target.poll(&mut wait, cx) {
       Poll::Pending => {
         self.wait = Some(wait);
         return Poll::Pending;

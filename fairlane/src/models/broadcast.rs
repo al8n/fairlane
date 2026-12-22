@@ -29,6 +29,7 @@ use crate::{
   broadcast::{
     NoSubscribers, Permit, ReserveTimeoutError, SubscriberId, TryReserveError, shared::OwnedReserve,
   },
+  testing::poll_with,
 };
 
 /// A reserve that its actor can hand back to the main thread: the form that borrows nothing.
@@ -89,6 +90,29 @@ fn flag_and_waker() -> (std::sync::Arc<Flag>, Waker) {
   let flag = std::sync::Arc::new(Flag(AtomicBool::new(false)));
   let waker = Waker::from(flag.clone());
   (flag, waker)
+}
+
+/// A waker that reads, each time it is woken, whether a handle's own lock is free: whether the
+/// wake came from under that lock.
+struct ReadsHandle {
+  handle: std::sync::Arc<Broadcast<u8>>,
+  /// Whether it was woken.
+  woken: AtomicBool,
+  /// Whether a wake found the handle's lock held.
+  held: AtomicBool,
+}
+
+impl std::task::Wake for ReadsHandle {
+  fn wake(self: std::sync::Arc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &std::sync::Arc<Self>) {
+    if !self.handle.handle_is_free() {
+      self.held.store(true, SeqCst);
+    }
+    self.woken.store(true, SeqCst);
+  }
 }
 
 /// Polls `reserve` once with `waker`.
@@ -561,6 +585,95 @@ fn mf9_a_subscriber_that_dies_never_holds_a_send_that_blocks() {
       "a send that ended kept its place in the list of waiting sends"
     );
     drop(dead_tx);
+  });
+}
+
+/// A send through a handle whose list is stale. A at the first place and X at the second, each of
+/// capacity 1, and the broadcast's sender is X's only one. `g` and `h` are clones of the handle,
+/// made before any send, `h` behind an `Arc`: each sends one item, which the main thread takes out
+/// of A and of X, so both have seen the list of two. S sends 7 through `g`, which goes with its
+/// answer; R unsubscribes X. Once both are joined, a receive of X waits, under a waker that reads
+/// whether `h`'s own lock is free when it is woken, and `h` sends 8.
+///
+/// S's send pins the list of two, and walks on it only where the version is its address; every
+/// later check is as for a send that began under the lock, so X's unit is its item's room or is
+/// back. `h`'s send begins after the `unsubscribe` has returned: the list `h` saw is not the
+/// version's, so the send takes the present set under the lock, and 8 never reaches X. Under loom
+/// a handle's pointer keeps its list alive, and by then nothing else holds the list of two: R's
+/// change let go of it after its wakes, and S's record and `g` are gone. So the pointer that `h`'s
+/// swap replaces is that list's last holder. Its drop, made after `h`'s lock is let go, drops the
+/// broadcast's sender of X, which closes X and wakes the receive with the lock free.
+#[test]
+fn mf10_a_send_through_a_handle_whose_list_is_stale() {
+  model_with_branches(20_000, || {
+    let (broadcast, [a, x]) = fanout::<2>();
+    let Sub {
+      id: x_id,
+      tx: x_tx,
+      rx: x_rx,
+    } = x;
+    drop(x_tx);
+    let g = broadcast.clone();
+    let h = std::sync::Arc::new(broadcast.clone());
+    for (handle, item) in [(&g, 1), (&*h, 2)] {
+      assert!(handle.try_send(Single, item).is_ok());
+      assert_eq!((take(&a.rx), take(&x_rx)), (Some(item), Some(item)));
+    }
+
+    // `g` is dropped with the answer.
+    let sender = thread::spawn(move || g.try_send(Single, 7).is_ok());
+    let leaver = {
+      let broadcast = broadcast.clone();
+      thread::spawn(move || broadcast.unsubscribe(x_id))
+    };
+    let sent = sender.join().unwrap();
+    let left = leaver.join().unwrap();
+
+    assert!(sent, "the subscriber that stayed took the item");
+    assert!(left, "the subscriber was there to take out");
+    assert_eq!(take(&a.rx), Some(7));
+    assert!(
+      matches!(take(&x_rx), Some(7) | None),
+      "the subscriber that left holds the item, or nothing"
+    );
+    let reads = std::sync::Arc::new(ReadsHandle {
+      handle: h.clone(),
+      woken: AtomicBool::new(false),
+      held: AtomicBool::new(false),
+    });
+    let waker = Waker::from(reads.clone());
+    let mut receive = x_rx.recv();
+    assert!(
+      poll_with(&mut receive, &waker).is_pending(),
+      "the channel that left is open while a handle still holds the list of two"
+    );
+    assert!(h.try_send(Single, 8).is_ok());
+    assert_eq!(take(&a.rx), Some(8));
+    let received = poll_with(&mut receive, &waker);
+    assert!(
+      !matches!(received, Poll::Ready(Ok(_))),
+      "an item reached a subscriber after its unsubscribe had returned"
+    );
+    assert!(
+      matches!(received, Poll::Ready(Err(_))),
+      "a handle kept the sender of a subscriber that had left"
+    );
+    assert!(
+      reads.woken.load(SeqCst) && !reads.held.load(SeqCst),
+      "a subscriber's sender was let go under a handle's lock"
+    );
+    drop(receive);
+    assert_eq!(
+      x_rx.snapshot().reserved(Single),
+      0,
+      "a unit of the channel that left is held"
+    );
+    assert_eq!(broadcast.subscriber_count(), 1);
+    assert_eq!(
+      broadcast.take_departed(),
+      None,
+      "an `unsubscribe` is no departure"
+    );
   });
 }
 

@@ -1,17 +1,17 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 2108e3b..003abdb 100644
+index e34be5e..7c74428 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1135,7 +1135,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1127,7 +1127,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
            }
          }
          // The channel's own door answered it: the subscriber leaves, and the send goes on.
--        Found::Closed => self.reconcile(true),
+-        Found::Closed => self.reconcile(true, handle),
 +        Found::Closed => return Poll::Ready(Err(NoSubscribers::new())),
          Found::Waiting => {
            if self.listen(cx.waker()) {
              return Poll::Pending;
-@@ -1177,7 +1177,7 @@ impl<T, L: Lane, Y: Policy<L>> Record<T, L, Y> {
+@@ -1188,7 +1188,7 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
              }
              continue 'walk;
            }

@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
-index 19b749d..e664e9c 100644
+index 8232713..5b76400 100644
 --- a/fairlane/src/broadcast/shared.rs
 +++ b/fairlane/src/broadcast/shared.rs
-@@ -1272,11 +1272,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+@@ -1414,11 +1414,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
        }
      }
  
@@ -14,12 +14,17 @@ index 19b749d..e664e9c 100644
      // The wakers: what the mark left owed to the sends that wait, first; then the reserves the
      // units were granted to; then the wakers the send lets go of, dropped.
      let mut wakes = Wakes::new();
-@@ -1288,9 +1283,12 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+@@ -1430,7 +1425,6 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
      wakes.discard(stored);
      // The old snapshot, and the list the mark replaced: either may drop the fan-out's sender of
      // a channel that has left, and so close that channel.
 -    drop(old);
      drop(replaced);
+     // The send tells its handle the set it took, with no lock of the fan-out's held: the next send
+     // through that handle begins with this list. The pointer the handle replaces is let go after
+@@ -1439,6 +1433,10 @@ impl<T, L: Lane, Y: Policy<L>, H: Deref<Target = Shared<T, L, Y>>> Record<T, L,
+       handle.saw(list);
+     }
      wakes.finish();
 +    let old = self.snapshot.replace(present);
 +    self.from = 0;

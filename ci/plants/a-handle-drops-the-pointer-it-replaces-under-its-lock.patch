@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+index e34be5e..d30c2e2 100644
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -468,8 +468,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
+   fn saw(&self, list: &List<T, L, Y>) {
+     let fresh = sync::downgrade(list);
+     counters::hit(Event::HandleLock);
+-    let replaced = lock(&self.seen).replace(fresh);
+-    drop(replaced);
++    *lock(&self.seen) = Some(fresh);
+   }
+ 
+   /// Takes `sender` as a subscriber: where tokio's `subscribe` makes a receiver, this one takes a

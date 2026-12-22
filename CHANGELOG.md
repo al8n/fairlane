@@ -34,6 +34,12 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - A broadcast's blocking doors, its doors with a limit and its timed doors keep the room their
   first walk took where a subscriber has none, and wait there, as `reserve` does. 0.1 tried once,
   gave that room back, and took it again in its wait.
+- A send through a broadcast begins with the set of subscribers its handle last saw, and takes the
+  broadcast's lock only where the set has changed since, where 0.1 took it at every send. Each
+  handle has a small lock of its own for that: producers that share one handle by reference meet
+  there, so each should keep a clone. A send that is just beginning can hold, for an instant, a
+  set that an `unsubscribe` or a departure has replaced: it takes no room in the subscriber that
+  left, and delivers nothing to it.
 
 ## 0.1.1 (2026-12-04)
 
