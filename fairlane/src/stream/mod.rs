@@ -12,7 +12,6 @@ use futures_core::{FusedStream, Stream};
 use crate::{
   lane::{Lane, Single},
   policy::{DefaultPolicy, Policy},
-  quota::Quota,
   receiver::{Arrival, Received, Receiver},
 };
 
@@ -56,8 +55,6 @@ use crate::{
 /// `poll_next`, and the item is dropped with it.
 pub struct RecvStream<T, L: Lane = Single, Y: Policy<L> = DefaultPolicy<L>> {
   receiver: Receiver<T, L, Y>,
-  /// One item at a time, of any lane.
-  quota: Quota<L>,
   /// The receive's wait: its place in the line of each lane while it is pending.
   wait: Arrival<L>,
   /// Set once every lane is closed and empty, which is final: every poll after answers `None`.
@@ -69,7 +66,6 @@ impl<T, L: Lane, Y: Policy<L>> RecvStream<T, L, Y> {
   pub(crate) fn new(receiver: Receiver<T, L, Y>) -> Self {
     Self {
       receiver,
-      quota: Quota::up_to(1),
       wait: Arrival::new(),
       ended: false,
     }
@@ -94,7 +90,7 @@ impl<T, L: Lane, Y: Policy<L>> Stream for RecvStream<T, L, Y> {
     if this.ended {
       return Poll::Ready(None);
     }
-    match this.wait.poll_one(this.receiver.shared(), &this.quota, cx) {
+    match this.wait.poll_one(this.receiver.shared(), cx) {
       Poll::Pending => Poll::Pending,
       Poll::Ready(Ok(received)) => Poll::Ready(Some(received)),
       Poll::Ready(Err(_)) => {
