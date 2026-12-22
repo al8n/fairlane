@@ -19,7 +19,7 @@ use std::{
 
 use super::{
   NoSubscribers, SendError, SubscriberId, TryReserveError,
-  shared::{OwnedReserve, take_id},
+  shared::{OwnedReserve, kept, take_id},
 };
 use crate::{
   Broadcast, Closed, DefaultPolicy, Ended, LaneOptions, LaneView, Options, Policy, Receiver,
@@ -1435,6 +1435,90 @@ fn a_change_elsewhere_keeps_a_waiting_sends_place() {
     poll_with(&mut reserve, &waker),
     Poll::Ready(Ok(_))
   ));
+}
+
+/// An entry of the merge's law: a channel's address, and the identity of its entry. One address
+/// under two identities is a channel that left and subscribed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Listed {
+  address: usize,
+  identity: usize,
+}
+
+/// What a send keeps by the two scans that the merge replaced: the longest prefix of `present`
+/// whose every entry `mine` holds, by identity; and every entry of `mine` outside that prefix, in
+/// `mine`'s order, which goes back.
+fn scanned(mine: &[Listed], present: &[Listed]) -> (usize, Vec<Listed>) {
+  let keep = present
+    .iter()
+    .take_while(|entry| mine.iter().any(|held| held.identity == entry.identity))
+    .count();
+  let back = mine
+    .iter()
+    .filter(|held| {
+      !present
+        .iter()
+        .take(keep)
+        .any(|entry| entry.identity == held.identity)
+    })
+    .copied()
+    .collect();
+  (keep, back)
+}
+
+/// A send's reconcile keeps what the two scans it replaced keep, and gives back the same units in
+/// the same order. Over seeded pairs of lists in address order, with channels that left and joined
+/// again among them, and every prefix of the first list as what the send holds, the merge answers
+/// the scans' `keep` and their units given back. Some pairs hold one address under two
+/// identities, where the merge must compare entries by identity and not by address.
+#[test]
+fn the_merge_keeps_what_the_scan_keeps() {
+  let mut rng = crate::testing::Rng::new(0x5eed);
+  let pairs = if cfg!(miri) { 64 } else { 4_096 };
+  let mut twins = 0;
+  for _ in 0..pairs {
+    let (mut before, mut present) = (Vec::new(), Vec::new());
+    for address in 0..1 + rng.below(9) {
+      let held = !rng.one_in(3);
+      if held {
+        before.push(Listed {
+          address,
+          identity: 2 * address,
+        });
+      }
+      if !rng.one_in(3) {
+        // One time in four, a channel that the send held left and subscribed again.
+        let rejoined = held && rng.one_in(4);
+        twins += usize::from(rejoined);
+        let identity = if held && !rejoined {
+          2 * address
+        } else {
+          2 * address + 1
+        };
+        present.push(Listed { address, identity });
+      }
+    }
+    for holds in 0..=before.len() {
+      let mine = &before[..holds];
+      let mut back = Vec::new();
+      let keep = kept(
+        mine,
+        &present,
+        |entry| entry.address,
+        |one, other| one.identity == other.identity,
+        |entry| back.push(*entry),
+      );
+      assert_eq!(
+        (keep, back),
+        scanned(mine, &present),
+        "the merge and the scans disagree: the send holds {mine:?}, and the set is {present:?}"
+      );
+    }
+  }
+  assert!(
+    twins > 0,
+    "no pair held a channel that left and subscribed again"
+  );
 }
 
 thread_local! {
