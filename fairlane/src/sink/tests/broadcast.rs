@@ -1,7 +1,7 @@
 //! The laws of the sinks, again over a broadcast of two subscribers, beside the laws of the
 //! channel's sinks they twin, and named as those are where the words are the same. One unit is one
 //! unit in every subscriber. A broadcast refuses as `NoSubscribers`, which is not final, where a
-//! channel refuses as `Closed`; a broadcast's sink answers `Closed` only once `poll_close` has
+//! channel refuses as `Closed`; a broadcast's sink answers `SinkClosed` only once `poll_close` has
 //! closed it.
 
 use core::{cell::Cell, panic::AssertUnwindSafe, sync::atomic::Ordering::SeqCst, task::Poll};
@@ -334,8 +334,8 @@ fn poll_close_lets_go_of_the_sinks_handle_and_of_no_more() {
 /// once. With room, `start_send` has committed when it returns. Where the second subscriber's lane
 /// is full the message is held: `poll_ready` and `poll_flush` are pending until room comes, and a
 /// second `start_send` meanwhile answers `NotReady` with its message; the sink reserves in no other
-/// lane. A message held where every subscriber has since closed comes back in `NoSubscribers`,
-/// from the poll.
+/// lane. A message held where every subscriber has since closed comes back in `Held`, from the
+/// poll.
 #[test]
 fn a_routed_sink_routes() {
   let reads = Cell::new(0);
@@ -423,7 +423,7 @@ fn a_routed_sink_routes() {
   }
   assert!(matches!(
     flush(&mut sink, &waker),
-    Poll::Ready(Err(SinkError::NoSubscribers(Some(ref msg)))) if msg.serial == 6
+    Poll::Ready(Err(SinkError::Held(ref msg))) if msg.serial == 6
   ));
   assert_eq!(reads.get(), 3, "each message's lane was read once");
 }
@@ -510,7 +510,7 @@ fn a_sink_gives_its_unit_back_exactly_once() {
 /// subscriber, holding the first's unit, and is granted there, gives the first's unit back and
 /// passes the grant on to the reserve behind it, at the `poll_close`; a sink that holds a unit in
 /// each gives them back. Afterwards `get_ref` is `None`, `poll_ready` and `start_send` answer
-/// `Closed`, and `poll_flush` and `poll_close` are ready.
+/// `SinkClosed`, and `poll_flush` and `poll_close` are ready.
 #[test]
 fn poll_close_settles_what_the_sink_holds() {
   let (broadcast, subs) = two_of(|| bounded::<u32>(cap(1)).unwrap());
@@ -541,11 +541,11 @@ fn poll_close_settles_what_the_sink_holds() {
   assert!(sink.get_ref().is_none());
   assert!(matches!(
     ready(&mut sink, &waker),
-    Poll::Ready(Err(SinkError::Closed(None)))
+    Poll::Ready(Err(SinkError::SinkClosed(None)))
   ));
   assert!(matches!(
     send(&mut sink, 9),
-    Err(SinkError::Closed(Some(9)))
+    Err(SinkError::SinkClosed(Some(9)))
   ));
   assert!(matches!(flush(&mut sink, &waker), Poll::Ready(Ok(()))));
   assert!(matches!(close(&mut sink, &waker), Poll::Ready(Ok(()))));
@@ -687,4 +687,114 @@ fn a_sink_names_no_raw_door_of_the_channel() {
   ] {
     assert!(!source.contains(word), "`sink/broadcast.rs` names `{word}`");
   }
+}
+
+/// On a broadcast's routed sink, a held message refused because every subscriber left comes back
+/// from `poll_ready` as `Held`, a later message given to `start_send` comes back as
+/// `NoSubscribers(Some(second))`, subscribing again restores the sink (`Held` is not final), and
+/// `poll_close` leaves both `poll_ready` and `start_send` answering `SinkClosed`.
+#[test]
+fn a_held_message_comes_back_as_held_and_sink_closed_is_distinct() {
+  let reads = Cell::new(0);
+  let (broadcast, subs) = two_of(|| three::<Note<'_>>(1));
+  subs[1]
+    .tx
+    .try_send(Three::B, Note::new(Three::B, 1, &reads))
+    .unwrap();
+  let mut sink = broadcast.clone().into_routed_sink();
+  let (_, waker) = Probe::new();
+  assert!(send(&mut sink, Note::new(Three::B, 2, &reads)).is_ok());
+  for sub in &subs {
+    assert!(sub.rx.close());
+  }
+  assert!(matches!(
+    ready(&mut sink, &waker),
+    Poll::Ready(Err(SinkError::Held(ref msg))) if msg.serial == 2
+  ));
+  assert!(matches!(
+    send(&mut sink, Note::new(Three::B, 3, &reads)),
+    Err(SinkError::NoSubscribers(Some(ref msg))) if msg.serial == 3
+  ));
+  let (tx, rx) = three::<Note<'_>>(1);
+  broadcast.subscribe(tx).unwrap();
+  assert!(matches!(ready(&mut sink, &waker), Poll::Ready(Ok(()))));
+  assert!(send(&mut sink, Note::new(Three::A, 4, &reads)).is_ok());
+  assert_eq!(
+    rx.try_recv()
+      .unwrap()
+      .map(|received| received.item().serial),
+    Some(4),
+    "`Held` is not final: subscribing again restores the routed sink"
+  );
+  assert!(matches!(close(&mut sink, &waker), Poll::Ready(Ok(()))));
+  assert!(matches!(
+    ready(&mut sink, &waker),
+    Poll::Ready(Err(SinkError::SinkClosed(None)))
+  ));
+  assert!(matches!(
+    send(&mut sink, Note::new(Three::A, 5, &reads)),
+    Err(SinkError::SinkClosed(Some(ref msg))) if msg.serial == 5
+  ));
+
+  assert_eq!(SinkError::NoSubscribers(Some(1_u32)).into_inner(), Some(1));
+  assert_eq!(SinkError::<u32>::NoSubscribers(None).into_inner(), None);
+  assert_eq!(SinkError::SinkClosed(Some(2_u32)).into_inner(), Some(2));
+  assert_eq!(SinkError::<u32>::SinkClosed(None).into_inner(), None);
+  assert_eq!(SinkError::Held(3_u32).into_inner(), Some(3));
+  assert_eq!(SinkError::NotReady(4_u32).into_inner(), Some(4));
+  assert_eq!(
+    format!("{}", SinkError::<u32>::SinkClosed(None)),
+    "the sink was closed"
+  );
+  assert_eq!(
+    format!("{}", SinkError::Held(1_u32)),
+    "the message the sink held was refused"
+  );
+  assert_eq!(
+    format!("{:?}", SinkError::SinkClosed(Some(1_u32))),
+    "SinkClosed(Some(..))"
+  );
+  assert_eq!(
+    format!("{:?}", SinkError::<u32>::SinkClosed(None)),
+    "SinkClosed(None)"
+  );
+  assert_eq!(format!("{:?}", SinkError::Held(1_u32)), "Held(..)");
+}
+
+/// A `poll_close` that answers `Held` closes the sink all the same. A routed sink holds a message,
+/// and every subscriber leaves: `poll_close` hands the message back in `Held`, and lets go of the
+/// broadcast. Afterwards `poll_ready` and `start_send` answer `SinkClosed`, after a `subscribe`
+/// too.
+#[test]
+fn a_poll_close_that_answers_held_closes_the_sink() {
+  let reads = Cell::new(0);
+  let (broadcast, subs) = two_of(|| three::<Note<'_>>(1));
+  subs[1]
+    .tx
+    .try_send(Three::B, Note::new(Three::B, 1, &reads))
+    .unwrap();
+  let mut sink = broadcast.clone().into_routed_sink();
+  let (_, waker) = Probe::new();
+  assert!(
+    send(&mut sink, Note::new(Three::B, 2, &reads)).is_ok(),
+    "the message is held"
+  );
+  for sub in &subs {
+    assert!(sub.rx.close());
+  }
+  assert!(matches!(
+    close(&mut sink, &waker),
+    Poll::Ready(Err(SinkError::Held(ref msg))) if msg.serial == 2
+  ));
+  assert!(sink.get_ref().is_none(), "the sink let its handle go");
+  let (tx, _rx) = three::<Note<'_>>(1);
+  broadcast.subscribe(tx).unwrap();
+  assert!(matches!(
+    ready(&mut sink, &waker),
+    Poll::Ready(Err(SinkError::SinkClosed(None)))
+  ));
+  assert!(matches!(
+    send(&mut sink, Note::new(Three::A, 3, &reads)),
+    Err(SinkError::SinkClosed(Some(ref msg))) if msg.serial == 3
+  ));
 }

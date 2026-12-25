@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/sink/mod.rs b/fairlane/src/sink/mod.rs
+index 873385c..11b3715 100644
+--- a/fairlane/src/sink/mod.rs
++++ b/fairlane/src/sink/mod.rs
+@@ -475,7 +475,7 @@ where
+       Ok(unit) => commit::<G>(&mut self.spare, unit, item),
+       Err(Refused) => Err(item),
+     };
+-    Poll::Ready(outcome.map_err(G::held))
++    Poll::Ready(outcome.map_err(|item| G::refused(Some(item))))
+   }
+ 
+   fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), G::Error>> {

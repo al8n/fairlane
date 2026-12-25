@@ -377,10 +377,9 @@ lane's room, which other senders of the lane find taken until the sink sends thr
 dropped, or lets it go at `poll_close`. A close of the lane also settles a grant the sink's wait has
 not collected. A routed sink reserves in no other lane, so it holds back no sender of another lane.
 An item given to a sink's `send` or `feed` future is that future's until `start_send` takes it, and
-a future dropped before then drops it. Once a routed sink holds the message, a dropped `send`
-future leaves it in the sink, and a later flush delivers it, or hands it back: a channel's routed
-sink in `Closed` where its lane has closed, and a broadcast's in `NoSubscribers` where no
-subscriber took it.
+a future that is dropped, or that answers an error, before then drops it. Once a routed sink holds
+the message, a dropped `send` future leaves it in the sink, and a later flush delivers it, or hands
+it back in `Held` where its lane has closed or no subscriber took it.
 
 **Cancel safety.** Every awaited door's documentation says what its future leaves behind when it is
 dropped while it waits, as the loser of a `select!` is: no unit and no notice is lost, and only a

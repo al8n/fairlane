@@ -286,3 +286,5 @@ each-reading-starts-its-clock.patch clock::tests::every_monotonic_counts_from_on
 a-recv-does-not-mark-itself-answered.patch channel::tests::answered::every_answered_future_panics_by_name_and_leaves_no_lock_held
 an-answered-until-answers-pending.patch channel::tests::answered::every_answered_future_panics_by_name_and_leaves_no_lock_held
 a-fused-future-never-terminates.patch channel::tests::answered::every_public_future_reports_is_terminated_and_works_in_a_select_loop
+a-routed-flush-names-held-as-refused.patch sink::tests::a_held_message_comes_back_as_held_and_sink_closed_is_distinct
+a-routed-flush-names-held-as-refused.patch sink::tests::broadcast::a_held_message_comes_back_as_held_and_sink_closed_is_distinct

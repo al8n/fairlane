@@ -245,8 +245,8 @@ fn poll_close_lets_go_of_the_sinks_sender_and_of_no_more() {
 /// A routed sink routes. Each message lands in its own lane, its lane read once. With room,
 /// `start_send` has committed when it returns. With the lane full the message is held: `poll_ready`
 /// and `poll_flush` are pending until room comes, and a second `start_send` meanwhile answers
-/// `NotReady` with its message; the sink reserves in no other lane. A close answers `Closed` with
-/// the held message, from the poll.
+/// `NotReady` with its message; the sink reserves in no other lane. A close answers `Held` with the
+/// held message, from the poll.
 #[test]
 fn a_routed_sink_routes() {
   let reads = Cell::new(0);
@@ -306,7 +306,7 @@ fn a_routed_sink_routes() {
   assert!(tx.close());
   assert!(matches!(
     flush(&mut sink, &waker),
-    Poll::Ready(Err(SinkError::Closed(Some(ref msg)))) if msg.serial == 6
+    Poll::Ready(Err(SinkError::Held(ref msg))) if msg.serial == 6
   ));
   assert_eq!(reads.get(), 3, "each message's lane was read once");
 }
@@ -371,8 +371,8 @@ fn a_sink_gives_its_unit_back_exactly_once() {
 
 /// `poll_close` settles what the sink holds, and `get_ref` says so. A sink granted in line
 /// passes the grant on to the reserve behind it at the `poll_close`; a sink that holds a unit
-/// gives it back. Afterwards `get_ref` is `None`, `poll_ready` and `start_send` answer `Closed`,
-/// and `poll_flush` and `poll_close` are ready.
+/// gives it back. Afterwards `get_ref` is `None`, `poll_ready` and `start_send` answer
+/// `SinkClosed`, and `poll_flush` and `poll_close` are ready.
 #[test]
 fn poll_close_settles_what_the_sink_holds() {
   let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
@@ -398,11 +398,11 @@ fn poll_close_settles_what_the_sink_holds() {
   assert!(sink.get_ref().is_none());
   assert!(matches!(
     ready(&mut sink, &waker),
-    Poll::Ready(Err(SinkError::Closed(None)))
+    Poll::Ready(Err(SinkError::SinkClosed(None)))
   ));
   assert!(matches!(
     send(&mut sink, 9),
-    Err(SinkError::Closed(Some(9)))
+    Err(SinkError::SinkClosed(Some(9)))
   ));
   assert!(matches!(flush(&mut sink, &waker), Poll::Ready(Ok(()))));
   assert!(matches!(close(&mut sink, &waker), Poll::Ready(Ok(()))));
@@ -550,4 +550,95 @@ fn a_lane_sink_moves_no_count_between_items() {
     count - 2,
     "`poll_close` kept a handle on the channel alive"
   );
+}
+
+/// A held message whose lane closes comes back from `poll_ready` as `Held`, never confused with a
+/// later message given to `start_send` (which comes back as `Closed(Some(second))`), and
+/// `poll_close` leaves both `poll_ready` and `start_send` answering `SinkClosed`.
+#[test]
+fn a_held_message_comes_back_as_held_and_sink_closed_is_distinct() {
+  let reads = Cell::new(0);
+  let (tx, _rx) = three::<Msg<'_>>(1);
+  tx.try_send(Three::B, Msg::new(Three::B, 1, &reads))
+    .unwrap();
+  let mut sink = tx.clone().into_routed_sink();
+  let (_, waker) = Probe::new();
+  assert!(send(&mut sink, Msg::new(Three::B, 2, &reads)).is_ok());
+  assert!(tx.close());
+  assert!(matches!(
+    ready(&mut sink, &waker),
+    Poll::Ready(Err(SinkError::Held(ref msg))) if msg.serial == 2
+  ));
+  assert!(matches!(
+    send(&mut sink, Msg::new(Three::B, 3, &reads)),
+    Err(SinkError::Closed(Some(ref msg))) if msg.serial == 3
+  ));
+  assert!(matches!(close(&mut sink, &waker), Poll::Ready(Ok(()))));
+  assert!(matches!(
+    ready(&mut sink, &waker),
+    Poll::Ready(Err(SinkError::SinkClosed(None)))
+  ));
+  assert!(matches!(
+    send(&mut sink, Msg::new(Three::A, 4, &reads)),
+    Err(SinkError::SinkClosed(Some(ref msg))) if msg.serial == 4
+  ));
+
+  assert_eq!(SinkError::Closed(Some(1_u32)).into_inner(), Some(1));
+  assert_eq!(SinkError::<u32>::Closed(None).into_inner(), None);
+  assert_eq!(SinkError::SinkClosed(Some(2_u32)).into_inner(), Some(2));
+  assert_eq!(SinkError::<u32>::SinkClosed(None).into_inner(), None);
+  assert_eq!(SinkError::Held(3_u32).into_inner(), Some(3));
+  assert_eq!(SinkError::NotReady(4_u32).into_inner(), Some(4));
+  assert_eq!(
+    format!("{}", SinkError::<u32>::Closed(None)),
+    "the lane is closed"
+  );
+  assert_eq!(
+    format!("{}", SinkError::<u32>::SinkClosed(None)),
+    "the sink was closed"
+  );
+  assert_eq!(
+    format!("{}", SinkError::Held(1_u32)),
+    "the message the sink held was refused"
+  );
+  assert_eq!(
+    format!("{:?}", SinkError::SinkClosed(Some(1_u32))),
+    "SinkClosed(Some(..))"
+  );
+  assert_eq!(
+    format!("{:?}", SinkError::<u32>::SinkClosed(None)),
+    "SinkClosed(None)"
+  );
+  assert_eq!(format!("{:?}", SinkError::Held(1_u32)), "Held(..)");
+}
+
+/// A `poll_close` that answers `Held` closes the sink all the same. A routed sink holds a message,
+/// and its lane closes: `poll_close` hands the message back in `Held`, and lets go of the sender.
+/// Afterwards `poll_ready` and `start_send` answer `SinkClosed`.
+#[test]
+fn a_poll_close_that_answers_held_closes_the_sink() {
+  let reads = Cell::new(0);
+  let (tx, _rx) = three::<Msg<'_>>(1);
+  tx.try_send(Three::B, Msg::new(Three::B, 1, &reads))
+    .unwrap();
+  let mut sink = tx.clone().into_routed_sink();
+  let (_, waker) = Probe::new();
+  assert!(
+    send(&mut sink, Msg::new(Three::B, 2, &reads)).is_ok(),
+    "the message is held"
+  );
+  assert!(tx.close());
+  assert!(matches!(
+    close(&mut sink, &waker),
+    Poll::Ready(Err(SinkError::Held(ref msg))) if msg.serial == 2
+  ));
+  assert!(sink.get_ref().is_none(), "the sink let its sender go");
+  assert!(matches!(
+    ready(&mut sink, &waker),
+    Poll::Ready(Err(SinkError::SinkClosed(None)))
+  ));
+  assert!(matches!(
+    send(&mut sink, Msg::new(Three::A, 3, &reads)),
+    Err(SinkError::SinkClosed(Some(ref msg))) if msg.serial == 3
+  ));
 }
