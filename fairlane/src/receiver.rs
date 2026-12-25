@@ -533,13 +533,13 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// one lane it is [`receive_one_lane`](Self::receive_one_lane). On two lanes or more it is the
   /// take of a quota of one item into a slot, under its guard ([`try_receive`](Self::try_receive)):
   /// that take asks the policy.
-  pub(crate) fn try_receive_one(&self) -> Result<Option<Received<T, L>>, Ended> {
-    let quota = Quota::up_to(1);
+  #[inline]
+  pub(crate) fn try_receive_one(&self, quota: &Quota<L>) -> Result<Option<Received<T, L>>, Ended> {
     if self.choice().is_none() {
-      return self.receive_one_lane(&quota);
+      return self.receive_one_lane(quota);
     }
     let mut slot = None;
-    match self.try_receive(&quota, &mut slot) {
+    match self.try_receive(quota, &mut slot) {
       Took::Items(_) => Ok(slot),
       Took::Nothing => Ok(None),
       Took::Ended => Err(Ended::new()),
@@ -581,6 +581,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// whose law fails, and nothing waits on that build's chain. A call added between the pop and
   /// the chain is read against this list. Code that can run the caller's, as a collector that makes
   /// room or a policy that chooses, needs the guard that every other take keeps.
+  #[inline]
   fn receive_one_lane(&self, quota: &Quota<L>) -> Result<Option<Received<T, L>>, Ended> {
     let state = self.lane_at(0);
     let Some(popped) = state.ring.pop() else {
@@ -1183,7 +1184,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   ///
   /// As [`recv`](Self::recv).
   pub fn try_recv(&self) -> Result<Option<Received<T, L>>, Ended> {
-    self.shared.try_receive_one()
+    self.shared.try_receive_one(&Quota::up_to(1))
   }
 
   /// [`recv`](Self::recv), parking this thread while it waits. It polls as soon as it is woken, so
@@ -1625,20 +1626,22 @@ impl<L: Lane> Arrival<L> {
   /// an item, or the lane ended, at once makes no guard and no `Wakes`. That door's own guard
   /// serves here: a receive in no line has no line to leave, and where the door's take unwinds
   /// after its item, the guard chains, and the grants are woken after it.
+  #[inline]
   pub(crate) fn poll_one<T, Y: Policy<L>>(
     &mut self,
     shared: &Shared<T, L, Y>,
     cx: &mut Context<'_>,
   ) -> Poll<Result<Received<T, L>, Ended>> {
+    let quota = Quota::up_to(1);
     if !self.asleep {
-      match shared.try_receive_one() {
+      match shared.try_receive_one(&quota) {
         Ok(Some(received)) => return Poll::Ready(Ok(received)),
         Err(ended) => return Poll::Ready(Err(ended)),
         Ok(None) => {}
       }
     }
     let mut slot = None;
-    match self.wait(shared, &Quota::up_to(1), cx, &mut slot) {
+    match self.wait(shared, &quota, cx, &mut slot) {
       Poll::Pending => Poll::Pending,
       Poll::Ready(Ok(_)) => match slot {
         Some(received) => Poll::Ready(Ok(received)),
@@ -1651,6 +1654,7 @@ impl<L: Lane> Arrival<L> {
   /// Polls a batch to its end, as [`poll_one`](Self::poll_one) polls a single receive: a receive
   /// in no line looks first through the door that never waits, under that door's own guard, and
   /// waits only where that finds nothing.
+  #[inline]
   pub(crate) fn poll<T, Y: Policy<L>>(
     &mut self,
     shared: &Shared<T, L, Y>,
