@@ -1,15 +1,15 @@
 diff --git a/fairlane/src/until.rs b/fairlane/src/until.rs
-index 281cefc..8abdea6 100644
+index 3a42264..30be9ab 100644
 --- a/fairlane/src/until.rs
 +++ b/fairlane/src/until.rs
-@@ -132,7 +132,10 @@ impl<S, W, F: Future + Unpin> Until<S, W, F> {
+@@ -146,7 +146,10 @@ impl<S, W, F: Future + Unpin> Until<S, W, F> {
          }
          polled
        }
--      Stage::Answered => Poll::Pending,
+-      Stage::Answered => polled_after_answer(name),
 +      Stage::Answered => {
 +        let _ = self.limit.poll_done(cx);
-+        Poll::Pending
++        polled_after_answer(name)
 +      }
      }
    }

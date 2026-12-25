@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/until.rs b/fairlane/src/until.rs
-index 281cefc..3981a39 100644
+index 3a42264..843896a 100644
 --- a/fairlane/src/until.rs
 +++ b/fairlane/src/until.rs
-@@ -104,6 +104,12 @@ impl<S, W, F> Until<S, W, F> {
+@@ -117,6 +117,12 @@ impl<S, W, F> Until<S, W, F> {
    }
  }
  
@@ -14,4 +14,4 @@ index 281cefc..3981a39 100644
 +
  impl<S, W, F: Future + Unpin> Until<S, W, F> {
    /// Polls the door. The order is this one's alone: a door with a limit looks at its wait before
-   /// its limit, and a door that has answered looks at neither.
+   /// its limit, and a door that has answered panics by `name`, looking at neither.

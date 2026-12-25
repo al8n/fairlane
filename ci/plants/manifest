@@ -283,3 +283,6 @@ the-view-tests-the-stamps-size.patch channel::tests::lanes::a_policy_that_needs_
 the-cut-pops-ahead.patch channel::tests::lanes::a_choice_that_reads_no_stamp_pops_nothing_ahead
 a-take-past-the-lookahead-is-not-counted.patch channel::tests::lanes::an_item_taken_past_the_lookahead_gives_its_room_back
 each-reading-starts-its-clock.patch clock::tests::every_monotonic_counts_from_one_start
+a-recv-does-not-mark-itself-answered.patch channel::tests::answered::every_answered_future_panics_by_name_and_leaves_no_lock_held
+an-answered-until-answers-pending.patch channel::tests::answered::every_answered_future_panics_by_name_and_leaves_no_lock_held
+a-fused-future-never-terminates.patch channel::tests::answered::every_public_future_reports_is_terminated_and_works_in_a_select_loop

@@ -739,11 +739,32 @@ fn a_dropped_door_leaves_its_line_awaited() {
   }
 }
 
+/// What a caught panic said.
+fn panic_text(payload: Box<dyn core::any::Any + Send>) -> String {
+  match payload.downcast::<String>() {
+    Ok(text) => *text,
+    Err(payload) => payload
+      .downcast::<&'static str>()
+      .map(|text| (*text).to_owned())
+      .unwrap_or_default(),
+  }
+}
+
+/// Asserts that polling an answered future panics with its door's name.
+fn assert_polled_after_answer<F: Future + Unpin>(future: &mut F, waker: &Waker, door: &str) {
+  let polled = catch_unwind(AssertUnwindSafe(|| poll_with(future, waker)));
+  assert_eq!(
+    polled.map(|_| ()).map_err(panic_text),
+    Err(format!("`{door}` was polled after it had answered")),
+    "polling `{door}` after it answered must panic by name"
+  );
+}
+
 /// One limit bounds two doors, and a door that has answered polls nothing. A pinned limit is
 /// given by `as_mut()` to a reserve, and then to a receive. The reserve ends by its wait, and the
-/// limit's looks stay as they were; polled once more, the reserve answers `Pending`, and the looks
+/// limit's looks stay as they were; polled once more, the reserve panics by name, and the looks
 /// still stay. The limit then comes, at the receive's first look, and the receive answers
-/// `Timeout`. A send, a receive and a batched receive that answered at once each answer `Pending`
+/// `Timeout`. A send, a receive and a batched receive that answered at once each panic by name
 /// when polled again, and none polls its limit.
 #[test]
 fn one_limit_bounds_two_doors_and_an_answered_door_polls_nothing() {
@@ -772,10 +793,7 @@ fn one_limit_bounds_two_doors_and_an_answered_door_polls_nothing() {
     1,
     "a door that its wait answers looks no more"
   );
-  assert!(
-    poll_with(&mut reserve, &waker).is_pending(),
-    "a door that has answered answers `Pending`"
-  );
+  assert_polled_after_answer(&mut reserve, &waker, "ReserveUntil");
   assert_eq!(tally.looks.get(), 1, "and polls no limit");
   drop(reserve);
 
@@ -787,33 +805,24 @@ fn one_limit_bounds_two_doors_and_an_answered_door_polls_nothing() {
   drop(recv);
   assert_eq!(tally.looks.get(), 2);
 
-  // The other three futures: each answers at once, and polled again answers `Pending`.
+  // The other three futures: each answers at once, and polled again panics by name.
   let still = Tally::default();
   let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
   let mut send = tx.send_until(Single, 1, Scripted::never(&still));
   assert!(matches!(poll_with(&mut send, &waker), Poll::Ready(Ok(()))));
-  assert!(
-    poll_with(&mut send, &waker).is_pending(),
-    "a send that has answered answers `Pending`"
-  );
+  assert_polled_after_answer(&mut send, &waker, "SendingUntil");
   drop(send);
   assert_eq!(still.looks.get(), 0, "and polls no limit");
   let mut recv = rx.recv_until(Scripted::never(&still));
   assert!(matches!(poll_with(&mut recv, &waker), Poll::Ready(Ok(_))));
-  assert!(
-    poll_with(&mut recv, &waker).is_pending(),
-    "a receive that has answered answers `Pending`"
-  );
+  assert_polled_after_answer(&mut recv, &waker, "RecvUntil");
   drop(recv);
   assert_eq!(still.looks.get(), 0, "and polls no limit");
   tx.try_send(Single, 2).unwrap();
   let mut into = Vec::new();
   let mut batch = rx.recv_many_until(&mut into, 4, Scripted::never(&still));
   assert!(matches!(poll_with(&mut batch, &waker), Poll::Ready(Ok(_))));
-  assert!(
-    poll_with(&mut batch, &waker).is_pending(),
-    "a batched receive that has answered answers `Pending`"
-  );
+  assert_polled_after_answer(&mut batch, &waker, "RecvManyUntil");
   drop(batch);
   assert_eq!(still.looks.get(), 0, "and polls no limit");
 }

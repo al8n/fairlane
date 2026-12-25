@@ -9,6 +9,9 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 
 ## Unreleased
 
+- A door's future panics by its name where it is polled after it has answered `Ready`, as an
+  `async fn` does, and implements `FusedFuture` behind `futures-core`. `RecvStream` still answers
+  `None` once ended, and a closed sink still answers its error.
 - A lane's life is 2^61 − 1 items, where 0.1 took 2^63 − 1: an item's ordinal stays below that
   number.
 - A lane's largest capacity is the smaller of 2^61 − 1 and `usize::MAX`, where 0.1 took

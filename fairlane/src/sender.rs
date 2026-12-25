@@ -22,7 +22,7 @@ use crate::{
   routed::Routed,
   snapshot::Snapshot,
   sync::{self, Arc, Weak},
-  until::{Door, Stage, Until},
+  until::{Door, Stage, Until, polled_after_answer},
   waiters::Key,
   wake::{Spare, Wakes},
 };
@@ -503,13 +503,15 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///
   /// # Panics
   ///
-  /// As [`send`](Self::send). A limit that panics unwinds out of the poll; the item stays in the
-  /// door's future, which leaves its line when it is dropped. So does a limit's output whose drop
-  /// panics, after the door has recorded that the limit completed: the limit is never polled again,
-  /// and the next poll answers as the wait, looked at first, answers: the item is committed where
-  /// the wait was granted, or comes back in `Closed` once the lane is closed. Where the wait has no
-  /// answer, the item comes back in `Timeout`. Where the door gives up and a waker that the wait's
-  /// drop runs panics, the panic unwinds out of the poll, and the item goes with it.
+  /// As [`send`](Self::send): a policy's `stamp` that panics in the first poll's try takes the
+  /// item with the unwind, and the door has answered. A limit that panics unwinds out of the poll;
+  /// the item stays in the door's future, which leaves its line when it is dropped. So does a
+  /// limit's output whose drop panics, after the door has recorded that the limit completed: the
+  /// limit is never polled again, and the next poll answers as the wait, looked at first, answers:
+  /// the item is committed where the wait was granted, or comes back in `Closed` once the lane is
+  /// closed. Where the wait has no answer, the item comes back in `Timeout`. Where the door gives
+  /// up and a waker that the wait's drop runs panics, the panic unwinds out of the poll, the item
+  /// goes with it, and the door has answered.
   #[inline]
   pub fn send_until<F: Future + Unpin>(
     &self,
@@ -693,6 +695,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
     WhenClosed {
       shared: &self.shared,
       key: None,
+      answered: false,
     }
   }
 
@@ -1204,6 +1207,10 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
 }
 
 /// The future of [`Sender::reserve`]: a [`Permit`], or [`Closed`].
+///
+/// # Panics
+///
+/// Where it is polled after it has answered.
 #[must_use = "a future does nothing unless polled"]
 pub struct Reserve<'a, T, L: Lane, Y: Policy<L>> {
   shared: &'a Shared<T, L, Y>,
@@ -1219,20 +1226,37 @@ impl<T, L: Lane, Y: Policy<L>> Unpin for Reserve<'_, T, L, Y> {}
 impl<'a, T, L: Lane, Y: Policy<L>> Future for Reserve<'a, T, L, Y> {
   type Output = Result<Permit<'a, T, L, Y>, Closed>;
 
+  #[inline]
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
+    if this.answered() {
+      polled_after_answer("Reserve");
+    }
+    this.poll_wait(cx)
+  }
+}
+
+impl<'a, T, L: Lane, Y: Policy<L>> Reserve<'a, T, L, Y> {
+  #[inline]
+  pub(crate) fn answered(&self) -> bool {
+    self.wait.is_done()
+  }
+
+  #[inline]
+  pub(crate) fn poll_wait(
+    &mut self,
+    cx: &mut Context<'_>,
+  ) -> Poll<Result<Permit<'a, T, L, Y>, Closed>> {
     let mut spare = Spare::new();
-    let output = this
+    let output = self
       .shared
-      .poll_reserve(this.index, &mut this.wait, cx, &mut spare)
-      .map_ok(|()| Permit::new(this.shared, this.index, this.lane));
+      .poll_reserve(self.index, &mut self.wait, cx, &mut spare)
+      .map_ok(|()| Permit::new(self.shared, self.index, self.lane));
     // The permit exists before a spare waker's drop runs, so a panic there gives its room back.
     drop(spare);
     output
   }
-}
 
-impl<T, L: Lane, Y: Policy<L>> Reserve<'_, T, L, Y> {
   /// Whether the reserve's place stands behind another, as its join read: what a blocking door's
   /// driver asks before it parks, to spin on its flag first, so that a grant that comes within a
   /// few microseconds costs no park and no unpark. A place alone in line parks at once: spinning,
@@ -1320,6 +1344,10 @@ impl<T, L: Lane, Y: Policy<L>> Drop for OwnedWait<T, L, Y> {
 }
 
 /// The future of [`Sender::reserve_owned`]: an [`OwnedPermit`], or [`Closed`].
+///
+/// # Panics
+///
+/// Where it is polled after it has answered.
 #[must_use = "a future does nothing unless polled"]
 pub struct ReserveOwned<T, L: Lane, Y: Policy<L>> {
   /// `None` once the permit took it.
@@ -1330,14 +1358,25 @@ pub struct ReserveOwned<T, L: Lane, Y: Policy<L>> {
   wait: Wait,
 }
 
+impl<T, L: Lane, Y: Policy<L>> ReserveOwned<T, L, Y> {
+  #[inline]
+  pub(crate) fn answered(&self) -> bool {
+    self.wait.is_done()
+  }
+}
+
 /// No field is pinned.
 impl<T, L: Lane, Y: Policy<L>> Unpin for ReserveOwned<T, L, Y> {}
 
 impl<T, L: Lane, Y: Policy<L>> Future for ReserveOwned<T, L, Y> {
   type Output = Result<OwnedPermit<T, L, Y>, Closed>;
 
+  #[inline]
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
+    if this.answered() {
+      polled_after_answer("ReserveOwned");
+    }
     let Some(sender) = &this.sender else {
       return Poll::Pending;
     };
@@ -1377,6 +1416,10 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for ReserveOwned<T, L, Y> {
 }
 
 /// The future of [`Sender::send`].
+///
+/// # Panics
+///
+/// Where it is polled after it has answered.
 #[must_use = "a future does nothing unless polled"]
 pub struct Sending<'a, T, L: Lane, Y: Policy<L>> {
   reserve: Reserve<'a, T, L, Y>,
@@ -1390,9 +1433,25 @@ impl<T, L: Lane, Y: Policy<L>> Unpin for Sending<'_, T, L, Y> {}
 impl<T, L: Lane, Y: Policy<L>> Future for Sending<'_, T, L, Y> {
   type Output = Result<(), SendError<T>>;
 
+  #[inline]
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    let reserve = &mut this.reserve;
+    if this.answered() {
+      polled_after_answer("Sending");
+    }
+    this.poll_wait(cx)
+  }
+}
+
+impl<T, L: Lane, Y: Policy<L>> Sending<'_, T, L, Y> {
+  #[inline]
+  pub(crate) fn answered(&self) -> bool {
+    self.reserve.answered()
+  }
+
+  #[inline]
+  pub(crate) fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), SendError<T>>> {
+    let reserve = &mut self.reserve;
     let mut spare = Spare::new();
     let verdict =
       match reserve
@@ -1406,7 +1465,7 @@ impl<T, L: Lane, Y: Policy<L>> Future for Sending<'_, T, L, Y> {
     // As `Reserve`'s: the permit exists before a spare waker's drop runs, and the item is still
     // the future's.
     drop(spare);
-    let Some(item) = this.item.take() else {
+    let Some(item) = self.item.take() else {
       return Poll::Pending;
     };
     Poll::Ready(match permit {
@@ -1414,9 +1473,7 @@ impl<T, L: Lane, Y: Policy<L>> Future for Sending<'_, T, L, Y> {
       Err(Closed(_)) => Err(SendError(item)),
     })
   }
-}
 
-impl<T, L: Lane, Y: Policy<L>> Sending<'_, T, L, Y> {
   /// Whether the send's place stands behind another, as its reserve's join read
   /// ([`Reserve::behind`]).
   #[inline]
@@ -1441,10 +1498,22 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Sending<'_, T, L, Y> {
 }
 
 /// The future of [`Sender::reserve_until`]: a [`Permit`], or why not.
+///
+/// # Panics
+///
+/// Where it is polled after it has answered.
 #[must_use = "a future does nothing unless polled"]
 pub struct ReserveUntil<'a, T, L: Lane, Y: Policy<L>, F> {
   door: ReserveDoor<'a, T, L, Y>,
   until: Until<(), Reserve<'a, T, L, Y>, F>,
+}
+
+impl<T, L: Lane, Y: Policy<L>, F> ReserveUntil<'_, T, L, Y, F> {
+  #[cfg(feature = "futures-core")]
+  #[inline]
+  pub(crate) fn answered(&self) -> bool {
+    self.until.answered()
+  }
 }
 
 /// The reserve with a limit, as the driver takes it.
@@ -1461,9 +1530,10 @@ impl<T, L: Lane, Y: Policy<L>, F: Unpin> Unpin for ReserveUntil<'_, T, L, Y, F> 
 impl<'a, T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for ReserveUntil<'a, T, L, Y, F> {
   type Output = Result<Permit<'a, T, L, Y>, ReserveTimeoutError>;
 
+  #[inline]
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    this.until.poll(&this.door, cx)
+    this.until.poll(&this.door, "ReserveUntil", cx)
   }
 }
 
@@ -1490,8 +1560,8 @@ impl<'a, T, L: Lane, Y: Policy<L>> Door for ReserveDoor<'a, T, L, Y> {
   }
 
   fn wait(wait: &mut Reserve<'a, T, L, Y>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    Pin::new(wait)
-      .poll(cx)
+    wait
+      .poll_wait(cx)
       .map(|verdict| verdict.map_err(ReserveTimeoutError::from))
   }
 
@@ -1511,11 +1581,23 @@ impl<T, L: Lane, Y: Policy<L>, F> fmt::Debug for ReserveUntil<'_, T, L, Y, F> {
 }
 
 /// The future of [`Sender::send_until`] and [`Sender::route_until`].
+///
+/// # Panics
+///
+/// Where it is polled after it has answered.
 #[must_use = "a future does nothing unless polled"]
 pub struct SendingUntil<'a, T, L: Lane, Y: Policy<L>, F> {
   door: SendDoor<'a, T, L, Y>,
   /// The item is here before the first poll, and in the wait after it.
   until: Until<T, Sending<'a, T, L, Y>, F>,
+}
+
+impl<T, L: Lane, Y: Policy<L>, F> SendingUntil<'_, T, L, Y, F> {
+  #[cfg(feature = "futures-core")]
+  #[inline]
+  pub(crate) fn answered(&self) -> bool {
+    self.until.answered()
+  }
 }
 
 /// The send with a limit, as the driver takes it.
@@ -1532,9 +1614,10 @@ impl<T, L: Lane, Y: Policy<L>, F: Unpin> Unpin for SendingUntil<'_, T, L, Y, F> 
 impl<T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for SendingUntil<'_, T, L, Y, F> {
   type Output = Result<(), SendTimeoutError<T>>;
 
+  #[inline]
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    this.until.poll(&this.door, cx)
+    this.until.poll(&this.door, "SendingUntil", cx)
   }
 }
 
@@ -1544,7 +1627,7 @@ impl<'a, T, L: Lane, Y: Policy<L>> Door for SendDoor<'a, T, L, Y> {
   type Output = Result<(), SendTimeoutError<T>>;
 
   /// The item goes into the try by need, as a send's does: the stage reads `Answered` while the try
-  /// runs, so a try that unwinds takes the item with it, and leaves a door that answers `Pending`.
+  /// runs, so a try that unwinds takes the item with it, and leaves a door that has answered.
   fn try_once(&self, stage: &mut Stage<T, Sending<'a, T, L, Y>>) -> Option<Self::Output> {
     let Stage::Start(item) = mem::replace(stage, Stage::Answered) else {
       return None;
@@ -1563,8 +1646,8 @@ impl<'a, T, L: Lane, Y: Policy<L>> Door for SendDoor<'a, T, L, Y> {
   }
 
   fn wait(wait: &mut Sending<'a, T, L, Y>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    Pin::new(wait)
-      .poll(cx)
+    wait
+      .poll_wait(cx)
       .map(|verdict| verdict.map_err(SendTimeoutError::from))
   }
 
@@ -1575,7 +1658,7 @@ impl<'a, T, L: Lane, Y: Policy<L>> Door for SendDoor<'a, T, L, Y> {
     drop(wait);
     match item {
       Some(item) => Poll::Ready(Err(SendTimeoutError::Timeout(item))),
-      None => Poll::Pending,
+      None => polled_after_answer("SendingUntil"),
     }
   }
 }
@@ -1589,19 +1672,39 @@ impl<T, L: Lane, Y: Policy<L>, F> fmt::Debug for SendingUntil<'_, T, L, Y, F> {
 }
 
 /// The future of [`Sender::closed`]: resolves once the channel is closed.
+///
+/// # Panics
+///
+/// Where it is polled after it has answered.
 #[must_use = "a future does nothing unless polled"]
 pub struct WhenClosed<'a, T, L: Lane, Y: Policy<L>> {
   shared: &'a Shared<T, L, Y>,
   /// Its place in the closers' line, once it waits.
   key: Option<Key>,
+  answered: bool,
+}
+
+impl<T, L: Lane, Y: Policy<L>> WhenClosed<'_, T, L, Y> {
+  #[inline]
+  pub(crate) fn answered(&self) -> bool {
+    self.answered
+  }
 }
 
 impl<T, L: Lane, Y: Policy<L>> Future for WhenClosed<'_, T, L, Y> {
   type Output = ();
 
+  #[inline]
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
     let this = self.get_mut();
-    this.shared.poll_closed(&mut this.key, cx.waker())
+    if this.answered() {
+      polled_after_answer("WhenClosed");
+    }
+    let polled = this.shared.poll_closed(&mut this.key, cx.waker());
+    if polled.is_ready() {
+      this.answered = true;
+    }
+    polled
   }
 }
 

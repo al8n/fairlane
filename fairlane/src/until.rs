@@ -1,6 +1,6 @@
 //! The awaited shape of a door with a limit, written once, as [`park_on_until`] is the blocking
 //! shape. The first poll tries the door, then looks at the limit, and only then waits; every later
-//! poll waits, then looks at the limit; and a door that has answered answers `Pending`, and looks
+//! poll waits, then looks at the limit; and a door that has answered panics by its name, and looks
 //! at nothing. Each future of a door with a limit holds an [`Until`], and gives it the door's three
 //! steps, a [`Door`].
 //!
@@ -24,8 +24,14 @@ pub(crate) enum Stage<S, W> {
   Start(S),
   /// The door's own wait, made by the first poll's try: it may hold what that try took.
   Waiting(W),
-  /// The door has answered: polled again, it answers `Pending`, and polls no limit.
+  /// The door has answered: polled again, it panics by its name, and polls no limit.
   Answered,
+}
+
+/// Panics with the message every public future uses when polled after it has answered.
+#[cold]
+pub(crate) fn polled_after_answer(door: &'static str) -> ! {
+  panic!("`{door}` was polled after it had answered")
 }
 
 /// A door's limit: the caller's future, and whether it has been seen complete.
@@ -103,14 +109,22 @@ impl<S, W, F> Until<S, W, F> {
       limit: Limit::new(limit),
     }
   }
+
+  #[cfg(feature = "futures-core")]
+  #[inline]
+  pub(crate) fn answered(&self) -> bool {
+    matches!(self.stage, Stage::Answered)
+  }
 }
 
 impl<S, W, F: Future + Unpin> Until<S, W, F> {
   /// Polls the door. The order is this one's alone: a door with a limit looks at its wait before
-  /// its limit, and a door that has answered looks at neither.
+  /// its limit, and a door that has answered panics by `name`, looking at neither.
+  #[inline]
   pub(crate) fn poll<D: Door<Start = S, Wait = W>>(
     &mut self,
     door: &D,
+    name: &'static str,
     cx: &mut Context<'_>,
   ) -> Poll<D::Output> {
     match self.stage {
@@ -133,7 +147,7 @@ impl<S, W, F: Future + Unpin> Until<S, W, F> {
         }
         polled
       }
-      Stage::Answered => Poll::Pending,
+      Stage::Answered => polled_after_answer(name),
     }
   }
 
