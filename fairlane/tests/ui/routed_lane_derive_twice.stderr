@@ -1,0 +1,5 @@
+error: `derive` is given twice
+ --> tests/ui/routed_lane_derive_twice.rs:2:52
+  |
+2 | #[fairlane(lane(type = "Prio", derive(PartialOrd), derive(Ord)))]
+  |                                                    ^^^^^^

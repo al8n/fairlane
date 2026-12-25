@@ -1,0 +1,5 @@
+error: `crate = "Job::fairlane"` begins with `Job`, the name of the message this derive is on, which would be read in its place: write `crate = "::Job::fairlane"`
+ --> tests/ui/routed_crate_named_like_message.rs:2:20
+  |
+2 | #[fairlane(crate = "Job::fairlane")]
+  |                    ^^^^^^^^^^^^^^^

@@ -1,0 +1,5 @@
+error: `derive(…)` needs at least one derive: `derive(PartialOrd, Ord)`
+ --> tests/ui/routed_lane_derive_empty.rs:2:32
+  |
+2 | #[fairlane(lane(type = "Prio", derive()))]
+  |                                ^^^^^^^^

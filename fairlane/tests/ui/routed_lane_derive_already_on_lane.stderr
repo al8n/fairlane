@@ -1,0 +1,11 @@
+error: `Clone` is on the lane enum already
+ --> tests/ui/routed_lane_derive_already_on_lane.rs:2:39
+  |
+2 | #[fairlane(lane(type = "Prio", derive(Clone, fairlane::Lane)))]
+  |                                       ^^^^^
+
+error: `Lane` is on the lane enum already
+ --> tests/ui/routed_lane_derive_already_on_lane.rs:2:46
+  |
+2 | #[fairlane(lane(type = "Prio", derive(Clone, fairlane::Lane)))]
+  |                                              ^^^^^^^^^^^^^^

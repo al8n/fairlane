@@ -569,3 +569,26 @@ fn a_variant_may_take_a_name_the_impls_use_for_a_type() {
   tx.route_blocking(Named::N).unwrap();
   assert_eq!(rx.recv_blocking().unwrap().into_item(), Named::N);
 }
+
+/// Extra derives listed in `lane(type = "…", derive(…))` are appended to the lane enum, in any
+/// order of `type` and `derive`.
+#[derive(Routed)]
+#[fairlane(lane(derive(PartialOrd, Ord,), type = "Priority"))]
+enum OrderedJob {
+  High,
+  Mid(u8),
+  Low,
+}
+
+#[test]
+fn lane_derive_supports_sorting_by_derived_ord() {
+  let mut lanes = [Priority::Low, Priority::High, Priority::Mid];
+  lanes.sort();
+  assert_eq!(lanes, [Priority::High, Priority::Mid, Priority::Low]);
+  let [high, mid, low] = [OrderedJob::High, OrderedJob::Mid(1), OrderedJob::Low];
+  assert_eq!(
+    [high.lane(), mid.lane(), low.lane()],
+    [Priority::High, Priority::Mid, Priority::Low],
+  );
+  assert!(matches!(mid, OrderedJob::Mid(1)));
+}

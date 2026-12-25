@@ -1,0 +1,5 @@
+error: `derive(…)` takes paths to derive macros, such as `PartialOrd` or `serde::Serialize`
+ --> tests/ui/routed_lane_derive_not_a_path.rs:2:39
+  |
+2 | #[fairlane(lane(type = "Prio", derive("Ord")))]
+  |                                       ^^^^^

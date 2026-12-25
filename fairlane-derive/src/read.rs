@@ -36,7 +36,21 @@ const LONG: &str = "`lane(type = \"…\")` names the lane enum this derive write
                     identifier, such as `lane(type = \"Urgency\")`";
 
 /// The refusal of a `lane(…)` with no `type`.
-const LANE_LIST: &str = "`lane(…)` takes `type = \"…\"`";
+const LANE_LIST: &str = "`lane(…)` takes `type = \"…\"` and optionally `derive(…)`";
+
+/// The refusal of a `derive` inside `lane(…)` with no parentheses or with a value.
+const DERIVE_LIST: &str =
+  "`derive` takes a list of derives in parentheses: `derive(PartialOrd, Ord)`";
+
+/// The refusal of an empty `derive()` inside `lane(…)`.
+const EMPTY_DERIVES: &str = "`derive(…)` needs at least one derive: `derive(PartialOrd, Ord)`";
+
+/// The refusal of an item inside `derive(…)` that is not a path.
+const DERIVE_PATH: &str =
+  "`derive(…)` takes paths to derive macros, such as `PartialOrd` or `serde::Serialize`";
+
+/// The six derives `#[derive(Routed)]` writes on the lane enum already, plus `Lane` itself.
+const ALREADY_ON_LANE: &[&str] = &["Clone", "Copy", "PartialEq", "Eq", "Hash", "Debug", "Lane"];
 
 /// The refusal of `ident`, in the derives' reserved namespace, by its name.
 fn reserved_name(ident: &Ident) -> String {
@@ -372,14 +386,17 @@ pub(crate) struct Container {
   /// Whether a `lane` word is given at all: one that is given and refused leaves the lane enum's
   /// name unknown, where none given leaves the default.
   pub(crate) lane_given: bool,
+  /// `lane(type = "…", derive(…))`: extra derives appended to the lane enum.
+  pub(crate) derives: Vec<Path>,
 }
 
-/// The enum's words: `crate = "…"`, and for `#[derive(Routed)]` the lane enum's name. Each word's
-/// first occurrence gives its value; a later one is refused as given twice, and its value is still
-/// read, and refused where it is no value of the word's.
+/// The enum's words: `crate = "…"`, and for `#[derive(Routed)]` the lane enum's name and
+/// optional derives. Each word's first occurrence gives its value; a later one is refused as given
+/// twice, and its value is still read, and refused where it is no value of the word's.
 pub(crate) fn container(attrs: &[Attribute], derive: Derive, errors: &mut Errors) -> Container {
   let mut krate: Option<Path> = None;
   let mut lane: Option<Ident> = None;
+  let mut derives: Vec<Path> = Vec::new();
   let (mut crates, mut lanes) = (0_usize, 0_usize);
   for word in words(attrs, errors) {
     if word.is("crate") {
@@ -398,9 +415,10 @@ pub(crate) fn container(attrs: &[Attribute], derive: Derive, errors: &mut Errors
       if lanes > 1 {
         errors.push(word.refuse("`lane` is given twice"));
       }
-      let name = lane_word(&word, errors);
+      let (name, extra) = lane_word(&word, errors);
       if lanes == 1 {
         lane = name;
+        derives = extra;
       }
     } else {
       errors.push(word.refuse(format!(
@@ -414,25 +432,28 @@ pub(crate) fn container(attrs: &[Attribute], derive: Derive, errors: &mut Errors
     krate,
     lane,
     lane_given: lanes > 0,
+    derives,
   }
 }
 
-/// The lane enum's name, from a `lane` word in either form: one identifier, which is the name of a
-/// type the derive writes beside the message, so neither a path nor generic arguments mean
-/// anything. Each refusal quotes the form the declaration used, and goes into `errors`. Every word
-/// inside the long form is read, and its `type` checked as it is read.
-fn lane_word(word: &Word, errors: &mut Errors) -> Option<Ident> {
+/// The lane enum's name and optional extra derives, from a `lane` word in either form. The name is
+/// one identifier, which names a type the derive writes beside the message, so neither a path nor
+/// generic arguments mean anything. Each refusal quotes the form the declaration used, and goes
+/// into `errors`. Every word inside the long form is read, and `type` and `derive` are checked as
+/// they are read.
+fn lane_word(word: &Word, errors: &mut Errors) -> (Option<Ident>, Vec<Path>) {
   let Rest::List(group) = &word.rest else {
     return match string(word, SHORT).and_then(|value| one_identifier(&value, SHORT)) {
-      Ok(name) => Some(name),
+      Ok(name) => (Some(name), Vec::new()),
       Err(error) => {
         errors.push(error);
-        None
+        (None, Vec::new())
       }
     };
   };
   let mut name: Option<Ident> = None;
-  let mut types = 0_usize;
+  let mut derives: Vec<Path> = Vec::new();
+  let (mut types, mut derive_words) = (0_usize, 0_usize);
   for inner in list_words(group.stream(), errors) {
     if inner.is("type") {
       types += 1;
@@ -444,9 +465,18 @@ fn lane_word(word: &Word, errors: &mut Errors) -> Option<Ident> {
         Ok(_) => {}
         Err(error) => errors.push(error),
       }
+    } else if inner.is("derive") {
+      derive_words += 1;
+      if derive_words > 1 {
+        errors.push(inner.refuse("`derive` is given twice"));
+      }
+      let list = derive_list(&inner, errors);
+      if derive_words == 1 {
+        derives = list;
+      }
     } else {
       errors.push(inner.refuse(format!(
-        "unknown word `{}` in `lane(…)`: it takes `type = \"…\"`",
+        "unknown word `{}` in `lane(…)`: it takes `type = \"…\"` and `derive(…)`",
         inner.text()
       )));
     }
@@ -454,7 +484,87 @@ fn lane_word(word: &Word, errors: &mut Errors) -> Option<Ident> {
   if types == 0 {
     errors.push(syn::Error::new_spanned(&word.tokens, LANE_LIST));
   }
-  name
+  (name, derives)
+}
+
+/// Reads `derive(Path1, Path2, …)` inside `lane(…)`: comma-separated paths, trailing comma
+/// allowed. Refuses missing parentheses, values, empty lists, non-paths, and any of the six
+/// derives already written on the lane enum or `Lane` (by last segment). Duplicate user derives
+/// within one list are left to rustc.
+fn derive_list(word: &Word, errors: &mut Errors) -> Vec<Path> {
+  let group = match &word.rest {
+    Rest::List(group) => group,
+    Rest::Bare => {
+      errors.push(word.refuse(DERIVE_LIST));
+      return Vec::new();
+    }
+    Rest::Value(eq, value) if value.is_empty() => {
+      errors.push(syn::Error::new_spanned(eq, DERIVE_LIST));
+      return Vec::new();
+    }
+    Rest::Value(_, value) => {
+      errors.push(syn::Error::new_spanned(value, DERIVE_LIST));
+      return Vec::new();
+    }
+    Rest::Other(other) => {
+      errors.push(syn::Error::new_spanned(other, DERIVE_LIST));
+      return Vec::new();
+    }
+  };
+  let stream = group.stream();
+  if stream.is_empty() {
+    errors.push(syn::Error::new_spanned(&word.tokens, EMPTY_DERIVES));
+    return Vec::new();
+  }
+  let mut pieces: Vec<(TokenStream, Option<Span>)> = Vec::new();
+  let mut piece = TokenStream::new();
+  for tree in stream {
+    match tree {
+      TokenTree::Punct(punct) if punct.as_char() == ',' => {
+        pieces.push((mem::take(&mut piece), Some(punct.span())));
+      }
+      tree => piece.extend([tree]),
+    }
+  }
+  pieces.push((piece, None));
+
+  let mut paths = Vec::new();
+  for (piece, comma) in pieces {
+    if piece.is_empty() {
+      if let Some(comma) = comma {
+        errors.push(syn::Error::new(
+          comma,
+          "a word is missing before this comma",
+        ));
+      }
+      continue;
+    }
+    let parsed = (|input: ParseStream<'_>| -> syn::Result<Path> {
+      let path = input.call(Path::parse_mod_style)?;
+      if !input.is_empty() {
+        return Err(input.error(DERIVE_PATH));
+      }
+      Ok(path)
+    })
+    .parse2(piece.clone());
+    match parsed {
+      Ok(path) => {
+        if let Some(last) = path.segments.last() {
+          let name = last.ident.unraw().to_string();
+          if ALREADY_ON_LANE.contains(&name.as_str()) {
+            errors.push(syn::Error::new_spanned(
+              &path,
+              format!("`{name}` is on the lane enum already"),
+            ));
+            continue;
+          }
+        }
+        paths.push(path);
+      }
+      Err(_) => errors.push(syn::Error::new_spanned(&piece, DERIVE_PATH)),
+    }
+  }
+  paths
 }
 
 /// One variant, read: its lane.
@@ -752,14 +862,14 @@ pub(crate) fn named_like_the_lane_enum(
   }
 }
 
-/// Refuses a relative `crate = "…"` path that begins with the lane enum's name: written beside the
-/// message, the lane enum would be read in the path's place. The path from the crate root, `::…`,
-/// reaches the crate all the same.
-pub(crate) fn crate_named_like_the_lane_enum(krate: &Path, lane_enum: &Ident, errors: &mut Errors) {
+/// Refuses a relative `crate = "…"` path that begins with `name`: in the enum's module, that item
+/// would be read in the path's place. The path from the crate root, `::…`, reaches the crate all
+/// the same.
+pub(crate) fn crate_named_like(krate: &Path, name: &Ident, bearer: &str, errors: &mut Errors) {
   let Some(first) = krate.segments.first() else {
     return;
   };
-  if krate.leading_colon.is_none() && first.ident.unraw() == lane_enum.unraw() {
+  if krate.leading_colon.is_none() && first.ident.unraw() == name.unraw() {
     // The path as the caller can write it again: a raw segment keeps its `r#`, so that the
     // suggestion parses.
     let path = krate
@@ -771,9 +881,9 @@ pub(crate) fn crate_named_like_the_lane_enum(krate: &Path, lane_enum: &Ident, er
     errors.push(syn::Error::new(
       first.ident.span(),
       format!(
-        "`crate = \"{path}\"` begins with `{lane}`, the name of the lane enum this derive writes, \
+        "`crate = \"{path}\"` begins with `{item}`, {bearer}, \
          which would be read in its place: write `crate = \"::{path}\"`",
-        lane = lane_enum.unraw()
+        item = name.unraw()
       ),
     ));
   }

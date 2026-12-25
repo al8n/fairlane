@@ -24,6 +24,9 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - The `serde` feature depends on `serde` (with no default features) in the place of `serde_core`:
   an older locked `serde` has traits of its own, so the impls did not exist for its users and
   nothing said why, whereas now Cargo's resolver answers it.
+- Both `#[derive(Lane)]` and `#[derive(Routed)]` refuse a relative `crate = "…"` path beginning
+  with the derived enum's own name (and `#[derive(Routed)]` still refuses one beginning with the
+  lane enum's name).
 - A lane's life is 2^61 − 1 items, where 0.1 took 2^63 − 1: an item's ordinal stays below that
   number.
 - A lane's largest capacity is the smaller of 2^61 − 1 and `usize::MAX`, where 0.1 took
@@ -34,6 +37,8 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - The MSRV is 1.95, where 0.1 took 1.85.
 - A new feature, `parking_lot`, on by default: the crate's locks are `parking_lot`'s, and std's
   without it. On `wasm32-unknown-unknown` they are std's whatever it reads.
+- `#[derive(Routed)]` accepts `#[fairlane(lane(type = "…", derive(…)))]` to append extra derives
+  to the generated lane enum.
 - `TrySendError`, `RouteError`, `broadcast::TrySendError` and `broadcast::RouteError` gain
   `into_inner`.
 - Deserializing `PerLane` or `Options` checks the lane vocabulary before reading the map, so a

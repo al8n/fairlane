@@ -1,0 +1,5 @@
+error: `derive` takes a list of derives in parentheses: `derive(PartialOrd, Ord)`
+ --> tests/ui/routed_lane_derive_not_a_list.rs:2:41
+  |
+2 | #[fairlane(lane(type = "Prio", derive = "Ord"))]
+  |                                         ^^^^^
