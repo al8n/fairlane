@@ -63,7 +63,10 @@ impl Monotonic {
 impl Clock for Monotonic {
   #[inline]
   fn now(&self) -> Moment {
-    Moment(saturating_nanos(START.get_or_init(Instant::now).elapsed()))
+    let start = *START.get_or_init(Instant::now);
+    Moment(saturating_nanos(
+      Instant::now().saturating_duration_since(start),
+    ))
   }
 }
 
