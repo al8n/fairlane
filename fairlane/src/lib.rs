@@ -333,6 +333,9 @@ mod models;
 mod testing;
 
 /// Paths the derive's output names. Not public API.
+///
+/// No 0.2.x release changes what the derive's output names here, so `fairlane` pins
+/// `fairlane-derive` at `"0.2"` rather than an exact patch.
 #[doc(hidden)]
 pub mod __private {
   pub use typenum;

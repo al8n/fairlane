@@ -3,7 +3,7 @@ resolver = "3"
 members = ["fairlane", "fairlane-derive", "fairlane-bench"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 # parking_lot 0.13's floor, and the release that made `cfg_select!` and the atomics' `try_update`
 # stable: hybrid-array 0.4 and edition 2024 alone need 1.85.
@@ -16,8 +16,9 @@ categories = ["concurrency", "asynchronous", "data-structures"]
 
 [workspace.dependencies]
 # With its default features, so that a member builds the lock users get.
-fairlane = { version = "0.1", path = "fairlane" }
-fairlane-derive = { version = "0.1", path = "fairlane-derive" }
+fairlane = { version = "0.2", path = "fairlane" }
+# No exact pin: no 0.2.x release changes what the derive's output names in `fairlane::__private`.
+fairlane-derive = { version = "0.2", path = "fairlane-derive" }
 
 [workspace.lints.rust]
 rust_2018_idioms = "warn"
