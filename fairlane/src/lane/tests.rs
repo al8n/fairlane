@@ -182,9 +182,8 @@ mod serde_tests {
   fn serde_refuses_two_lanes_of_one_name_before_writing() {
     let table = PerLane::<u32, Twins>::from_fn(|lane| lane.index() as u32);
     let mut written = Vec::new();
-    let error =
-      serde_core::Serialize::serialize(&table, &mut serde_json::Serializer::new(&mut written))
-        .unwrap_err();
+    let error = serde::Serialize::serialize(&table, &mut serde_json::Serializer::new(&mut written))
+      .unwrap_err();
     assert!(
       error
         .to_string()
