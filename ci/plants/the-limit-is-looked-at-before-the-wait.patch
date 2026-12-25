@@ -1,8 +1,8 @@
 diff --git a/fairlane/src/until.rs b/fairlane/src/until.rs
-index 281cefc..9b85a4b 100644
+index 3a42264..0267647 100644
 --- a/fairlane/src/until.rs
 +++ b/fairlane/src/until.rs
-@@ -126,11 +126,10 @@ impl<S, W, F: Future + Unpin> Until<S, W, F> {
+@@ -140,11 +140,10 @@ impl<S, W, F: Future + Unpin> Until<S, W, F> {
        }
        // Every later poll: the wait, then the limit.
        Stage::Waiting(_) => {
@@ -14,5 +14,5 @@ index 281cefc..9b85a4b 100644
 -        polled
 +        self.wait::<D>(cx)
        }
-       Stage::Answered => Poll::Pending,
+       Stage::Answered => polled_after_answer(name),
      }

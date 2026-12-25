@@ -24,7 +24,8 @@ derive = ["dep:fairlane-derive"]
 serde = ["dep:serde_core"]
 # `Policy` for `either::Either`: one policy of two, chosen at run time.
 either = ["dep:either"]
-# `Stream` for a receiver: `Receiver::into_stream` and `fairlane::stream`.
+# `Stream` for a receiver (`Receiver::into_stream` and `fairlane::stream`), and `FusedFuture` for
+# every public future.
 futures-core = ["dep:futures-core"]
 # `Sink` for a sender: `Sender::into_sink`, `Sender::into_routed_sink` and `fairlane::sink`.
 futures-sink = ["dep:futures-sink"]

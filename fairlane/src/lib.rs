@@ -288,6 +288,8 @@ mod clock;
 #[cfg(not(fairlane_counters))]
 mod counters;
 mod error;
+#[cfg(feature = "futures-core")]
+mod fused;
 mod grants;
 mod lane;
 mod options;

@@ -1613,7 +1613,7 @@ fn mc16_a_closed_future_leaves_the_wake_its_close_owes_it() {
           while !w_flag.0.load(SeqCst) {
             thread::yield_now();
           }
-          let answered = poll_with(&mut a, &a_waker).is_ready();
+          let answered = !a_joined || poll_with(&mut a, &a_waker).is_ready();
           drop(b);
           (a_joined, b_joined, answered)
         };

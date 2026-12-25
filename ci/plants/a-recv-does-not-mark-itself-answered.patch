@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+index c83e05a..cb3d8f3 100644
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -1858,11 +1858,7 @@ impl<T, L: Lane, Y: Policy<L>> Future for Recv<'_, T, L, Y> {
+     if this.answered() {
+       polled_after_answer("Recv");
+     }
+-    let polled = this.poll_wait(cx);
+-    if polled.is_ready() {
+-      this.answered = true;
+-    }
+-    polled
++    this.poll_wait(cx)
+   }
+ }
+ 

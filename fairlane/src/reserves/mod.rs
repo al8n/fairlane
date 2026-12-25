@@ -116,6 +116,12 @@ pub(crate) enum Wait {
 }
 
 impl Wait {
+  /// Whether the reserve has resolved (`Wait::Done`).
+  #[inline]
+  pub(crate) fn is_done(&self) -> bool {
+    matches!(self, Self::Done)
+  }
+
   /// Whether the reserve's place stands behind another, as its join read: false in no line.
   #[inline]
   pub(crate) fn behind(&self) -> bool {

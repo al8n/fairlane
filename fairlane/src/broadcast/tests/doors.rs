@@ -792,8 +792,8 @@ fn a_direct_door_moves_no_count_of_the_broadcast() {
 }
 
 /// A door with a limit that has answered polls nothing more. A reserve that its wait answered,
-/// once a receive granted it, and a send that its try answered: each, polled once more, answers
-/// `Pending`, and its limit's looks stay as they were.
+/// once a receive granted it, and a send that its try answered: each, polled once more, panics by
+/// name, and its limit's looks stay as they were.
 #[test]
 fn an_answered_door_with_a_limit_polls_nothing() {
   let (broadcast, subs) = fanout::<Job>(&[1, 1]);
@@ -816,9 +816,11 @@ fn an_answered_door_with_a_limit_polls_nothing() {
     1,
     "a door that its wait answered looks no more"
   );
-  assert!(
-    poll_with(&mut reserve, &waker).is_pending(),
-    "a door that has answered answers `Pending`"
+  let polled = catch_unwind(AssertUnwindSafe(|| poll_with(&mut reserve, &waker)));
+  assert_eq!(
+    polled.map(|_| ()).map_err(message),
+    Err("`broadcast::ReserveUntil` was polled after it had answered".to_owned()),
+    "a door that has answered panics by name"
   );
   assert_eq!(waited.looks.get(), 1, "and polls no limit");
   drop(reserve);
@@ -827,9 +829,11 @@ fn an_answered_door_with_a_limit_polls_nothing() {
   let quick = Tally::default();
   let mut send = broadcast.send_until(Single, Job(1), Scripted::never(&quick));
   assert!(matches!(poll_with(&mut send, &waker), Poll::Ready(Ok(()))));
-  assert!(
-    poll_with(&mut send, &waker).is_pending(),
-    "a send that has answered answers `Pending`"
+  let polled = catch_unwind(AssertUnwindSafe(|| poll_with(&mut send, &waker)));
+  assert_eq!(
+    polled.map(|_| ()).map_err(message),
+    Err("`broadcast::SendingUntil` was polled after it had answered".to_owned()),
+    "a send that has answered panics by name"
   );
   drop(send);
   assert_eq!(quick.looks.get(), 0, "and polls no limit");
@@ -1310,8 +1314,8 @@ fn a_send_that_never_waits_commits_to_all_or_none() {
 /// A `Clone` that panics in a one-step send commits nothing. Three subscribers; the item's second
 /// clone panics, inside the poll of `send`. No subscriber holds the item, and every unit is back;
 /// the one copy made, and then the item, were each dropped once, by the unwind, and every unit was
-/// back by then. The future holds nothing after it: polled again, it answers `Pending`, and its
-/// drop drops nothing and gives nothing back.
+/// back by then. The future holds nothing after it: polled again, it panics by name, and its drop
+/// drops nothing and gives nothing back.
 #[test]
 fn a_clone_that_panics_in_a_one_step_send_commits_nothing() {
   let (broadcast, subs) = fanout::<Tracked>(&[1, 1, 1]);
@@ -1349,9 +1353,11 @@ fn a_clone_that_panics_in_a_one_step_send_commits_nothing() {
     [unwound(1), unwound(0)],
     "the copy made, then the item, each once, with every unit back first"
   );
-  assert!(
-    poll_with(&mut sending, &waker).is_pending(),
-    "the future holds nothing: polled again, it answers `Pending`"
+  let polled = catch_unwind(AssertUnwindSafe(|| poll_with(&mut sending, &waker)));
+  assert_eq!(
+    polled.map(|_| ()).map_err(message),
+    Err("`broadcast::Sending` was polled after it had answered".to_owned()),
+    "the future holds nothing: polled again, it panics by name"
   );
   drop(sending);
   assert_eq!(book.dropped().len(), 2, "its drop drops nothing more");
@@ -1364,7 +1370,7 @@ fn a_clone_that_panics_in_a_one_step_send_commits_nothing() {
 /// policy; the second subscriber's `stamp` panics, inside the poll of `send`. The first's was read,
 /// and no subscriber holds the item: every stamp is read before the first push. Every unit is
 /// back, and each copy was dropped once. The future holds nothing after it: polled again, it
-/// answers `Pending`.
+/// panics by name.
 #[test]
 fn a_stamp_that_panics_in_a_one_step_send_commits_nothing() {
   let broadcast = Broadcast::<Tracked, Three, Stamper>::new();
@@ -1400,9 +1406,11 @@ fn a_stamp_that_panics_in_a_one_step_send_commits_nothing() {
     [1, 2, 0],
     "the two copies, then the item, each once"
   );
-  assert!(
-    poll_with(&mut sending, &waker).is_pending(),
-    "the future holds nothing: polled again, it answers `Pending`"
+  let polled = catch_unwind(AssertUnwindSafe(|| poll_with(&mut sending, &waker)));
+  assert_eq!(
+    polled.map(|_| ()).map_err(message),
+    Err("`broadcast::Sending` was polled after it had answered".to_owned()),
+    "the future holds nothing: polled again, it panics by name"
   );
 }
 

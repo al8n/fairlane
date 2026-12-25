@@ -68,6 +68,7 @@ use crate::{
   reserves::{Pass, Wait},
   sender::Sender,
   sync::{self, Arc, Mutex, Weak, lock},
+  until::polled_after_answer,
   waiters::{self, Key, Reach},
   wake::{Spare, Staged, Wakes},
 };
@@ -2316,6 +2317,10 @@ fn poll_record<T, L: Lane, Y: Policy<L>>(
 /// The future of [`Broadcast::reserve`]: a [`Permit`], or [`NoSubscribers`].
 ///
 /// Dropped while it waits, it gives back every unit it holds, and leaves the line it waits in.
+///
+/// # Panics
+///
+/// Where it is polled after it has answered.
 #[must_use = "a future does nothing unless polled"]
 pub struct Reserve<'a, T, L: Lane, Y: Policy<L>> {
   /// `None` once it has answered: the permit took it.
@@ -2359,6 +2364,19 @@ impl<T, L: Lane, Y: Policy<L>> Reserve<'_, T, L, Y> {
       .as_ref()
       .is_some_and(|record| record.wait.behind())
   }
+
+  #[inline]
+  pub(crate) fn answered(&self) -> bool {
+    self.record.is_none()
+  }
+
+  #[inline]
+  pub(crate) fn poll_wait(
+    &mut self,
+    cx: &mut Context<'_>,
+  ) -> Poll<Result<Permit<T, L, Y>, NoSubscribers>> {
+    poll_record(&mut self.record, cx, Some(self.broadcast))
+  }
 }
 
 impl<T, L: Lane, Y: Policy<L>> Future for Reserve<'_, T, L, Y> {
@@ -2367,7 +2385,10 @@ impl<T, L: Lane, Y: Policy<L>> Future for Reserve<'_, T, L, Y> {
   #[inline]
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    poll_record(&mut this.record, cx, Some(this.broadcast))
+    if this.answered() {
+      polled_after_answer("broadcast::Reserve");
+    }
+    this.poll_wait(cx)
   }
 }
 

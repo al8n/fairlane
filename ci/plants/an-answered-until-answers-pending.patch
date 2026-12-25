@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/until.rs b/fairlane/src/until.rs
+index 3a42264..6d35096 100644
+--- a/fairlane/src/until.rs
++++ b/fairlane/src/until.rs
+@@ -146,7 +146,7 @@ impl<S, W, F: Future + Unpin> Until<S, W, F> {
+         }
+         polled
+       }
+-      Stage::Answered => polled_after_answer(name),
++      Stage::Answered => Poll::Pending,
+     }
+   }
+ 

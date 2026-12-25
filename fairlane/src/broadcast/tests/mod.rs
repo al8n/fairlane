@@ -1157,7 +1157,7 @@ fn a_commit_that_shuts_a_lane_wakes_its_waiters() {
 }
 
 /// No subscriber. `try_reserve` and `reserve` are refused by name, and that reserve, polled
-/// once more, answers `Pending`. A permit whose subscribers have all been unsubscribed hands back
+/// once more, panics by name. A permit whose subscribers have all been unsubscribed hands back
 /// the item it was given, the original, and makes no copy. And the refusal is not final: after a
 /// `subscribe`, a send lands.
 #[test]
@@ -1173,9 +1173,11 @@ fn a_broadcast_with_no_subscriber_refuses_by_name() {
     poll_with(&mut reserve, &waker),
     Poll::Ready(Err(NoSubscribers(_)))
   ));
-  assert!(
-    poll_with(&mut reserve, &waker).is_pending(),
-    "polled after it has answered, it answers `Pending`"
+  let polled = catch_unwind(AssertUnwindSafe(|| poll_with(&mut reserve, &waker)));
+  assert_eq!(
+    polled.map(|_| ()).map_err(message),
+    Err("`broadcast::Reserve` was polled after it had answered".to_owned()),
+    "polled after it has answered, it panics by name"
   );
   drop(reserve);
 

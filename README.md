@@ -496,7 +496,7 @@ would hide a bug in the executor or the policy.
 | `derive` | no | `#[derive(Lane)]` and `#[derive(Routed)]`, each re-exported beside its trait. Identifiers beginning with `__fairlane` are reserved for them, and `#[derive(Routed)]` refuses a type parameter named like the message, and a const parameter named like its lane enum. Each reports, in one pass, a refusal for every word it can read; a refused word may hide the checks that depend on it; they read words in their own attributes alone; and an input that syn cannot parse gets syn's own error. They support editions 2018 and later, and stable Rust's syntax. Their code reaches `core` by its absolute path: a crate that renames `core` in its extern prelude, or shadows a built-in attribute they write (`derive`, `inline`, `doc`, `automatically_derived` or a lint level), is outside their contract. Neither overrides a lint, so a crate's `forbid` holds over their code |
 | `serde` | no | `Serialize` and `Deserialize` for `LaneOptions`, `Options` and `PerLane`: a map keyed by each lane's name, every lane required |
 | `either` | no | `Policy` for `either::Either`: one policy of two, chosen at run time |
-| `futures-core` | no | `Stream` for a receiver: `Receiver::into_stream`, and `fairlane::stream::RecvStream` |
+| `futures-core` | no | `Stream` for a receiver (`Receiver::into_stream` and `fairlane::stream::RecvStream`), and `FusedFuture` for every public future |
 | `futures-sink` | no | `Sink` for a sender: `Sender::into_sink`, `Sender::into_routed_sink`, and `fairlane::sink`; and for a broadcast: `Broadcast::into_sink`, `Broadcast::into_routed_sink`, and their sinks in `fairlane::broadcast` |
 | `test-util` | no | `ManualClock`, a clock a test sets |
 

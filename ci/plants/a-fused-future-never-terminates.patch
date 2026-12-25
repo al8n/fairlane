@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/fused.rs b/fairlane/src/fused.rs
+index aa8df39..2d68bf0 100644
+--- a/fairlane/src/fused.rs
++++ b/fairlane/src/fused.rs
+@@ -19,7 +19,7 @@ use crate::{
+ impl<T, L: Lane, Y: Policy<L>> FusedFuture for Reserve<'_, T, L, Y> {
+   #[inline]
+   fn is_terminated(&self) -> bool {
+-    self.answered()
++    false
+   }
+ }
+ 

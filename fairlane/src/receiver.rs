@@ -25,7 +25,7 @@ use crate::{
   reserves::Pass,
   snapshot::Snapshot,
   sync::{Arc, Mutex, Ordering, lock},
-  until::{Door, Stage, Until},
+  until::{Door, Stage, Until, polled_after_answer},
   waiters::Key,
   wake::Wakes,
 };
@@ -917,6 +917,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
       into,
       quota: quota.into(),
       wait: Arrival::new(),
+      answered: false,
     }
   }
 
@@ -1172,6 +1173,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
     Recv {
       shared: &self.shared,
       wait: Arrival::new(),
+      answered: false,
     }
   }
 
@@ -1759,12 +1761,34 @@ impl<L: Lane> Arrival<L> {
 }
 
 /// The future of [`Receiver::recv_many`].
+///
+/// # Panics
+///
+/// Where it is polled after it has answered.
 #[must_use = "a future does nothing unless polled"]
 pub struct RecvMany<'a, T, L: Lane, Y: Policy<L>> {
   shared: &'a Shared<T, L, Y>,
   into: &'a mut Vec<Received<T, L>>,
   quota: Quota<L>,
   wait: Arrival<L>,
+  answered: bool,
+}
+
+impl<T, L: Lane, Y: Policy<L>> RecvMany<'_, T, L, Y> {
+  #[inline]
+  pub(crate) fn answered(&self) -> bool {
+    self.answered
+  }
+
+  #[inline]
+  pub(crate) fn poll_wait(
+    &mut self,
+    cx: &mut Context<'_>,
+  ) -> Poll<Result<NonZeroUsize, RecvManyError>> {
+    self
+      .wait
+      .poll(self.shared, &self.quota, cx, &mut *self.into)
+  }
 }
 
 /// No field is pinned: the future moves items out, never keeps one in place.
@@ -1773,11 +1797,17 @@ impl<T, L: Lane, Y: Policy<L>> Unpin for RecvMany<'_, T, L, Y> {}
 impl<T, L: Lane, Y: Policy<L>> Future for RecvMany<'_, T, L, Y> {
   type Output = Result<NonZeroUsize, RecvManyError>;
 
+  #[inline]
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    this
-      .wait
-      .poll(this.shared, &this.quota, cx, &mut *this.into)
+    if this.answered() {
+      polled_after_answer("RecvMany");
+    }
+    let polled = this.poll_wait(cx);
+    if polled.is_ready() {
+      this.answered = true;
+    }
+    polled
   }
 }
 
@@ -1797,10 +1827,27 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for RecvMany<'_, T, L, Y> {
 }
 
 /// The future of [`Receiver::recv`].
+///
+/// # Panics
+///
+/// Where it is polled after it has answered.
 #[must_use = "a future does nothing unless polled"]
 pub struct Recv<'a, T, L: Lane, Y: Policy<L>> {
   shared: &'a Shared<T, L, Y>,
   wait: Arrival<L>,
+  answered: bool,
+}
+
+impl<T, L: Lane, Y: Policy<L>> Recv<'_, T, L, Y> {
+  #[inline]
+  pub(crate) fn answered(&self) -> bool {
+    self.answered
+  }
+
+  #[inline]
+  pub(crate) fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<Result<Received<T, L>, Ended>> {
+    self.wait.poll_one(self.shared, cx)
+  }
 }
 
 /// No field is pinned.
@@ -1809,9 +1856,17 @@ impl<T, L: Lane, Y: Policy<L>> Unpin for Recv<'_, T, L, Y> {}
 impl<T, L: Lane, Y: Policy<L>> Future for Recv<'_, T, L, Y> {
   type Output = Result<Received<T, L>, Ended>;
 
+  #[inline]
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    this.wait.poll_one(this.shared, cx)
+    if this.answered() {
+      polled_after_answer("Recv");
+    }
+    let polled = this.poll_wait(cx);
+    if polled.is_ready() {
+      this.answered = true;
+    }
+    polled
   }
 }
 
@@ -1829,10 +1884,22 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Recv<'_, T, L, Y> {
 }
 
 /// The future of [`Receiver::recv_many_until`].
+///
+/// # Panics
+///
+/// Where it is polled after it has answered.
 #[must_use = "a future does nothing unless polled"]
 pub struct RecvManyUntil<'a, T, L: Lane, Y: Policy<L>, F> {
   door: RecvManyDoor<'a, T, L, Y>,
   until: Until<Batch<'a, T, L>, RecvMany<'a, T, L, Y>, F>,
+}
+
+impl<T, L: Lane, Y: Policy<L>, F> RecvManyUntil<'_, T, L, Y, F> {
+  #[cfg(feature = "futures-core")]
+  #[inline]
+  pub(crate) fn answered(&self) -> bool {
+    self.until.answered()
+  }
 }
 
 /// Where a batch goes, and its quota, until the first poll hands them to the wait.
@@ -1852,9 +1919,10 @@ impl<T, L: Lane, Y: Policy<L>, F: Unpin> Unpin for RecvManyUntil<'_, T, L, Y, F>
 impl<T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for RecvManyUntil<'_, T, L, Y, F> {
   type Output = Result<NonZeroUsize, RecvManyTimeoutError>;
 
+  #[inline]
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    this.until.poll(&this.door, cx)
+    this.until.poll(&this.door, "RecvManyUntil", cx)
   }
 }
 
@@ -1891,8 +1959,8 @@ impl<'a, T, L: Lane, Y: Policy<L>> Door for RecvManyDoor<'a, T, L, Y> {
   }
 
   fn wait(wait: &mut RecvMany<'a, T, L, Y>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    Pin::new(wait)
-      .poll(cx)
+    wait
+      .poll_wait(cx)
       .map(|verdict| verdict.map_err(RecvManyTimeoutError::from))
   }
 
@@ -1910,10 +1978,22 @@ impl<T, L: Lane, Y: Policy<L>, F> fmt::Debug for RecvManyUntil<'_, T, L, Y, F> {
 }
 
 /// The future of [`Receiver::recv_until`].
+///
+/// # Panics
+///
+/// Where it is polled after it has answered.
 #[must_use = "a future does nothing unless polled"]
 pub struct RecvUntil<'a, T, L: Lane, Y: Policy<L>, F> {
   door: RecvDoor<'a, T, L, Y>,
   until: Until<(), Recv<'a, T, L, Y>, F>,
+}
+
+impl<T, L: Lane, Y: Policy<L>, F> RecvUntil<'_, T, L, Y, F> {
+  #[cfg(feature = "futures-core")]
+  #[inline]
+  pub(crate) fn answered(&self) -> bool {
+    self.until.answered()
+  }
 }
 
 /// The receive with a limit, as the driver takes it.
@@ -1927,9 +2007,10 @@ impl<T, L: Lane, Y: Policy<L>, F: Unpin> Unpin for RecvUntil<'_, T, L, Y, F> {}
 impl<T, L: Lane, Y: Policy<L>, F: Future + Unpin> Future for RecvUntil<'_, T, L, Y, F> {
   type Output = Result<Received<T, L>, RecvTimeoutError>;
 
+  #[inline]
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    this.until.poll(&this.door, cx)
+    this.until.poll(&this.door, "RecvUntil", cx)
   }
 }
 
@@ -1956,8 +2037,8 @@ impl<'a, T, L: Lane, Y: Policy<L>> Door for RecvDoor<'a, T, L, Y> {
   }
 
   fn wait(wait: &mut Recv<'a, T, L, Y>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    Pin::new(wait)
-      .poll(cx)
+    wait
+      .poll_wait(cx)
       .map(|verdict| verdict.map_err(RecvTimeoutError::from))
   }
 
