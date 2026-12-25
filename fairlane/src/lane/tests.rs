@@ -197,6 +197,19 @@ mod serde_tests {
   }
 
   #[test]
+  fn serde_refuses_two_lanes_of_one_name_before_reading() {
+    for input in [r#"{"twin":1}"#, r#"{"twin":1,"twin":2}"#] {
+      let error = serde_json::from_str::<PerLane<u32, Twins>>(input).unwrap_err();
+      assert!(
+        error.to_string().contains(
+          "lanes 0 and 1 are both named `twin`: a table keyed by name cannot tell them apart"
+        ),
+        "{input}: {error}"
+      );
+    }
+  }
+
+  #[test]
   fn serde_refuses_a_duplicate_lane() {
     let error = serde_json::from_str::<PerLane<u32, Urgency>>(
       r#"{"interactive":1,"batch":2,"batch":5,"bulk":3}"#,

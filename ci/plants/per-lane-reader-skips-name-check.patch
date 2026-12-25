@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/lane/serde_impls.rs b/fairlane/src/lane/serde_impls.rs
+index bcb29da..517053c 100644
+--- a/fairlane/src/lane/serde_impls.rs
++++ b/fairlane/src/lane/serde_impls.rs
+@@ -82,7 +82,6 @@ impl fmt::Display for SharedName {
+ 
+ impl<'de, T: Deserialize<'de>, L: Lane> Deserialize<'de> for PerLane<T, L> {
+   fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+-    check_vocabulary::<L>().map_err(de::Error::custom)?;
+     deserializer.deserialize_map(PerLaneVisitor(PhantomData))
+   }
+ }
