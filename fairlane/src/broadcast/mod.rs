@@ -106,6 +106,16 @@ pub enum TrySendError<T> {
   NoSubscribers(T),
 }
 
+impl<T> TrySendError<T> {
+  /// The item that was not sent.
+  #[inline]
+  pub fn into_inner(self) -> T {
+    match self {
+      Self::Full(item) | Self::NoSubscribers(item) => item,
+    }
+  }
+}
+
 impl<T> fmt::Debug for TrySendError<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
@@ -135,6 +145,16 @@ pub enum RouteError<T> {
   /// None of the permit's subscribers took the message, each having left since the permit was
   /// granted: where [`Permit::send`] answers [`SendError`].
   NoSubscribers(T),
+}
+
+impl<T> RouteError<T> {
+  /// The item that was not sent.
+  #[inline]
+  pub fn into_inner(self) -> T {
+    match self {
+      Self::WrongLane(item) | Self::NoSubscribers(item) => item,
+    }
+  }
 }
 
 impl<T> fmt::Debug for RouteError<T> {

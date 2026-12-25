@@ -104,6 +104,16 @@ pub enum TrySendError<T> {
   Closed(T),
 }
 
+impl<T> TrySendError<T> {
+  /// The item that was not sent.
+  #[inline]
+  pub fn into_inner(self) -> T {
+    match self {
+      Self::Full(item) | Self::Closed(item) => item,
+    }
+  }
+}
+
 impl<T> fmt::Debug for TrySendError<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
@@ -134,6 +144,16 @@ pub enum RouteError<T> {
   /// positions and closed alone: where [`Permit::send`](crate::Permit::send) answers
   /// [`SendError`].
   Closed(T),
+}
+
+impl<T> RouteError<T> {
+  /// The item that was not sent.
+  #[inline]
+  pub fn into_inner(self) -> T {
+    match self {
+      Self::WrongLane(item) | Self::Closed(item) => item,
+    }
+  }
 }
 
 impl<T> fmt::Debug for RouteError<T> {
