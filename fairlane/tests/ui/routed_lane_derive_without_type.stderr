@@ -1,0 +1,5 @@
+error: `lane(…)` takes `type = "…"` and optionally `derive(…)`
+ --> tests/ui/routed_lane_derive_without_type.rs:2:12
+  |
+2 | #[fairlane(lane(derive(PartialOrd, Ord)))]
+  |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

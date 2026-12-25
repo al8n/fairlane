@@ -1,0 +1,5 @@
+error: `crate = "Urgency::fairlane"` begins with `Urgency`, the name of the enum this derive is on, which would be read in its place: write `crate = "::Urgency::fairlane"`
+ --> tests/ui/lane_crate_named_like_enum.rs:2:20
+  |
+2 | #[fairlane(crate = "Urgency::fairlane")]
+  |                    ^^^^^^^^^^^^^^^^^^^

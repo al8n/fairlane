@@ -43,6 +43,14 @@ pub(crate) fn lane(input: &DeriveInput) -> syn::Result<TokenStream> {
     ));
   }
   let lanes = read::variants(&data.variants, Derive::Lane, &mut errors);
+  if let Some(krate) = &words.krate {
+    read::crate_named_like(
+      krate,
+      &input.ident,
+      "the name of the enum this derive is on",
+      &mut errors,
+    );
+  }
   errors.finish()?;
 
   let ident = &input.ident;
@@ -93,6 +101,14 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
     ));
   }
   read::shadowing(&input.generics, ident, &mut errors);
+  if let Some(krate) = &words.krate {
+    read::crate_named_like(
+      krate,
+      ident,
+      "the name of the message this derive is on",
+      &mut errors,
+    );
+  }
   // The lane enum's name, where it is known: the `lane` word's, or the default where no `lane` is
   // given. A `lane` refused leaves it unknown, and the check against it unmade.
   let known = match (&words.lane, words.lane_given) {
@@ -102,8 +118,15 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
   };
   if let Some(lane_enum) = &known {
     read::named_like_the_lane_enum(&input.generics, lane_enum, &mut errors);
-    if let Some(krate) = &words.krate {
-      read::crate_named_like_the_lane_enum(krate, lane_enum, &mut errors);
+    if let Some(krate) = &words.krate
+      && lane_enum.unraw() != message
+    {
+      read::crate_named_like(
+        krate,
+        lane_enum,
+        "the name of the lane enum this derive writes",
+        &mut errors,
+      );
     }
   }
   errors.finish()?;
@@ -111,6 +134,7 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
   // `format_ident!` keeps the message's span, and so its edition, and leaves a raw prefix out:
   // `r#Type` gives `TypeLane`.
   let lane_enum = words.lane.unwrap_or_else(|| format_ident!("{}Lane", ident));
+  let extra_derives = words.derives;
   let krate = root(words.krate);
   let vis = &input.vis;
   // The lane set is exactly as open as the message, and as visible in the docs.
@@ -179,6 +203,7 @@ pub(crate) fn routed(input: &DeriveInput) -> syn::Result<TokenStream> {
       ::core::cmp::Eq,
       ::core::hash::Hash,
       ::core::fmt::Debug
+      #( , #extra_derives )*
     )]
     #vis enum #lane_enum {
       #( #[doc = #docs] #lane_lints #variants, )*

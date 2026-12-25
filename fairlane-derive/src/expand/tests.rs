@@ -706,11 +706,11 @@ fn refuses_a_lane_word_that_names_no_lane_enum() {
     ),
     (
       parse_quote! { #[fairlane(lane())] enum Job { One } },
-      "`lane(…)` takes `type = \"…\"`",
+      "`lane(…)` takes `type = \"…\"` and optionally `derive(…)`",
     ),
     (
       parse_quote! { #[fairlane(lane(name = "Prio"))] enum Job { One } },
-      "unknown word `name` in `lane(…)`: it takes `type = \"…\"`\n`lane(…)` takes `type = \"…\"`",
+      "unknown word `name` in `lane(…)`: it takes `type = \"…\"` and `derive(…)`\n`lane(…)` takes `type = \"…\"` and optionally `derive(…)`",
     ),
     (
       parse_quote! { #[fairlane(lane = "Job")] enum Job { One } },
@@ -915,7 +915,7 @@ fn reports_every_refused_word_of_an_attribute() {
        {on_a_variant}"
     )
   );
-  let in_lane = "in `lane(…)`: it takes `type = \"…\"`";
+  let in_lane = "in `lane(…)`: it takes `type = \"…\"` and `derive(…)`";
   assert_eq!(
     routed_refusal(parse_quote! { #[fairlane(lane(x, type = "Prio", y))] enum Job { One } }),
     format!("unknown word `x` {in_lane}\nunknown word `y` {in_lane}")
@@ -935,7 +935,12 @@ const SHORT: &str = "`lane = \"…\"` names the lane enum this derive writes: it
                      identifier, such as `lane = \"Urgency\"`";
 const LONG: &str = "`lane(type = \"…\")` names the lane enum this derive writes: it takes one \
                     identifier, such as `lane(type = \"Urgency\")`";
-const LANE_LIST: &str = "`lane(…)` takes `type = \"…\"`";
+const LANE_LIST: &str = "`lane(…)` takes `type = \"…\"` and optionally `derive(…)`";
+const DERIVE_LIST: &str =
+  "`derive` takes a list of derives in parentheses: `derive(PartialOrd, Ord)`";
+const EMPTY_DERIVES: &str = "`derive(…)` needs at least one derive: `derive(PartialOrd, Ord)`";
+const DERIVE_PATH: &str =
+  "`derive(…)` takes paths to derive macros, such as `PartialOrd` or `serde::Serialize`";
 const NO_VALUE: &str = "`express` takes no value";
 const EMPTY_NAME: &str = "a lane's name cannot be empty";
 const NOT_A_LIST: &str = "`#[fairlane]` takes its words in parentheses: `#[fairlane(…)]`";
@@ -963,7 +968,11 @@ fn on_a_variant(word: &str) -> String {
 }
 
 fn in_lane(word: &str) -> String {
-  format!("unknown word `{word}` in `lane(…)`: it takes `type = \"…\"`")
+  format!("unknown word `{word}` in `lane(…)`: it takes `type = \"…\"` and `derive(…)`")
+}
+
+fn already_on_lane(name: &str) -> String {
+  format!("`{name}` is on the lane enum already")
 }
 
 fn on_a_field(word: &str) -> String {
@@ -1012,6 +1021,20 @@ fn raw_segment(keyword: &str) -> String {
 fn crate_like_the_lane_enum(path: &str, lane: &str) -> String {
   format!(
     "`crate = \"{path}\"` begins with `{lane}`, the name of the lane enum this derive writes, \
+     which would be read in its place: write `crate = \"::{path}\"`"
+  )
+}
+
+fn crate_like_the_message(path: &str, message: &str) -> String {
+  format!(
+    "`crate = \"{path}\"` begins with `{message}`, the name of the message this derive is on, \
+     which would be read in its place: write `crate = \"::{path}\"`"
+  )
+}
+
+fn crate_like_the_enum(path: &str, name: &str) -> String {
+  format!(
+    "`crate = \"{path}\"` begins with `{name}`, the name of the enum this derive is on, \
      which would be read in its place: write `crate = \"::{path}\"`"
   )
 }
@@ -1714,6 +1737,95 @@ fn every_refusal_is_reported_word_by_word() {
       parse_quote! { enum Urgency { __fairlane_One } },
       &[&reserved("__fairlane_One")],
     ),
+    // `lane(type = "…", derive(…))`: order free, trailing comma allowed, duplicate user derive
+    // left to rustc; missing `type`, `derive` twice, empty list, non-list, non-path, and the six
+    // already-present derives plus `Lane` (by last segment) are refused.
+    routed_row(
+      parse_quote! { #[fairlane(lane(type = "Prio", derive(PartialOrd, Ord)))] enum Job { One } },
+      &[],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(derive(PartialOrd, ::core::cmp::Ord,), type = "Prio"))] enum Job { One } },
+      &[],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(type = "Prio", derive(Ord, Ord)))] enum Job { One } },
+      &[],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(derive(PartialOrd, Ord)))] enum Job { One } },
+      &[LANE_LIST],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(type = "Prio", derive(PartialOrd), derive(Ord)))] enum Job { One } },
+      &[&twice("derive")],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(type = "Prio", derive()))] enum Job { One } },
+      &[EMPTY_DERIVES],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(type = "Prio", derive))] enum Job { One } },
+      &[DERIVE_LIST],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(type = "Prio", derive = "Ord"))] enum Job { One } },
+      &[DERIVE_LIST],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(type = "Prio", derive::<u8>))] enum Job { One } },
+      &[DERIVE_LIST],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane(type = "Prio", derive(7, "Ord", Ord<u8>)))] enum Job { One } },
+      &[DERIVE_PATH, DERIVE_PATH, DERIVE_PATH],
+    ),
+    routed_row(
+      parse_quote! {
+        #[fairlane(lane(type = "Prio", derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Lane)))]
+        enum Job { One }
+      },
+      &[
+        &already_on_lane("Clone"),
+        &already_on_lane("Copy"),
+        &already_on_lane("PartialEq"),
+        &already_on_lane("Eq"),
+        &already_on_lane("Hash"),
+        &already_on_lane("Debug"),
+        &already_on_lane("Lane"),
+      ],
+    ),
+    routed_row(
+      parse_quote! {
+        #[fairlane(lane(type = "Prio", derive(::core::fmt::Debug, fairlane::Lane)))]
+        enum Job { One }
+      },
+      &[&already_on_lane("Debug"), &already_on_lane("Lane")],
+    ),
+    // Relative `crate = "…"` beginning with the derived enum's own name is refused in both derives.
+    routed_row(
+      parse_quote! { #[fairlane(crate = "Job::fairlane")] enum Job { One } },
+      &[&crate_like_the_message("Job::fairlane", "Job")],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(crate = "::Job::fairlane")] enum Job { One } },
+      &[],
+    ),
+    routed_row(
+      parse_quote! { #[fairlane(lane = "Job", crate = "Job::fairlane")] enum Job { One } },
+      &[
+        "`lane` names the lane enum, which cannot take the message's own name `Job`",
+        &crate_like_the_message("Job::fairlane", "Job"),
+      ],
+    ),
+    lane_row(
+      parse_quote! { #[fairlane(crate = "Urgency::fairlane")] enum Urgency { One } },
+      &[&crate_like_the_enum("Urgency::fairlane", "Urgency")],
+    ),
+    lane_row(
+      parse_quote! { #[fairlane(crate = "::Urgency::fairlane")] enum Urgency { One } },
+      &[],
+    ),
   ];
   for (derive, input, expected) in rows {
     let mut expected = expected;
@@ -1725,4 +1837,20 @@ fn every_refusal_is_reported_word_by_word() {
       quote::ToTokens::to_token_stream(&input)
     );
   }
+}
+
+#[test]
+fn lane_derive_appends_extra_derives_to_the_lane_enum() {
+  let out = routed_expansion(parse_quote! {
+    #[fairlane(lane(derive(PartialOrd, ::core::cmp::Ord,), type = "Prio"))]
+    enum Job {
+      One(u8),
+      Two,
+    }
+  });
+  assert!(
+    out.contains(":: core :: fmt :: Debug , PartialOrd , :: core :: cmp :: Ord"),
+    "{out}"
+  );
+  assert!(out.contains("enum Prio"), "{out}");
 }

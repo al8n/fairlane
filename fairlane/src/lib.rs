@@ -91,10 +91,11 @@ pub use snapshot::Snapshot;
 ///
 /// It refuses, each by name, at compile time: an item that is not an enum; generic parameters; an
 /// enum with no variant, or with more than 256; a variant with fields; a variant with a
-/// discriminant; an express lane behind one that is not; two lanes of one name; an unknown word; a
-/// word given twice; `express` given a value; `name` or `crate` given no string, or a string with a
-/// suffix; a `crate` that is not a module's path, that has a path keyword where Rust takes none, or
-/// a keyword of any edition not written raw (`r#async`); a word on a generic parameter or on a
+/// discriminant; an express lane behind one that is not; an empty `name`; two lanes of one name;
+/// an unknown word; a word given twice; `express` given a value; `name` or `crate` given no
+/// string, or a string with a suffix; a `crate` that is not a module's path, that has a path
+/// keyword where Rust takes none, a keyword of any edition not written raw (`r#async`), or a
+/// relative path that begins with the enum's own name; a word on a generic parameter or on a
 /// field; an attribute inside the where clause, which the derive copies onto its impl; a name
 /// beginning with `__fairlane` where the derive declares a name from the enum.
 ///
@@ -159,8 +160,8 @@ pub use fairlane_derive::Lane;
 /// - is named `<Message>Lane`, unless `lane = "…"` names it, and has the message's visibility, in
 ///   the message's module. An item of that name already there is a clash that `lane = "…"`
 ///   resolves;
-/// - derives `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash` and `Debug`, and has a doc line on itself
-///   and on each lane;
+/// - derives `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash` and `Debug`, plus any derives listed in
+///   `lane(type = "…", derive(…))`, and has a doc line on itself and on each lane;
 /// - has no generic parameter, whatever the message has: `Job<u8>` and `Job<String>` share
 ///   `JobLane`;
 /// - takes `#[non_exhaustive]` and `#[doc(hidden)]` from the message, and its lint levels, and no
@@ -175,8 +176,12 @@ pub use fairlane_derive::Lane;
 ///
 /// The words, all in one `#[fairlane(…)]` attribute:
 ///
-/// - on the enum, `lane = "…"`, or its long form `lane(type = "…")`: the lane enum's name, one
-///   identifier;
+/// - on the enum, `lane = "…"`, or its long form `lane(type = "…", derive(…))`: the lane enum's
+///   name, one identifier (`type` is required in the long form), and optionally a comma-separated
+///   list of extra derive paths appended to the lane enum's `#[derive(…)]` (in any order). No
+///   attribute can be added on the lane enum or on its variants (such as `#[default]` or
+///   `#[serde(rename_all = "…")]`): a derived `serde::Serialize` writes the variants' names and
+///   not their [`as_str`](Lane::as_str);
 /// - on the enum, `crate = "…"`: the path to this crate, for a crate that re-exports it;
 /// - on a variant, `express`: its lane is express unless its options say otherwise. Express lanes
 ///   come first;
@@ -186,16 +191,19 @@ pub use fairlane_derive::Lane;
 /// It refuses, each by name, at compile time: an item that is not an enum; an enum with no
 /// variant, or with more than 256; a `lane` that is not one identifier in a string, that is the
 /// message's own name, or that is a Rust keyword in any edition, since the derive cannot know the
-/// caller's (a keyword's raw form, such as `r#gen`, names the lane enum); an express lane behind
-/// one that is not; two lanes of one name; an unknown word; a word given twice; `express` given a
-/// value; `name` or `crate` given no string; a string with a suffix, for any word; a `crate` that
-/// is not a module's path, that has a path keyword where Rust takes none, or a keyword of any
-/// edition not written raw (`r#async`); a word on a field or on a generic parameter; an attribute
-/// inside a bound or the where clause, which the derive copies onto its impl, where a derive
-/// helper's attribute would be out of scope (an expression there is copied as written, and not
-/// read); a name beginning with `__fairlane` where the derive declares a name from the message; a
-/// type parameter named like the message; a const parameter named like the lane enum; a relative
-/// `crate` path that begins with the lane enum's name.
+/// caller's (a keyword's raw form, such as `r#gen`, names the lane enum); `derive` in `lane(…)`
+/// given twice, with no parentheses or with a value, empty, with an item that is not a path, or
+/// naming `Lane` or one of the six derives already written on the lane enum by its last segment;
+/// an express lane behind one that is not; an empty `name`; two lanes of one name; an unknown
+/// word; a word given twice; `express` given a value; `name` or `crate` given no string; a string
+/// with a suffix, for any word; a `crate` that is not a module's path, that has a path keyword
+/// where Rust takes none, or a keyword of any edition not written raw (`r#async`); a word on a
+/// field or on a generic parameter; an attribute inside a bound or the where clause, which the
+/// derive copies onto its impl, where a derive helper's attribute would be out of scope (an
+/// expression there is copied as written, and not read); a name beginning with `__fairlane` where
+/// the derive declares a name from the message; a type parameter named like the message; a const
+/// parameter named like the lane enum; a relative `crate` path that begins with the message's own
+/// name or the lane enum's name.
 ///
 /// It reports, in one pass, a refusal for every word it can read. A refused word may hide the
 /// checks that depend on it: the value of a `lane` or `type` given twice, against the message's
@@ -216,7 +224,8 @@ pub use fairlane_derive::Lane;
 /// - identifiers beginning with `__fairlane` are reserved for fairlane's derives: every private
 ///   name a derive binds or writes begins with `__fairlane_`. The public names this derive writes
 ///   are the lane enum, named by `lane = "…"` or `<Message>Lane`, with its variants, and the trait
-///   impls: `Routed` for the message, and for the lane enum `Lane` and the six it derives. Where
+///   impls: `Routed` for the message, and for the lane enum `Lane`, the six it derives, and any
+///   extra derives listed in `lane(type = "…", derive(…))`. Where
 ///   the derive declares a name from the input, the message, its generic parameters, variants and
 ///   fields, `lane`, `type` and the segments of `crate = "…"`, none may begin with `__fairlane`. A
 ///   reserved name anywhere else in the message, in a type, an expression, an attribute or a macro,
@@ -232,9 +241,9 @@ pub use fairlane_derive::Lane;
 ///   in `Slot<JobLane>`, and change what the message's own types mean. The derive does not read
 ///   those types, so it refuses the name even where each use reads the const, as in
 ///   `[u8; JobLane]`. Rename the parameter, or name the lane enum with `lane = "…"`;
-/// - a relative `crate = "…"` path may not begin with the lane enum's name: written beside the
-///   message, the lane enum would be read in the path's place. Write the path from the crate root,
-///   as `crate = "::JobLane"`.
+/// - a relative `crate = "…"` path may not begin with the message's own name or the lane enum's
+///   name: in the message's module, that enum would be read in the path's place. Write the path
+///   from the crate root, as `crate = "::Job"` or `crate = "::JobLane"`.
 ///
 /// The code it writes reaches `core` by its absolute path, `::core`, and calls the built-in
 /// attributes it writes by their names: `derive`, `inline`, `doc`, `automatically_derived` and the
