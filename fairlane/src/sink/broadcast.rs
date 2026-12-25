@@ -88,13 +88,18 @@ impl<T, L: Lane, Y: Policy<L>> Target for Broadcast<T, L, Y> {
   }
 
   #[inline]
+  fn held(item: T) -> SinkError<T> {
+    SinkError::Held(item)
+  }
+
+  #[inline]
   fn not_ready(item: T) -> SinkError<T> {
     SinkError::NotReady(item)
   }
 
   #[inline]
-  fn closed(item: Option<T>) -> SinkError<T> {
-    SinkError::Closed(item)
+  fn sink_closed(item: Option<T>) -> SinkError<T> {
+    SinkError::SinkClosed(item)
   }
 }
 
@@ -113,14 +118,22 @@ pub enum SinkError<T> {
   /// [`NoSubscribers`](crate::broadcast::NoSubscribers) says, or each one the sink held room in
   /// has left since. It is not final until the sink is closed: after a
   /// [`subscribe`](Broadcast::subscribe), the sink reserves again. Once its `poll_close` has
-  /// completed, `poll_ready` and `start_send` answer [`Closed`](Self::Closed), even after a
-  /// subscriber joins. The item, or the message the sink held, comes back where there was one.
+  /// completed, `poll_ready` and `start_send` answer [`SinkClosed`](Self::SinkClosed), even after
+  /// a subscriber joins. The item comes back where there was one.
   NoSubscribers(Option<T>),
+  /// The sink was closed, by `poll_close`. It is final. The item comes back where there was one.
+  SinkClosed(Option<T>),
+  /// The message a [`RoutedSink`] held was refused, because no subscriber took it: from
+  /// `poll_ready`, `poll_flush` or `poll_close`. It carries the message that an earlier
+  /// `start_send` took. So, through futures-util's `SinkExt`, a `send(msg)` refused at its flush
+  /// hands back `msg` itself; and a `send(msg)` or `feed(msg)` refused at its `poll_ready` hands
+  /// back an earlier message, and drops `msg` with its future. It is not final: after a
+  /// [`subscribe`](Broadcast::subscribe), the sink takes items again, unless `poll_close` answered
+  /// it, which closes the sink all the same.
+  Held(T),
   /// `start_send` with no room held, on a [`LaneSink`], or with a message still held, on a
   /// [`RoutedSink`]: `poll_ready` had not answered ready. The item comes back.
   NotReady(T),
-  /// The sink was closed, by `poll_close`. It is final. The item comes back where there was one.
-  Closed(Option<T>),
 }
 
 impl<T> SinkError<T> {
@@ -128,8 +141,8 @@ impl<T> SinkError<T> {
   #[inline]
   pub fn into_inner(self) -> Option<T> {
     match self {
-      Self::NoSubscribers(item) | Self::Closed(item) => item,
-      Self::NotReady(item) => Some(item),
+      Self::NoSubscribers(item) | Self::SinkClosed(item) => item,
+      Self::Held(item) | Self::NotReady(item) => Some(item),
     }
   }
 }
@@ -139,9 +152,10 @@ impl<T> fmt::Debug for SinkError<T> {
     match self {
       Self::NoSubscribers(Some(_)) => f.write_str("NoSubscribers(Some(..))"),
       Self::NoSubscribers(None) => f.write_str("NoSubscribers(None)"),
+      Self::SinkClosed(Some(_)) => f.write_str("SinkClosed(Some(..))"),
+      Self::SinkClosed(None) => f.write_str("SinkClosed(None)"),
+      Self::Held(_) => f.write_str("Held(..)"),
       Self::NotReady(_) => f.write_str("NotReady(..)"),
-      Self::Closed(Some(_)) => f.write_str("Closed(Some(..))"),
-      Self::Closed(None) => f.write_str("Closed(None)"),
     }
   }
 }
@@ -150,8 +164,9 @@ impl<T> fmt::Display for SinkError<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
       Self::NoSubscribers(_) => fmt::Display::fmt(&NO_SUBSCRIBERS, f),
+      Self::SinkClosed(_) => f.write_str("the sink was closed"),
+      Self::Held(_) => f.write_str("the message the sink held was refused"),
       Self::NotReady(_) => fmt::Display::fmt(&super::SinkError::NotReady(()), f),
-      Self::Closed(_) => f.write_str("the sink was closed"),
     }
   }
 }
@@ -184,7 +199,7 @@ impl<T> core::error::Error for SinkError<T> {}
 /// line, and then of its handle on the broadcast. It closes no channel: the broadcast lets go of
 /// its subscribers once its last handle, and every reserve and permit made from one, is gone, as
 /// always. After it, [`get_ref`](Self::get_ref) answers `None`, `poll_ready` and `start_send`
-/// answer [`Closed`](SinkError::Closed), and `poll_flush` and `poll_close` are ready.
+/// answer [`SinkClosed`](SinkError::SinkClosed), and `poll_flush` and `poll_close` are ready.
 ///
 /// # Cancel safety
 ///
@@ -250,7 +265,7 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for LaneSink<T, L, Y> {
 /// commits there and then, as [`Permit::send`] does: it never waits for room. Where it has none,
 /// the sink keeps the message, and its next `poll_ready`, `poll_flush` or `poll_close` waits for
 /// room in that lane of every subscriber and commits it, or hands it back in
-/// [`NoSubscribers`](SinkError::NoSubscribers) where no subscriber took it. The sink holds one
+/// [`Held`](SinkError::Held) where no subscriber took it. The sink holds one
 /// message at most, and reserves in no other lane: a full lane holds back this sink's later
 /// messages, and no sender of another lane. A sink that waits is a send that waits, as a
 /// [`LaneSink`] that waits is, and room it was granted is taken from other senders of that lane
@@ -258,10 +273,10 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for LaneSink<T, L, Y> {
 /// held is refused by name, [`SinkError::NotReady`].
 ///
 /// `poll_close` commits the message the sink holds, waiting for room as `poll_flush` does, or
-/// hands it back in [`NoSubscribers`](SinkError::NoSubscribers) where no subscriber took it; then
+/// hands it back in [`Held`](SinkError::Held) where no subscriber took it; then
 /// it lets go of its handle on the broadcast, all the same. It closes no channel. After it,
 /// [`get_ref`](Self::get_ref) answers `None`, `poll_ready` and `start_send` answer
-/// [`Closed`](SinkError::Closed), and `poll_flush` and `poll_close` are ready.
+/// [`SinkClosed`](SinkError::SinkClosed), and `poll_flush` and `poll_close` are ready.
 ///
 /// # Cancel safety
 ///

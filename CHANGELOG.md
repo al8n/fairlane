@@ -9,6 +9,10 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 
 ## Unreleased
 
+- `sink::SinkError` and `broadcast::SinkError` gain `SinkClosed(Option<T>)` (final, after
+  `poll_close`; renamed from `broadcast::SinkError::Closed`) and `Held(T)` (the message
+  a routed sink held was refused by `poll_ready`, `poll_flush` or `poll_close`; not final, unless
+  `poll_close` answered it). `sink::SinkError::Closed` now means the lane is closed alone.
 - A door's future panics by its name where it is polled after it has answered `Ready`, as an
   `async fn` does, and implements `FusedFuture` behind `futures-core`. `RecvStream` still answers
   `None` once ended, and a closed sink still answers its error.

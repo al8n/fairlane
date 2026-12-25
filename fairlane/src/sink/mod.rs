@@ -77,10 +77,12 @@ pub(crate) trait Target {
   ) -> Result<Self::Unit, (Untaken, Self::Handle)>;
   /// The sink's error where the target refused, with the item where there was one.
   fn refused(item: Option<Self::Item>) -> Self::Error;
+  /// The sink's error where a message a routed sink held was refused.
+  fn held(item: Self::Item) -> Self::Error;
   /// The sink's error where `start_send` came before `poll_ready` had answered ready.
   fn not_ready(item: Self::Item) -> Self::Error;
   /// The sink's error where `poll_close` has closed the sink, with the item where there was one.
-  fn closed(item: Option<Self::Item>) -> Self::Error;
+  fn sink_closed(item: Option<Self::Item>) -> Self::Error;
 }
 
 /// The commit through room a sink holds: the seam's second half, apart from the first, since a
@@ -105,16 +107,17 @@ pub(crate) enum Untaken {
 }
 
 /// Commits `item` through `unit`, as [`Commit::send`] does, and keeps the handle it hands back in
-/// `spare`, for the sink's next item. Where the commit unwinds, the handle goes with the unwind,
-/// and the sink's next item takes a fresh one.
+/// `spare`, for the sink's next item. Hands the item back where the target refused it, for the
+/// caller to name the error. Where the commit unwinds, the handle goes with the unwind, and the
+/// sink's next item takes a fresh one.
 fn commit<G: Commit>(
   spare: &mut Option<G::Handle>,
   unit: G::Unit,
   item: G::Item,
-) -> Result<(), G::Error> {
+) -> Result<(), G::Item> {
   let (sent, handle) = G::send(unit, item);
   *spare = handle;
-  sent.map_err(|item| G::refused(Some(item)))
+  sent
 }
 
 impl<T, L: Lane, Y: Policy<L>> Target for Sender<T, L, Y> {
@@ -185,13 +188,18 @@ impl<T, L: Lane, Y: Policy<L>> Target for Sender<T, L, Y> {
   }
 
   #[inline]
+  fn held(item: T) -> SinkError<T> {
+    SinkError::Held(item)
+  }
+
+  #[inline]
   fn not_ready(item: T) -> SinkError<T> {
     SinkError::NotReady(item)
   }
 
   #[inline]
-  fn closed(item: Option<T>) -> SinkError<T> {
-    SinkError::Closed(item)
+  fn sink_closed(item: Option<T>) -> SinkError<T> {
+    SinkError::SinkClosed(item)
   }
 }
 
@@ -207,9 +215,17 @@ impl<T, L: Lane, Y: Policy<L>> Commit for Sender<T, L, Y> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SinkError<T> {
   /// The lane is closed: a [`LaneSink`]'s own lane, or the lane of the message a [`RoutedSink`]
-  /// sent or held. Or the sink was closed, by `poll_close`. The item, or the message the sink
-  /// held, comes back where there was one.
+  /// was given in `start_send`. The item comes back where there was one.
   Closed(Option<T>),
+  /// The sink was closed, by `poll_close`. It is final. The item comes back where there was one.
+  SinkClosed(Option<T>),
+  /// The message a [`RoutedSink`] held was refused, because its lane is closed: from `poll_ready`,
+  /// `poll_flush` or `poll_close`. It carries the message that an earlier `start_send` took. So,
+  /// through futures-util's `SinkExt`, a `send(msg)` refused at its flush hands back `msg` itself;
+  /// and a `send(msg)` or `feed(msg)` refused at its `poll_ready` hands back an earlier message,
+  /// and drops `msg` with its future. It is not final: the sink still sends to its other lanes,
+  /// unless `poll_close` answered it, which closes the sink all the same.
+  Held(T),
   /// `start_send` with no room held, on a [`LaneSink`], or with a message still held, on a
   /// [`RoutedSink`]: `poll_ready` had not answered ready. The item comes back.
   NotReady(T),
@@ -220,8 +236,8 @@ impl<T> SinkError<T> {
   #[inline]
   pub fn into_inner(self) -> Option<T> {
     match self {
-      Self::Closed(item) => item,
-      Self::NotReady(item) => Some(item),
+      Self::Closed(item) | Self::SinkClosed(item) => item,
+      Self::Held(item) | Self::NotReady(item) => Some(item),
     }
   }
 }
@@ -231,6 +247,9 @@ impl<T> fmt::Debug for SinkError<T> {
     match self {
       Self::Closed(Some(_)) => f.write_str("Closed(Some(..))"),
       Self::Closed(None) => f.write_str("Closed(None)"),
+      Self::SinkClosed(Some(_)) => f.write_str("SinkClosed(Some(..))"),
+      Self::SinkClosed(None) => f.write_str("SinkClosed(None)"),
+      Self::Held(_) => f.write_str("Held(..)"),
       Self::NotReady(_) => f.write_str("NotReady(..)"),
     }
   }
@@ -239,7 +258,9 @@ impl<T> fmt::Debug for SinkError<T> {
 impl<T> fmt::Display for SinkError<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
-      Self::Closed(_) => f.write_str("the lane is closed, or the sink was closed"),
+      Self::Closed(_) => f.write_str("the lane is closed"),
+      Self::SinkClosed(_) => f.write_str("the sink was closed"),
+      Self::Held(_) => f.write_str("the message the sink held was refused"),
       Self::NotReady(_) => f.write_str("the sink was not ready for the item"),
     }
   }
@@ -284,7 +305,7 @@ impl<G: Target> LaneCore<G> {
 
   fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), G::Error>> {
     let Some(target) = &self.target else {
-      return Poll::Ready(Err(G::closed(None)));
+      return Poll::Ready(Err(G::sink_closed(None)));
     };
     if let Held::Ready(_) = self.held {
       return Poll::Ready(Ok(()));
@@ -342,12 +363,14 @@ impl<G: Target> LaneCore<G> {
 impl<G: Commit> LaneCore<G> {
   fn start_send(&mut self, item: G::Item) -> Result<(), G::Error> {
     if self.target.is_none() {
-      return Err(G::closed(Some(item)));
+      return Err(G::sink_closed(Some(item)));
     }
     // The room is out of the state before the commit runs: from then on it is the commit's, which
     // gives it back itself where it refuses, or where the caller's code unwinds in it.
     match mem::replace(&mut self.held, Held::Nothing) {
-      Held::Ready(unit) => commit::<G>(&mut self.spare, unit, item),
+      Held::Ready(unit) => {
+        commit::<G>(&mut self.spare, unit, item).map_err(|item| G::refused(Some(item)))
+      }
       held => {
         self.held = held;
         Err(G::not_ready(item))
@@ -393,14 +416,14 @@ where
 {
   fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), G::Error>> {
     if self.target.is_none() {
-      return Poll::Ready(Err(G::closed(None)));
+      return Poll::Ready(Err(G::sink_closed(None)));
     }
     self.poll_flush(cx)
   }
 
   fn start_send(&mut self, msg: G::Item) -> Result<(), G::Error> {
     let Some(target) = &self.target else {
-      return Err(G::closed(Some(msg)));
+      return Err(G::sink_closed(Some(msg)));
     };
     if self.held.is_some() {
       return Err(G::not_ready(msg));
@@ -409,7 +432,7 @@ where
     let index = target.resolve(lane);
     let handle = self.spare.take().unwrap_or_else(|| target.handle());
     match target.try_take(handle, index, lane) {
-      Ok(unit) => commit::<G>(&mut self.spare, unit, msg),
+      Ok(unit) => commit::<G>(&mut self.spare, unit, msg).map_err(|msg| G::refused(Some(msg))),
       Err((Untaken::Full, handle)) => {
         self.spare = Some(handle);
         self.held = Some(Message {
@@ -450,10 +473,11 @@ where
     let Some(Message { item, .. }) = self.held.take() else {
       return Poll::Ready(Ok(()));
     };
-    Poll::Ready(match verdict {
+    let outcome = match verdict {
       Ok(unit) => commit::<G>(&mut self.spare, unit, item),
-      Err(Refused) => Err(G::refused(Some(item))),
-    })
+      Err(Refused) => Err(item),
+    };
+    Poll::Ready(outcome.map_err(G::held))
   }
 
   fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), G::Error>> {
@@ -489,7 +513,7 @@ where
 /// `poll_close` lets go of what the sink holds, a unit or a place in line, and then of its
 /// sender. It does not close the channel: the channel closes where that sender was the last, as
 /// always. After it, [`get_ref`](Self::get_ref) answers `None`, `poll_ready` and `start_send`
-/// answer [`Closed`](SinkError::Closed), and `poll_flush` and `poll_close` are ready.
+/// answer [`SinkClosed`](SinkError::SinkClosed), and `poll_flush` and `poll_close` are ready.
 ///
 /// # Cancel safety
 ///
@@ -561,7 +585,7 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for LaneSink<T, L, Y> {
 /// as [`Permit::send`](crate::Permit::send) does: it never waits for capacity, and may spin, then
 /// yield, for a cell that a receiver is still freeing. Where the lane has no room, the sink keeps
 /// the message, and its next `poll_ready`, `poll_flush` or `poll_close` waits for room in that lane
-/// and commits it, or hands it back in [`Closed`](SinkError::Closed) where the lane has closed. The
+/// and commits it, or hands it back in [`Held`](SinkError::Held) where the lane has closed. The
 /// sink holds one message at most, and reserves in no other lane: a full lane holds back this
 /// sink's later messages, and no sender of another lane. A grant its wait was given is that lane's
 /// room, as any reserve's grant is: other senders of the lane find it taken until the sink commits
@@ -570,10 +594,11 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for LaneSink<T, L, Y> {
 /// collected. `start_send` while a message is held is refused by name, [`SinkError::NotReady`].
 ///
 /// `poll_close` commits the message the sink holds, waiting for room as `poll_flush` does, or hands
-/// it back in [`Closed`](SinkError::Closed) where its lane has closed; then it lets go of its
+/// it back in [`Held`](SinkError::Held) where its lane has closed; then it lets go of its
 /// sender, all the same. It does not close the channel: the channel closes where that sender was
 /// the last, as always. After it, [`get_ref`](Self::get_ref) answers `None`, `poll_ready` and
-/// `start_send` answer [`Closed`](SinkError::Closed), and `poll_flush` and `poll_close` are ready.
+/// `start_send` answer [`SinkClosed`](SinkError::SinkClosed), and `poll_flush` and `poll_close` are
+/// ready.
 ///
 /// # Cancel safety
 ///
