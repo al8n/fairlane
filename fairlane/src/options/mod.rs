@@ -70,12 +70,20 @@ impl<L: Lane> Options<L> {
   }
 
   /// The options of `lane`.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
   #[inline]
   pub fn lane(&self, lane: L) -> &LaneOptions {
     self.lanes.get(lane)
   }
 
   /// The same options with `lane`'s replaced.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
   #[must_use]
   #[inline]
   pub fn with_lane(mut self, lane: L, options: LaneOptions) -> Self {

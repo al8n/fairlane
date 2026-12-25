@@ -29,6 +29,10 @@ pub fn choose<L: Lane, Y: Policy<L>>(view: &LaneView<L, Y::Stamp>, policy: &Y) -
 ///
 /// The view is to be one instant's reading of the lanes: a lane left out of it while it held an
 /// item is passed over without being counted.
+///
+/// # Panics
+///
+/// Only for a hand-written [`Lane`] whose `index` is not below `N`.
 #[inline]
 pub fn count<L: Lane, S: Copy>(
   passed_over: &mut PerLane<u64, L>,

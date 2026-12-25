@@ -774,7 +774,7 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   }
 
   /// Takes the oldest departure that the broadcast still keeps: the id of a subscriber that left
-  /// because a send found its channel closed. `None` where there is none, which one load tells,
+  /// because a send found its lane closed. `None` where there is none, which one load tells,
   /// with no lock: calling it after every send costs that load.
   ///
   /// What is kept is the setting's ([`Departures`]). A take that finds ids above a smaller setting
@@ -791,14 +791,16 @@ impl<T, L: Lane, Y: Policy<L>> Broadcast<T, L, Y> {
   /// and delivers nothing to it. An `unsubscribe` is not recorded here: the caller did it.
   ///
   /// **A departure is found only by a send:** by a reserve that reads the subscriber's lane
-  /// closed, or by a commit that the subscriber's channel refuses. Fairlane runs no task of its
+  /// closed, or by a commit that the subscriber's lane refuses. Fairlane runs no task of its
   /// own, so a subscriber whose channel has closed is still counted, and is not named here, until
   /// a send meets it. A caller that must know at once awaits [`closed`](Sender::closed) on a
   /// sender of its own of that channel.
   ///
   /// It is the lane a send names that is read. A lane that closed alone, having taken its
   /// 2^61 − 1 items ([`Received::ordinal`](crate::Received::ordinal)), reads closed too: its
-  /// subscriber then leaves the broadcast entirely, though its channel is open.
+  /// subscriber then leaves the broadcast entirely, though its other lanes are open; where the
+  /// broadcast held that channel's last sender, the channel closes once the last send that held
+  /// the entry lets go.
   pub fn take_departed(&self) -> Option<SubscriberId> {
     let shared = &*self.shared;
     // `SeqCst`, as every step of the count: a `None` is an answer, and this load is its step in
@@ -2549,12 +2551,13 @@ impl<T, L: Lane, Y: Policy<L>> Permit<T, L, Y> {
   ///
   /// A subscriber that has left since the permit was granted is passed over, and its unit goes
   /// back: one that was taken out by [`unsubscribe`](Broadcast::unsubscribe); and one whose
-  /// channel has closed, which leaves here, as [`take_departed`](Broadcast::take_departed) tells.
+  /// lane has closed, which leaves here, as [`take_departed`](Broadcast::take_departed) tells.
   /// The others have the item all the same.
   ///
   /// The caller's code runs first, while the send holds room in every subscriber: the item's
   /// `Clone`, once for each subscriber that has not left but the last of them, and then the
-  /// `stamp` of each such subscriber's policy. A subscriber that has left by then takes no copy,
+  /// `stamp` of each such subscriber's policy, where its lane takes stamps. A subscriber that has
+  /// left by then takes no copy,
   /// and its policy is asked for no stamp. Neither must block on anyone who waits for that room.
   /// Every copy and every stamp is made before the item is committed anywhere.
   ///

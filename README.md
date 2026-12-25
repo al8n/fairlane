@@ -336,8 +336,10 @@ where that was its last sender: its receivers read what is queued, and then `End
 - **`sender_count` and `receiver_count`** are one reading each, true at one instant during the
   call. Never decide liveness by a count: `is_closed`, `closed()` and a send's answer are the doors
   for that. The senders counted include those held by an `OwnedPermit`, by a pending
-  `reserve_owned`, by a sink until its `poll_close`, and by a `Broadcast`, one for each channel
-  that subscribed, until the broadcast lets go of it. That is once that subscriber has left and
+  `reserve_owned`, by a sink until its `poll_close`, and by a `Broadcast`, one for each
+  subscription (not for each channel: a channel that left and subscribed again counts twice while
+  an earlier permit still holds its old entry), until the broadcast lets go of it. That is once
+  that subscriber has left and
   nothing that began before still holds it, as the documentation of `unsubscribe` and
   `take_departed` tells: a send not granted yet lets go when it next sees the change, a permit
   when it is sent or dropped, and an overlapping change of the set right after its own lock. Or
@@ -401,15 +403,17 @@ a view of the waiting lanes and names the one owed, or none.
 
 A channel takes a policy's `stamp` only where a choice can read it: at a commit to a lane that is
 not express, beside another that is not, under a policy whose `needs_stamp` answers `true`; and once
-for a receive that finds two such lanes or more holding an item. So a channel of one lane, or of
-express lanes and one other, never reads the default policy's clock.
+for a receive that finds two lanes or more that are not express holding an item, whatever
+`needs_stamp` answers. So a channel of one lane, or of express lanes and one other, never reads the
+default policy's clock.
 
 ## Wakers, policies and items
 
-A channel, or a broadcast, runs six kinds of your code while it works: the `Waker`s of the tasks
-that wait on it, its `Policy`, a routed message's `lane`, the limit given to an `_until` door, an
-item's `Clone` where it is sent through a broadcast, and the destructors of its items. Neither has
-an executor of its own, so all of it runs on the thread of the call that set it off.
+A channel, or a broadcast, runs seven kinds of your code while it works: the `Waker`s of the tasks
+that wait on it, its `Policy`, a hand-written `Lane`'s methods, a routed message's `lane`, the limit
+given to an `_until` door, an item's `Clone` where it is sent through a broadcast, and the
+destructors of its items. Neither has an executor of its own, so all of it runs on the thread of the
+call that set it off.
 
 - **A `Waker` must not panic, must not block on the channel or wait for another party's progress
   through it, and must not call a fairlane channel operation,** from `wake`, `wake_by_ref`, `clone`
@@ -438,6 +442,9 @@ an executor of its own, so all of it runs on the thread of the call that set it 
   subscriber. A call into fairlane there may deadlock, as any callback run under a lock may. Where
   it is cheap to tell, the call is refused by name instead: a receive, or a reserve that must wait,
   made on the same thread inside the choice of the same channel, panics with the cause.
+- **A hand-written `Lane`'s methods must be pure, never panic, never block, and never call into
+  fairlane.** Every door, choice and snapshot calls them, including while the channel's choice lock
+  is held or while a send holds room.
 - **A routed message's `lane` must not block, and must not call into fairlane.** It runs once at a
   routed door's entry, and inside a permit's `route`, while that permit holds its room.
 - **A limit must not block, and must not call into the channel it limits,** nor, through a

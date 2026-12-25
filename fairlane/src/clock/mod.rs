@@ -47,7 +47,8 @@ static START: OnceLock<Instant> = OnceLock::new();
 ///
 /// Making one reads no clock. Where std has no clock, as on `wasm32-unknown-unknown`,
 /// [`now`](Clock::now) panics in `Instant::now`. In a channel whose policy reads this clock, that
-/// is at a commit to a lane that takes stamps ([`Policy::stamp`](crate::Policy::stamp)).
+/// is at a commit to a lane that takes stamps ([`Policy::stamp`](crate::Policy::stamp)), or at a
+/// receive that finds two lanes or more that are not express holding an item.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Monotonic(());
 

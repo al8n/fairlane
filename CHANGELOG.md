@@ -89,7 +89,8 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - Every `Monotonic` counts from one start, the first reading of any of them in the process, so the
   moments of any two compare; 0.1 started each at its `new`. `Monotonic::new` is `const`, and reads
   no clock. So on a target with no clock, such as `wasm32-unknown-unknown`, `channel` builds a
-  channel, whose first commit to a lane that takes stamps panics, where 0.1 panicked in `channel`.
+  channel, whose first commit to a lane that takes stamps (or receive that reads the clock) panics,
+  where 0.1 panicked in `channel`.
 - `Stamps::new`, for a view built by hand in a test of a `FirstOf`.
 
 ## 0.1.1 (2026-12-04)
