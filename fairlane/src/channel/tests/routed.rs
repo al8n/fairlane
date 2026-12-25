@@ -213,8 +213,8 @@ fn poll_waiting(waiting: &mut Vec<Sending<'_, Liar, Three, Strict>>, outcomes: &
 
 /// Counts out the message a permit's `route` handed back.
 fn handed_back(routed: Result<(), RouteError<Liar>>, outcomes: &mut [usize]) {
-  if let Err(RouteError::WrongLane(msg) | RouteError::Closed(msg)) = routed {
-    outcomes[msg.id] += 1;
+  if let Err(err) = routed {
+    outcomes[err.into_inner().id] += 1;
   }
 }
 
@@ -263,10 +263,8 @@ fn lying_walk(capacity: usize, seed: u64) {
     let lane = Three::ALL[rng.below(3)];
     match rng.below(6) {
       0 => {
-        if let Err(TrySendError::Full(msg) | TrySendError::Closed(msg)) =
-          tx.try_route(liar(&mut outcomes, &turn))
-        {
-          outcomes[msg.id] += 1;
+        if let Err(err) = tx.try_route(liar(&mut outcomes, &turn)) {
+          outcomes[err.into_inner().id] += 1;
         }
       }
       1 => {
@@ -569,4 +567,18 @@ fn a_closed_route_reads_as_a_closed_send() {
     RouteError::WrongLane(()).to_string(),
     "the message names another lane than the permit's"
   );
+}
+
+/// `TrySendError::into_inner` gives back the item from either variant.
+#[test]
+fn try_send_error_into_inner_returns_the_item() {
+  assert_eq!(TrySendError::Full(1_u32).into_inner(), 1);
+  assert_eq!(TrySendError::Closed(2_u32).into_inner(), 2);
+}
+
+/// `RouteError::into_inner` gives back the message from either variant.
+#[test]
+fn route_error_into_inner_returns_the_item() {
+  assert_eq!(RouteError::WrongLane(3_u32).into_inner(), 3);
+  assert_eq!(RouteError::Closed(4_u32).into_inner(), 4);
 }

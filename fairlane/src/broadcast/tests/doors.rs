@@ -2897,3 +2897,17 @@ fn a_timed_door_stopped_by_its_budget_goes_straight_to_its_wait() {
     assert_eq!(d.snapshot().reserved(Single), 0, "{door}: D's unit is back");
   }
 }
+
+/// `broadcast::TrySendError::into_inner` gives back the item from either variant.
+#[test]
+fn broadcast_try_send_error_into_inner_returns_the_item() {
+  assert_eq!(TrySendError::Full(1_u32).into_inner(), 1);
+  assert_eq!(TrySendError::NoSubscribers(2_u32).into_inner(), 2);
+}
+
+/// `broadcast::RouteError::into_inner` gives back the message from either variant.
+#[test]
+fn broadcast_route_error_into_inner_returns_the_item() {
+  assert_eq!(RouteError::WrongLane(3_u32).into_inner(), 3);
+  assert_eq!(RouteError::NoSubscribers(4_u32).into_inner(), 4);
+}
