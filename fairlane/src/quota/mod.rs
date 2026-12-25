@@ -43,6 +43,10 @@ impl<L: Lane> Quota<L> {
 
   /// The same quota, where a batch that holds an item of `lane` holds at most `n` items in all.
   /// `n = 0` admits no item of `lane`.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
   #[must_use]
   #[inline]
   pub fn limit_with(mut self, lane: L, n: usize) -> Self {

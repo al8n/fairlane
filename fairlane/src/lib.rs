@@ -12,10 +12,14 @@
          progress through it, or call into a channel or a broadcast; a receive that is woken must \
          be polled promptly, or dropped, since one left unpolled keeps its notice and can delay \
          the others, though it loses no item and no unit; a `Policy` must not block or call into \
-         fairlane; a routed message's `lane` must not block or call into fairlane; the limit given \
-         to an `_until` door must not block or call into the channel or broadcast it limits; an \
-         item's `Drop` must not block on anyone who waits on the same channel, nor its `Clone`, \
-         through a broadcast, on anyone who waits for the room its send holds; and while a send \
+         fairlane; a hand-written `Lane`'s methods must be pure, never panic, never block and \
+         never call into fairlane; a routed message's `lane` must not block or call into fairlane; \
+         the limit given to an `_until` door must not block or call into the channel or broadcast \
+         it limits, nor a channel of its subscribers, and given to a second door after it \
+         completed it must answer `Ready` again; an item's `Drop` must not block on anyone who \
+         waits on the same channel, nor its `Clone`, through a broadcast, on anyone who waits for \
+         the room its send holds, and a routed item's `Clone` must answer the original's lane; and \
+         while a send \
          through a broadcast waits, it holds room in the subscribers before it, so a task on which \
          a subscriber's progress depends must not wait for room in a lane that a broadcast feeds. \
          The last receiver drops the queued items as a `Vec` does: if an item's destructor panics, \
@@ -159,7 +163,9 @@ pub use fairlane_derive::Lane;
 ///
 /// - is named `<Message>Lane`, unless `lane = "…"` names it, and has the message's visibility, in
 ///   the message's module. An item of that name already there is a clash that `lane = "…"`
-///   resolves;
+///   resolves; an item of that name that came in by a glob import is hidden without a word, so a
+///   field written `JobLane` then means the derive's enum — name the enum with `lane = "…"` to
+///   avoid hiding it;
 /// - derives `Clone`, `Copy`, `PartialEq`, `Eq`, `Hash` and `Debug`, plus any derives listed in
 ///   `lane(type = "…", derive(…))`, and has a doc line on itself and on each lane;
 /// - has no generic parameter, whatever the message has: `Job<u8>` and `Job<String>` share

@@ -1047,7 +1047,7 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   /// [`recv_timeout_blocking`](Self::recv_timeout_blocking) does, and appends only where it
   /// answers with items. A zero timeout makes it [`try_recv_many`](Self::try_recv_many),
   /// answering `Timeout` where that answers `Ok(0)`, and takes no deadline, so the door reads no
-  /// clock for one; a policy that reads a clock to choose, as `Elapsed` does, still reads it. A
+  /// clock for one; a policy that reads a clock to choose, as `Elapsed` does, may still read it. A
   /// timeout too large to add to now is no limit, and it waits as `recv_many_blocking` does.
   ///
   /// # Errors
@@ -1300,8 +1300,8 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
   /// in the channel, and a notice the wait held is given again in its lane. A zero timeout makes it
   /// [`try_recv`](Self::try_recv), answering `Timeout` where that answers `Ok(None)`, and takes no
   /// deadline, so the door reads no clock for one; a policy that reads a clock to choose, as
-  /// `Elapsed` does, still reads it. A timeout too large to add to now is no limit, and it waits as
-  /// `recv_blocking` does.
+  /// `Elapsed` does, may still read it. A timeout too large to add to now is no limit, and it waits
+  /// as `recv_blocking` does.
   ///
   /// ```
   /// use core::{num::NonZeroUsize, time::Duration};

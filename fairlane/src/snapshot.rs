@@ -45,6 +45,10 @@ impl<L: Lane> Snapshot<L> {
 
   /// Items committed to `lane` and not yet received: `committed` less `received`, at most the
   /// lane's capacity. Derived.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
   #[inline]
   pub fn queued(&self, lane: L) -> usize {
     self.lanes.get(lane).queued
@@ -53,6 +57,10 @@ impl<L: Lane> Snapshot<L> {
   /// Room held in `lane` by permits, and by reserves granted and not yet resumed: its capacity,
   /// less what remains, less what is queued. Derived from the readings that `remaining` and
   /// `queued` are derived from.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
   #[inline]
   pub fn reserved(&self, lane: L) -> usize {
     self.lanes.get(lane).reserved
@@ -64,12 +72,20 @@ impl<L: Lane> Snapshot<L> {
   /// item [`received`](Self::received). While a reserve waits it can show, for an instant, units
   /// given back: they go to the waiting reserves, oldest first, and what is left once none waits
   /// is free.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
   #[inline]
   pub fn remaining(&self, lane: L) -> usize {
     self.lanes.get(lane).remaining
   }
 
   /// Reserves of `lane` that wait.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
   #[inline]
   pub fn senders_waiting(&self, lane: L) -> usize {
     self.lanes.get(lane).senders_waiting
@@ -78,18 +94,30 @@ impl<L: Lane> Snapshot<L> {
   /// Receives that wait, counted on each lane they admit. A receive is counted from its join to
   /// its leave, which comes after its take: for an instant it can be counted beside room that its
   /// take gave back.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
   #[inline]
   pub fn receivers_waiting(&self, lane: L) -> usize {
     self.lanes.get(lane).receivers_waiting
   }
 
   /// Every item ever committed to `lane`: the next item's ordinal.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
   #[inline]
   pub fn committed(&self, lane: L) -> u64 {
     self.lanes.get(lane).committed
   }
 
   /// Every item ever taken out of `lane`, received or let go at a disconnect.
+  ///
+  /// # Panics
+  ///
+  /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
   #[inline]
   pub fn received(&self, lane: L) -> u64 {
     self.lanes.get(lane).received
