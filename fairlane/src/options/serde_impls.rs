@@ -1,6 +1,6 @@
 use core::{fmt, num::NonZeroUsize};
 
-use serde_core::{
+use serde::{
   Deserialize, Deserializer, Serialize, Serializer,
   de::{self, MapAccess, SeqAccess, Visitor},
   ser::SerializeStruct,
