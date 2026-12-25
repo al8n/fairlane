@@ -8,7 +8,7 @@
 use std::{
   future::Future,
   num::NonZeroUsize,
-  pin::Pin,
+  pin::{Pin, pin},
   sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -64,7 +64,7 @@ fn a_receive_that_loses_a_select_gives_its_notice_again() {
   let (x_tx, x_rx) = fairlane::bounded::<u32>(cap(2)).unwrap();
   let (y_tx, y_rx) = fairlane::bounded::<u32>(cap(2)).unwrap();
   let (_, waker) = Count::new();
-  let mut select = Box::pin(async {
+  let mut select = pin!(async {
     tokio::select! {
       biased;
       x = x_rx.recv() => ("x", x.map(|received| received.into_item())),
@@ -115,7 +115,7 @@ fn a_reserve_that_loses_a_select_passes_its_grant_on() {
   z_tx.try_send(Single, 0).unwrap();
   let (x_tx, x_rx) = fairlane::bounded::<u32>(cap(1)).unwrap();
   let (_, waker) = Count::new();
-  let mut select = Box::pin(async {
+  let mut select = pin!(async {
     tokio::select! {
       biased;
       x = x_rx.recv() => ("x", x.is_ok()),
@@ -224,7 +224,7 @@ fn a_broadcast_reserve_that_loses_a_select_passes_its_unit_on() {
   let (x_tx, x_rx) = fairlane::bounded::<u32>(cap(1)).unwrap();
   let (broadcast, one, two) = two_full_subscribers([0_u32, 0]);
   let (_, waker) = Count::new();
-  let mut select = Box::pin(async {
+  let mut select = pin!(async {
     tokio::select! {
       biased;
       x = x_rx.recv() => ("x", x.is_ok()),
@@ -282,7 +282,7 @@ fn a_broadcast_send_that_loses_a_select_drops_its_item_once() {
   let drops = Arc::new(AtomicUsize::new(0));
   let item = Counted(drops.clone());
   let (_, waker) = Count::new();
-  let mut select = Box::pin(async {
+  let mut select = pin!(async {
     tokio::select! {
       biased;
       x = x_rx.recv() => ("x", x.is_ok()),

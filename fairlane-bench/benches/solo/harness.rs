@@ -17,7 +17,7 @@ pub struct Reading {
 impl Reading {
   /// `hi / lo`, the per-doubling ratio. A zero `lo` has no ratio.
   pub fn ratio(&self) -> Option<f64> {
-    (self.lo > 0.0).then(|| self.hi / self.lo)
+    (self.lo > 0.0).then_some(self.hi / self.lo)
   }
 }
 

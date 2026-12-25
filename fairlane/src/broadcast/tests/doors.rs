@@ -1691,13 +1691,13 @@ fn before_a_full_subscriber(
     .collect();
   channels.sort_by_key(|(tx, _)| tx.shared().address());
   let broadcast = Broadcast::<Job>::new();
-  let mut join = |(tx, rx): (Sender<Job>, Receiver<Job>)| Sub {
+  let join = |(tx, rx): (Sender<Job>, Receiver<Job>)| Sub {
     id: broadcast.subscribe(tx.clone()).unwrap(),
     tx,
     rx,
   };
-  let b = channels.pop().map(&mut join).unwrap();
-  let a = channels.pop().map(&mut join).unwrap();
+  let b = channels.pop().map(join).unwrap();
+  let a = channels.pop().map(join).unwrap();
   b.tx.try_send(Single, Job(0)).unwrap();
   let later = channels.into_iter().map(|(tx, _)| tx).collect();
   (broadcast, later, a, b)
