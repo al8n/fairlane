@@ -36,6 +36,9 @@ request, and `release.yml` publishes the released section as the GitHub Release 
   without it. On `wasm32-unknown-unknown` they are std's whatever it reads.
 - `TrySendError`, `RouteError`, `broadcast::TrySendError` and `broadcast::RouteError` gain
   `into_inner`.
+- Deserializing `PerLane` or `Options` checks the lane vocabulary before reading the map, so a
+  hand-written `Lane` with two lanes of one name or a missing `from_index` is refused by the
+  vocabulary's fault on read as well as on write.
 - A blocking send or reserve, `route_blocking` and the timed forms among them, may spin for a few
   microseconds where other reserves are in line, or where its lane is nearly full, before it
   parks. So may a broadcast's blocking doors: their walk, once at most at each subscriber in one

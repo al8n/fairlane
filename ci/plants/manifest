@@ -290,3 +290,4 @@ a-routed-flush-names-held-as-refused.patch sink::tests::a_held_message_comes_bac
 a-routed-flush-names-held-as-refused.patch sink::tests::broadcast::a_held_message_comes_back_as_held_and_sink_closed_is_distinct
 lane-options-reads-a-sequence-in-text.patch options::tests::serde_tests::serde_refuses_a_sequence_in_human_readable_formats
 lane-options-reads-null-express-in-text.patch options::tests::serde_tests::serde_refuses_null_express_in_human_readable_formats
+per-lane-reader-skips-name-check.patch lane::tests::serde_tests::serde_refuses_two_lanes_of_one_name_before_reading

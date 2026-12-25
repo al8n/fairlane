@@ -14,21 +14,8 @@ use super::{Lane, PerLane, lane_count};
 /// refused, by that name.
 impl<T: Serialize, L: Lane> Serialize for PerLane<T, L> {
   fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    check_vocabulary::<L>().map_err(ser::Error::custom)?;
     let count = lane_count::<L>();
-    for index in 0..count {
-      let lane =
-        L::from_index(index).ok_or_else(|| ser::Error::custom(BrokenLane::<L>::at(index)))?;
-      let name = lane.as_str();
-      if let Some(first) =
-        (0..index).find(|&earlier| L::from_index(earlier).is_some_and(|it| it.as_str() == name))
-      {
-        return Err(ser::Error::custom(SharedName {
-          name,
-          first,
-          second: index,
-        }));
-      }
-    }
     let mut map = serializer.serialize_map(Some(count))?;
     for (index, value) in self.as_slice().iter().enumerate() {
       let lane =
@@ -39,14 +26,51 @@ impl<T: Serialize, L: Lane> Serialize for PerLane<T, L> {
   }
 }
 
+/// A fault in a hand-written lane vocabulary that keeps a table keyed by name from being written
+/// or read.
+enum VocabularyFault<L> {
+  Broken(BrokenLane<L>),
+  Shared(SharedName),
+}
+
+impl<L: Lane> fmt::Display for VocabularyFault<L> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Broken(broken) => fmt::Display::fmt(broken, f),
+      Self::Shared(shared) => fmt::Display::fmt(shared, f),
+    }
+  }
+}
+
+/// Checks every lane of `L` for a missing `from_index` or two lanes that answer one name from
+/// `as_str`.
+fn check_vocabulary<L: Lane>() -> Result<(), VocabularyFault<L>> {
+  let count = lane_count::<L>();
+  for index in 0..count {
+    let lane =
+      L::from_index(index).ok_or_else(|| VocabularyFault::Broken(BrokenLane::at(index)))?;
+    let name = lane.as_str();
+    if let Some(first) =
+      (0..index).find(|&earlier| L::from_index(earlier).is_some_and(|it| it.as_str() == name))
+    {
+      return Err(VocabularyFault::Shared(SharedName {
+        name,
+        first,
+        second: index,
+      }));
+    }
+  }
+  Ok(())
+}
+
 /// Two lanes that answer one name from `as_str`.
-struct SharedName<'a> {
-  name: &'a str,
+struct SharedName {
+  name: &'static str,
   first: usize,
   second: usize,
 }
 
-impl fmt::Display for SharedName<'_> {
+impl fmt::Display for SharedName {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(
       f,
@@ -58,6 +82,7 @@ impl fmt::Display for SharedName<'_> {
 
 impl<'de, T: Deserialize<'de>, L: Lane> Deserialize<'de> for PerLane<T, L> {
   fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    check_vocabulary::<L>().map_err(de::Error::custom)?;
     deserializer.deserialize_map(PerLaneVisitor(PhantomData))
   }
 }
