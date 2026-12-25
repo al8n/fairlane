@@ -250,8 +250,9 @@ mod serde_tests {
     );
   }
 
-  /// Every presence of `express` round-trips through serde's own tokens, readable and compact: a
-  /// present `express` is written as the `Option` it is, which is what the reader asks for.
+  /// Every presence of `express` round-trips through serde's own tokens, readable and compact:
+  /// readable writes a present `express` as a plain `bool` and omits `None`; compact writes it as
+  /// an `Option`.
   #[test]
   fn serde_tokens_round_trip_every_express() {
     use serde_test::{Configure, Token, assert_tokens};
@@ -273,14 +274,22 @@ mod serde_tests {
     );
     for express in [true, false] {
       let options = plain.with_express(express);
-      let tail = [
+      let readable_tail = [
+        Token::Str("express"),
+        Token::Bool(express),
+        Token::StructEnd,
+      ];
+      let compact_tail = [
         Token::Str("express"),
         Token::Some,
         Token::Bool(express),
         Token::StructEnd,
       ];
-      assert_tokens(&options.readable(), &[&head(2)[..], &tail].concat());
-      assert_tokens(&options.compact(), &[&head(2)[..], &tail].concat());
+      assert_tokens(
+        &options.readable(),
+        &[&head(2)[..], &readable_tail].concat(),
+      );
+      assert_tokens(&options.compact(), &[&head(2)[..], &compact_tail].concat());
     }
     let none = [Token::Str("express"), Token::None, Token::StructEnd];
     assert_tokens(&plain.compact(), &[&head(2)[..], &none].concat());
@@ -290,7 +299,7 @@ mod serde_tests {
   /// bytes, as serde's own identifiers are; any other field is still refused.
   #[test]
   fn serde_fields_are_read_by_name_index_or_bytes() {
-    use serde_test::{Token, assert_de_tokens, assert_de_tokens_error};
+    use serde_test::{Configure, Token, assert_de_tokens, assert_de_tokens_error};
 
     let express = LaneOptions::new(cap(3)).with_express(true);
     let head = Token::Struct {
@@ -298,7 +307,7 @@ mod serde_tests {
       len: 2,
     };
     assert_de_tokens(
-      &express,
+      &express.compact(),
       &[
         head,
         Token::U64(0),
@@ -310,33 +319,53 @@ mod serde_tests {
       ],
     );
     assert_de_tokens(
-      &express,
+      &express.readable(),
       &[
         head,
         Token::Bytes(b"capacity"),
         Token::U64(3),
         Token::Bytes(b"express"),
-        Token::Some,
         Token::Bool(true),
         Token::StructEnd,
       ],
     );
-    assert_de_tokens_error::<LaneOptions>(
+    assert_de_tokens_error::<serde_test::Readable<LaneOptions>>(
       &[head, Token::U64(2)],
       "invalid value: integer `2`, expected field index 0 <= i < 2",
     );
-    assert_de_tokens_error::<LaneOptions>(
+    assert_de_tokens_error::<serde_test::Readable<LaneOptions>>(
       &[head, Token::Bytes(b"urgent")],
       "unknown field `urgent`, expected `capacity` or `express`",
     );
   }
 
   #[test]
-  fn serde_express_may_be_missing_or_null() {
+  fn serde_express_may_be_missing() {
     let missing: LaneOptions = serde_json::from_str(r#"{"capacity":8}"#).unwrap();
-    let null: LaneOptions = serde_json::from_str(r#"{"capacity":8,"express":null}"#).unwrap();
     assert_eq!(missing.express(), None);
-    assert_eq!(null.express(), None);
+  }
+
+  #[test]
+  fn serde_refuses_null_express_in_human_readable_formats() {
+    let error =
+      serde_json::from_str::<LaneOptions>(r#"{"capacity":8,"express":null}"#).unwrap_err();
+    assert!(
+      error.to_string().contains(
+        "`express` as `true` or `false`; leave it out to keep the lane's own declaration"
+      ),
+      "{error}"
+    );
+  }
+
+  #[test]
+  fn serde_refuses_a_sequence_in_human_readable_formats() {
+    let error = serde_json::from_str::<LaneOptions>("[8, true]").unwrap_err();
+    assert!(
+      error
+        .to_string()
+        .contains("a lane's options: `capacity`, and optionally `express`"),
+      "{error}"
+    );
   }
 
   #[test]

@@ -1,0 +1,17 @@
+diff --git a/fairlane/src/options/serde_impls.rs b/fairlane/src/options/serde_impls.rs
+index 6af91f3..139d2f4 100644
+--- a/fairlane/src/options/serde_impls.rs
++++ b/fairlane/src/options/serde_impls.rs
+@@ -91,11 +91,7 @@ impl<'de> Visitor<'de> for LaneOptionsVisitor {
+           if express.is_some() {
+             return Err(de::Error::duplicate_field("express"));
+           }
+-          express = Some(if self.human_readable {
+-            Some(map.next_value::<Express>()?.0)
+-          } else {
+-            map.next_value::<Option<bool>>()?
+-          });
++          express = Some(map.next_value::<Option<bool>>()?);
+         }
+       }
+     }

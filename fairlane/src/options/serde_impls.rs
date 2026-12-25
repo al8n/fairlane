@@ -12,8 +12,13 @@ use crate::lane::{Lane, PerLane};
 const FIELDS: &[&str] = &["capacity", "express"];
 
 /// A human-readable format writes a map: `capacity`, and `express` only where the options say,
-/// as the `Option` it is, which the reader asks for. A format that is not self-describing reads a
-/// struct by position, so there both fields are always written, `express` as an explicit option.
+/// as a plain `bool`, which the reader asks for; a missing `express` is the one way to leave the
+/// lane to its own declaration. A format that is not human-readable writes both fields in order,
+/// `express` as an explicit option.
+///
+/// Read through serde's buffer (a flattened field, an untagged or internally tagged enum), every
+/// format reads as human-readable. A format that is neither human-readable nor read by position
+/// alone does not read back, through such a buffer, what it wrote.
 impl Serialize for LaneOptions {
   fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
     if serializer.is_human_readable() {
@@ -21,7 +26,7 @@ impl Serialize for LaneOptions {
       let mut state = serializer.serialize_struct("LaneOptions", fields)?;
       state.serialize_field("capacity", &self.capacity)?;
       match self.express {
-        Some(_) => state.serialize_field("express", &self.express)?,
+        Some(express) => state.serialize_field("express", &express)?,
         None => state.skip_field("express")?,
       }
       state.end()
@@ -34,15 +39,24 @@ impl Serialize for LaneOptions {
   }
 }
 
-/// `capacity` is required; `express` may be missing or null, and then the lane's declaration
-/// decides. An unknown field is refused. In a sequence, the fields come in their order.
+/// In a human-readable format, a map: `capacity` is required, `express` is an optional `bool`
+/// (leave it out to keep the lane's own declaration; `null` is refused), an unknown field is
+/// refused, and a sequence is refused. In compact or binary formats, both fields are read in
+/// order, `express` as an `Option`.
+///
+/// Read through serde's buffer (a flattened field, an untagged or internally tagged enum), every
+/// format reads as human-readable. A format that is neither human-readable nor read by position
+/// alone does not read back, through such a buffer, what it wrote.
 impl<'de> Deserialize<'de> for LaneOptions {
   fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-    deserializer.deserialize_struct("LaneOptions", FIELDS, LaneOptionsVisitor)
+    let human_readable = deserializer.is_human_readable();
+    deserializer.deserialize_struct("LaneOptions", FIELDS, LaneOptionsVisitor { human_readable })
   }
 }
 
-struct LaneOptionsVisitor;
+struct LaneOptionsVisitor {
+  human_readable: bool,
+}
 
 impl<'de> Visitor<'de> for LaneOptionsVisitor {
   type Value = LaneOptions;
@@ -52,6 +66,9 @@ impl<'de> Visitor<'de> for LaneOptionsVisitor {
   }
 
   fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<LaneOptions, A::Error> {
+    if self.human_readable {
+      return Err(de::Error::invalid_type(de::Unexpected::Seq, &self));
+    }
     let capacity = seq
       .next_element::<NonZeroUsize>()?
       .ok_or_else(|| de::Error::invalid_length(0, &self))?;
@@ -74,7 +91,11 @@ impl<'de> Visitor<'de> for LaneOptionsVisitor {
           if express.is_some() {
             return Err(de::Error::duplicate_field("express"));
           }
-          express = Some(map.next_value()?);
+          express = Some(if self.human_readable {
+            Some(map.next_value::<Express>()?.0)
+          } else {
+            map.next_value::<Option<bool>>()?
+          });
         }
       }
     }
@@ -83,6 +104,29 @@ impl<'de> Visitor<'de> for LaneOptionsVisitor {
       capacity,
       express: express.flatten(),
     })
+  }
+}
+
+/// Reads `express` in a human-readable format as a plain `bool`, refusing `null` by name.
+struct Express(bool);
+
+impl<'de> Deserialize<'de> for Express {
+  fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    deserializer.deserialize_bool(ExpressVisitor).map(Self)
+  }
+}
+
+struct ExpressVisitor;
+
+impl Visitor<'_> for ExpressVisitor {
+  type Value = bool;
+
+  fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("`express` as `true` or `false`; leave it out to keep the lane's own declaration")
+  }
+
+  fn visit_bool<E: de::Error>(self, value: bool) -> Result<bool, E> {
+    Ok(value)
   }
 }
 

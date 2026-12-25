@@ -1,0 +1,14 @@
+diff --git a/fairlane/src/options/serde_impls.rs b/fairlane/src/options/serde_impls.rs
+index 6af91f3..7562af7 100644
+--- a/fairlane/src/options/serde_impls.rs
++++ b/fairlane/src/options/serde_impls.rs
+@@ -66,9 +66,6 @@ impl<'de> Visitor<'de> for LaneOptionsVisitor {
+   }
+ 
+   fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<LaneOptions, A::Error> {
+-    if self.human_readable {
+-      return Err(de::Error::invalid_type(de::Unexpected::Seq, &self));
+-    }
+     let capacity = seq
+       .next_element::<NonZeroUsize>()?
+       .ok_or_else(|| de::Error::invalid_length(0, &self))?;

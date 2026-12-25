@@ -16,6 +16,11 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 - A door's future panics by its name where it is polled after it has answered `Ready`, as an
   `async fn` does, and implements `FusedFuture` behind `futures-core`. `RecvStream` still answers
   `None` once ended, and a closed sink still answers its error.
+- In a human-readable serde format, `LaneOptions` refuses sequences and `express: null`, and
+  writes a present `express` as a plain `bool` (leave `express` out to keep the lane's own
+  declaration). Read through serde's buffer (a flattened field, an untagged or internally tagged
+  enum), every format reads as human-readable, so a format that is neither human-readable nor
+  read by position alone does not read back, through such a buffer, what it wrote.
 - The `serde` feature depends on `serde` (with no default features) in the place of `serde_core`:
   an older locked `serde` has traits of its own, so the impls did not exist for its users and
   nothing said why, whereas now Cargo's resolver answers it.
