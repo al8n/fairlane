@@ -9,6 +9,8 @@ request, and `release.yml` publishes the released section as the GitHub Release 
 
 ## Unreleased
 
+## 0.2.0 (2026-12-26)
+
 - `sink::SinkError` and `broadcast::SinkError` gain `SinkClosed(Option<T>)` (final, after
   `poll_close`; renamed from `broadcast::SinkError::Closed`) and `Held(T)` (the message
   a routed sink held was refused by `poll_ready`, `poll_flush` or `poll_close`; not final, unless
