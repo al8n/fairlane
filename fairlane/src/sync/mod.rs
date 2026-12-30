@@ -314,5 +314,32 @@ impl Spin {
   }
 }
 
+/// A short, growing spin-only backoff after a lost compare-and-swap.
+///
+/// Outside loom it runs `1, 2, 4, …, 64` spin hints per wait and never yields the thread. Under
+/// loom it is empty: a lost compare-and-swap means another thread already made progress, so the
+/// caller's loop cannot run without end.
+pub(crate) struct HintBackoff {
+  #[cfg(not(loom))]
+  backoff: crossbeam_utils::Backoff,
+}
+
+impl HintBackoff {
+  #[inline]
+  pub(crate) fn new() -> Self {
+    Self {
+      #[cfg(not(loom))]
+      backoff: crossbeam_utils::Backoff::new(),
+    }
+  }
+
+  /// One spin-only wait.
+  #[inline]
+  pub(crate) fn wait(&self) {
+    #[cfg(not(loom))]
+    self.backoff.spin();
+  }
+}
+
 #[cfg(all(test, not(loom)))]
 mod tests;
