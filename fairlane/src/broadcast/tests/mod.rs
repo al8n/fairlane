@@ -36,6 +36,7 @@ mod differential;
 mod doors;
 #[cfg(not(loom))]
 mod paused;
+mod stress;
 
 fn cap(n: usize) -> NonZeroUsize {
   NonZeroUsize::new(n).unwrap()

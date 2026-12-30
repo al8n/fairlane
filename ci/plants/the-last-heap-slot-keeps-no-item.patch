@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/broadcast/shared.rs b/fairlane/src/broadcast/shared.rs
+--- a/fairlane/src/broadcast/shared.rs
++++ b/fairlane/src/broadcast/shared.rs
+@@ -2167,7 +2167,7 @@ impl<T, S> Slots<T, S> {
+   fn last_slot(&mut self) -> Option<&mut Slot<T, S>> {
+     match self.last {
+       Some(at) if at < SLOTS_INLINE => self.inline.get_mut(at),
+-      Some(at) => self.more.get_mut(at - SLOTS_INLINE),
++      Some(_) => None,
+       None => None,
+     }
+   }

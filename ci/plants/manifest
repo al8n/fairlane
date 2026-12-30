@@ -297,3 +297,5 @@ route-deadline-blocking-always-times-out.patch channel::tests::limit::the_deadli
 recv-deadline-blocking-always-times-out.patch channel::tests::limit::the_deadline_doors_wait_and_answer_when_room_or_an_item_comes
 recv-many-deadline-blocking-always-times-out.patch channel::tests::limit::the_deadline_doors_wait_and_answer_when_room_or_an_item_comes
 a-timed-park-uses-zero-timeout.patch park::tests::a_timed_wait_parks_until_its_deadline
+the-last-heap-slot-keeps-no-item.patch broadcast::tests::stress::stress_broadcast_every_subscriber_keeps_order
+the-last-heap-slot-keeps-no-item.patch broadcast::tests::differential::differential_fan_out
