@@ -18,7 +18,7 @@ use std::{panic::catch_unwind, time::Instant};
 
 use super::*;
 use crate::{
-  LaneOptions, LaneView, Options, Policy, RecvManyTimeoutError, RecvTimeoutError,
+  LaneOptions, LaneView, Options, Policy, Received, RecvManyTimeoutError, RecvTimeoutError,
   ReserveTimeoutError, Routed, SendTimeoutError, channel_with,
   testing::{Scripted, Tally, Three},
 };
@@ -155,6 +155,18 @@ impl Routed for Job<'_> {
 
   fn lane(&self) -> Single {
     self.counts.lanes.set(self.counts.lanes.get() + 1);
+    Single
+  }
+}
+
+/// A sendable routed message of one lane, for blocking tests across threads.
+#[derive(Debug, PartialEq, Eq)]
+struct Parcel(u32);
+
+impl Routed for Parcel {
+  type Lane = Single;
+
+  fn lane(&self) -> Single {
     Single
   }
 }
@@ -1458,23 +1470,563 @@ fn a_route_takes_its_deadline_before_it_reads_its_lane_blocking() {
   assert_eq!(tx.snapshot().queued(Single), 1, "nothing was committed");
 }
 
-/// A timeout too large to add to now is no limit. A receive of `Duration::MAX` answers the
-/// item queued; a reserve of `Duration::MAX` on a closed channel reads `Closed`, through the
-/// conversion of the error of the door without a limit.
+/// Waits, for 5 seconds at most, until `holds` or `finished` answers true; and answers whether
+/// `holds` did.
+fn waits_while_running(holds: impl Fn() -> bool, finished: impl Fn() -> bool) -> bool {
+  let deadline = Instant::now() + Duration::from_secs(5);
+  while !holds() && !finished() && Instant::now() < deadline {
+    std::thread::sleep(Duration::from_millis(1));
+  }
+  holds()
+}
+
+/// A timeout too large to add to now is no limit: each of the five blocking timeout doors waits
+/// without a limit when full or empty, completes once another thread frees room or sends an item,
+/// and converts `Closed` or `Ended` once closed.
 #[test]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
 fn a_timeout_too_large_to_add_is_no_limit() {
   let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
-  tx.try_send(Single, 4).unwrap();
-  assert_eq!(
-    rx.recv_timeout_blocking(Duration::MAX)
-      .map(|received| received.into_item()),
-    Ok(4)
+
+  // `recv_timeout_blocking`: waits on an empty channel until an item arrives.
+  let (waited, received) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| {
+      rx.recv_timeout_blocking(Duration::MAX)
+        .map(|received| received.into_item())
+    });
+    let waited = waits_while_running(
+      || tx.snapshot().receivers_waiting(Single) == 1,
+      || worker.is_finished(),
+    );
+    tx.try_send(Single, 4).unwrap();
+    (waited, worker.join().unwrap())
+  });
+  assert!(waited, "recv_timeout_blocking(Duration::MAX) did not wait");
+  assert_eq!(received, Ok(4));
+
+  // `recv_many_timeout_blocking`: waits on an empty channel until an item arrives.
+  let (waited, batch_res, items) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| {
+      let mut into = Vec::new();
+      let res = rx.recv_many_timeout_blocking(&mut into, 4, Duration::MAX);
+      let items: Vec<u32> = into.into_iter().map(Received::into_item).collect();
+      (res, items)
+    });
+    let waited = waits_while_running(
+      || tx.snapshot().receivers_waiting(Single) == 1,
+      || worker.is_finished(),
+    );
+    tx.try_send(Single, 5).unwrap();
+    let (res, items) = worker.join().unwrap();
+    (waited, res, items)
+  });
+  assert!(
+    waited,
+    "recv_many_timeout_blocking(Duration::MAX) did not wait"
   );
+  assert_eq!(batch_res, Ok(cap(1)));
+  assert_eq!(items, [5]);
+
+  // `reserve_timeout_blocking`: waits on a full lane until room is freed.
+  tx.try_send(Single, 10).unwrap();
+  let (waited, drained, reserved) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| {
+      tx.reserve_timeout_blocking(Single, Duration::MAX)
+        .map(|permit| permit.send(6).unwrap())
+    });
+    let waited = waits_while_running(
+      || tx.snapshot().senders_waiting(Single) == 1,
+      || worker.is_finished(),
+    );
+    let drained = rx.try_recv().unwrap().map(Received::into_item);
+    (waited, drained, worker.join().unwrap())
+  });
+  assert!(
+    waited,
+    "reserve_timeout_blocking(Duration::MAX) did not wait"
+  );
+  assert_eq!(drained, Some(10));
+  assert_eq!(reserved, Ok(()));
+  assert_eq!(rx.try_recv().unwrap().map(Received::into_item), Some(6));
+
+  // `send_timeout_blocking`: waits on a full lane until room is freed.
+  tx.try_send(Single, 11).unwrap();
+  let (waited, drained, sent) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| tx.send_timeout_blocking(Single, 7, Duration::MAX));
+    let waited = waits_while_running(
+      || tx.snapshot().senders_waiting(Single) == 1,
+      || worker.is_finished(),
+    );
+    let drained = rx.try_recv().unwrap().map(Received::into_item);
+    (waited, drained, worker.join().unwrap())
+  });
+  assert!(waited, "send_timeout_blocking(Duration::MAX) did not wait");
+  assert_eq!(drained, Some(11));
+  assert_eq!(sent, Ok(()));
+  assert_eq!(rx.try_recv().unwrap().map(Received::into_item), Some(7));
+
+  // `route_timeout_blocking`: waits on a full lane until room is freed.
+  let (rtx, rrx) = bounded::<Parcel>(cap(1)).unwrap();
+  rtx.try_send(Single, Parcel(12)).unwrap();
+  let (waited, drained, routed) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| rtx.route_timeout_blocking(Parcel(8), Duration::MAX));
+    let waited = waits_while_running(
+      || rtx.snapshot().senders_waiting(Single) == 1,
+      || worker.is_finished(),
+    );
+    let drained = rrx.try_recv().unwrap().map(Received::into_item);
+    (waited, drained, worker.join().unwrap())
+  });
+  assert!(waited, "route_timeout_blocking(Duration::MAX) did not wait");
+  assert_eq!(drained, Some(Parcel(12)));
+  assert_eq!(routed, Ok(()));
+  assert_eq!(
+    rrx.try_recv().unwrap().map(Received::into_item),
+    Some(Parcel(8))
+  );
+
+  // Closed channel error conversion for each door.
   assert!(tx.close());
+  assert!(rtx.close());
   assert_eq!(
     tx.reserve_timeout_blocking(Single, Duration::MAX).err(),
     Some(ReserveTimeoutError::Closed)
   );
+  assert_eq!(
+    tx.send_timeout_blocking(Single, 9, Duration::MAX),
+    Err(SendTimeoutError::Closed(9))
+  );
+  assert_eq!(
+    rtx.route_timeout_blocking(Parcel(13), Duration::MAX),
+    Err(SendTimeoutError::Closed(Parcel(13)))
+  );
+  assert_eq!(
+    rx.recv_timeout_blocking(Duration::MAX)
+      .map(Received::into_item),
+    Err(RecvTimeoutError::Ended)
+  );
+  let mut into = Vec::new();
+  assert_eq!(
+    rx.recv_many_timeout_blocking(&mut into, 4, Duration::MAX),
+    Err(RecvManyTimeoutError::Ended)
+  );
+}
+
+/// Blocking: each of the five public `*_deadline_blocking` doors waits on a full or empty channel
+/// and succeeds once room or an item arrives before the deadline.
+#[test]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+fn the_deadline_doors_wait_and_answer_when_room_or_an_item_comes() {
+  let future = || Instant::now() + Duration::from_secs(5);
+
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 0).unwrap();
+  let (waited, drained, reserved) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| {
+      tx.reserve_deadline_blocking(Single, future())
+        .map(|permit| permit.send(1).unwrap())
+    });
+    let waited = waits_while_running(
+      || tx.snapshot().senders_waiting(Single) == 1,
+      || worker.is_finished(),
+    );
+    let drained = rx.try_recv().unwrap().map(Received::into_item);
+    (waited, drained, worker.join().unwrap())
+  });
+  assert!(waited, "reserve_deadline_blocking did not wait");
+  assert_eq!(drained, Some(0));
+  assert_eq!(reserved, Ok(()));
+  assert_eq!(rx.try_recv().unwrap().map(Received::into_item), Some(1));
+
+  tx.try_send(Single, 0).unwrap();
+  let (waited, drained, sent) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| tx.send_deadline_blocking(Single, 2, future()));
+    let waited = waits_while_running(
+      || tx.snapshot().senders_waiting(Single) == 1,
+      || worker.is_finished(),
+    );
+    let drained = rx.try_recv().unwrap().map(Received::into_item);
+    (waited, drained, worker.join().unwrap())
+  });
+  assert!(waited, "send_deadline_blocking did not wait");
+  assert_eq!(drained, Some(0));
+  assert_eq!(sent, Ok(()));
+  assert_eq!(rx.try_recv().unwrap().map(Received::into_item), Some(2));
+
+  let (rtx, rrx) = bounded::<Parcel>(cap(1)).unwrap();
+  rtx.try_send(Single, Parcel(0)).unwrap();
+  let (waited, drained, routed) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| rtx.route_deadline_blocking(Parcel(3), future()));
+    let waited = waits_while_running(
+      || rtx.snapshot().senders_waiting(Single) == 1,
+      || worker.is_finished(),
+    );
+    let drained = rrx.try_recv().unwrap().map(Received::into_item);
+    (waited, drained, worker.join().unwrap())
+  });
+  assert!(waited, "route_deadline_blocking did not wait");
+  assert_eq!(drained, Some(Parcel(0)));
+  assert_eq!(routed, Ok(()));
+  assert_eq!(
+    rrx.try_recv().unwrap().map(Received::into_item),
+    Some(Parcel(3))
+  );
+
+  let (waited, received) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| rx.recv_deadline_blocking(future()).map(Received::into_item));
+    let waited = waits_while_running(
+      || tx.snapshot().receivers_waiting(Single) == 1,
+      || worker.is_finished(),
+    );
+    tx.try_send(Single, 4).unwrap();
+    (waited, worker.join().unwrap())
+  });
+  assert!(waited, "recv_deadline_blocking did not wait");
+  assert_eq!(received, Ok(4));
+
+  let (waited, batch_res, items) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| {
+      let mut into = Vec::new();
+      let res = rx.recv_many_deadline_blocking(&mut into, 4, future());
+      let items: Vec<u32> = into.into_iter().map(Received::into_item).collect();
+      (res, items)
+    });
+    let waited = waits_while_running(
+      || tx.snapshot().receivers_waiting(Single) == 1,
+      || worker.is_finished(),
+    );
+    tx.try_send(Single, 5).unwrap();
+    let (res, items) = worker.join().unwrap();
+    (waited, res, items)
+  });
+  assert!(waited, "recv_many_deadline_blocking did not wait");
+  assert_eq!(batch_res, Ok(cap(1)));
+  assert_eq!(items, [5]);
+}
+
+/// Blocking: each of the five public `*_deadline_blocking` doors answers `Timeout` (handing its
+/// item back where it took one, and appending nothing to a batch) no sooner than its deadline,
+/// and leaves no waiter in line. All five run in parallel over one 20 ms wait.
+#[test]
+#[cfg_attr(miri, ignore = "real time")]
+fn the_deadline_doors_time_out_after_their_deadline() {
+  let timeout = Duration::from_millis(20);
+  let (full_tx, _full_rx) = bounded::<u32>(cap(1)).unwrap();
+  full_tx.try_send(Single, 0).unwrap();
+  let (send_tx, _send_rx) = bounded::<u32>(cap(1)).unwrap();
+  send_tx.try_send(Single, 0).unwrap();
+  let (route_tx, _route_rx) = bounded::<Parcel>(cap(1)).unwrap();
+  route_tx.try_send(Single, Parcel(0)).unwrap();
+  let (_empty_tx1, empty_rx1) = bounded::<u32>(cap(1)).unwrap();
+  let (_empty_tx2, empty_rx2) = bounded::<u32>(cap(1)).unwrap();
+
+  std::thread::scope(|scope| {
+    let h1 = scope.spawn(|| {
+      let began = Instant::now();
+      let res = full_tx
+        .reserve_deadline_blocking(Single, began + timeout)
+        .map(drop);
+      (res, began.elapsed())
+    });
+    let h2 = scope.spawn(|| {
+      let began = Instant::now();
+      let res = send_tx.send_deadline_blocking(Single, 11, began + timeout);
+      (res, began.elapsed())
+    });
+    let h3 = scope.spawn(|| {
+      let began = Instant::now();
+      let res = route_tx.route_deadline_blocking(Parcel(12), began + timeout);
+      (res, began.elapsed())
+    });
+    let h4 = scope.spawn(|| {
+      let began = Instant::now();
+      let res = empty_rx1
+        .recv_deadline_blocking(began + timeout)
+        .map(Received::into_item);
+      (res, began.elapsed())
+    });
+    let h5 = scope.spawn(|| {
+      let mut into = Vec::new();
+      let began = Instant::now();
+      let res = empty_rx2.recv_many_deadline_blocking(&mut into, 4, began + timeout);
+      (res, into.len(), began.elapsed())
+    });
+
+    let (res, elapsed) = h1.join().unwrap();
+    assert_eq!(res, Err(ReserveTimeoutError::Timeout));
+    assert!(elapsed >= timeout, "reserve answered early: {elapsed:?}");
+
+    let (res, elapsed) = h2.join().unwrap();
+    assert_eq!(res, Err(SendTimeoutError::Timeout(11)));
+    assert!(elapsed >= timeout, "send answered early: {elapsed:?}");
+
+    let (res, elapsed) = h3.join().unwrap();
+    assert_eq!(res, Err(SendTimeoutError::Timeout(Parcel(12))));
+    assert!(elapsed >= timeout, "route answered early: {elapsed:?}");
+
+    let (res, elapsed) = h4.join().unwrap();
+    assert_eq!(res, Err(RecvTimeoutError::Timeout));
+    assert!(elapsed >= timeout, "recv answered early: {elapsed:?}");
+
+    let (res, appended, elapsed) = h5.join().unwrap();
+    assert_eq!(res, Err(RecvManyTimeoutError::Timeout));
+    assert_eq!(appended, 0, "nothing was appended");
+    assert!(elapsed >= timeout, "recv_many answered early: {elapsed:?}");
+  });
+
+  assert_eq!(full_tx.snapshot().senders_waiting(Single), 0);
+  assert_eq!(send_tx.snapshot().senders_waiting(Single), 0);
+  assert_eq!(route_tx.snapshot().senders_waiting(Single), 0);
+  assert_eq!(empty_rx1.snapshot().receivers_waiting(Single), 0);
+  assert_eq!(empty_rx2.snapshot().receivers_waiting(Single), 0);
+}
+
+/// Blocking: a deadline that has passed already takes room or items that are present immediately,
+/// refuses a full or empty lane with `Timeout` (and hands any item back) without spinning or
+/// parking, and answers `Closed` or `Ended` once closed.
+#[test]
+fn a_passed_deadline_takes_what_is_there_and_does_not_wait() {
+  let past = Instant::now()
+    .checked_sub(Duration::from_secs(1))
+    .unwrap_or_else(Instant::now);
+  #[cfg(not(loom))]
+  let (parks_before, snoozes_before) = (crate::park::parks(), crate::channel::snoozes());
+
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  tx.reserve_deadline_blocking(Single, past)
+    .unwrap()
+    .send(1)
+    .unwrap();
+  tx.send_deadline_blocking(Single, 2, past).unwrap();
+  assert_eq!(
+    tx.reserve_deadline_blocking(Single, past).err(),
+    Some(ReserveTimeoutError::Timeout)
+  );
+  assert_eq!(
+    tx.send_deadline_blocking(Single, 3, past),
+    Err(SendTimeoutError::Timeout(3))
+  );
+  assert_eq!(
+    rx.recv_deadline_blocking(past).map(Received::into_item),
+    Ok(1)
+  );
+  let mut into = Vec::new();
+  assert_eq!(
+    rx.recv_many_deadline_blocking(&mut into, 4, past),
+    Ok(cap(1))
+  );
+  assert_eq!(into.pop().unwrap().into_item(), 2);
+  assert_eq!(
+    rx.recv_deadline_blocking(past).map(Received::into_item),
+    Err(RecvTimeoutError::Timeout)
+  );
+  assert_eq!(
+    rx.recv_many_deadline_blocking(&mut into, 4, past),
+    Err(RecvManyTimeoutError::Timeout)
+  );
+  assert!(into.is_empty());
+  assert_eq!(
+    rx.recv_many_deadline_blocking(&mut into, Quota::up_to(0), past),
+    Err(RecvManyTimeoutError::EmptyQuota)
+  );
+
+  let (rtx, rrx) = bounded::<Parcel>(cap(1)).unwrap();
+  rtx.route_deadline_blocking(Parcel(4), past).unwrap();
+  assert_eq!(
+    rtx.route_deadline_blocking(Parcel(5), past),
+    Err(SendTimeoutError::Timeout(Parcel(5)))
+  );
+  assert_eq!(
+    rrx.recv_deadline_blocking(past).map(Received::into_item),
+    Ok(Parcel(4))
+  );
+
+  assert!(tx.close());
+  assert!(rtx.close());
+  assert_eq!(
+    tx.reserve_deadline_blocking(Single, past).err(),
+    Some(ReserveTimeoutError::Closed)
+  );
+  assert_eq!(
+    tx.send_deadline_blocking(Single, 6, past),
+    Err(SendTimeoutError::Closed(6))
+  );
+  assert_eq!(
+    rtx.route_deadline_blocking(Parcel(7), past),
+    Err(SendTimeoutError::Closed(Parcel(7)))
+  );
+  assert_eq!(
+    rx.recv_deadline_blocking(past).map(Received::into_item),
+    Err(RecvTimeoutError::Ended)
+  );
+  assert_eq!(
+    rx.recv_many_deadline_blocking(&mut into, 4, past),
+    Err(RecvManyTimeoutError::Ended)
+  );
+
+  #[cfg(not(loom))]
+  {
+    assert_eq!(
+      crate::park::parks(),
+      parks_before,
+      "a passed deadline parked"
+    );
+    assert_eq!(
+      crate::channel::snoozes(),
+      snoozes_before,
+      "a passed deadline spun"
+    );
+  }
+}
+
+/// Blocking: the three timeout doors (`reserve_timeout_blocking`, `send_timeout_blocking`,
+/// `recv_many_timeout_blocking`) with a nonzero finite timeout take what is present without
+/// waiting, and wait and succeed when room or an item comes.
+#[test]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+fn the_finite_timeout_doors_take_what_is_there_and_wait_when_full_or_empty() {
+  let limit = Duration::from_secs(5);
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+
+  // Immediate take when room or items are already present: no parking.
+  #[cfg(not(loom))]
+  let parks_before = crate::park::parks();
+  tx.reserve_timeout_blocking(Single, limit)
+    .unwrap()
+    .send(1)
+    .unwrap();
+  tx.send_timeout_blocking(Single, 2, limit).unwrap();
+  let mut into = Vec::new();
+  assert_eq!(
+    rx.recv_many_timeout_blocking(&mut into, 4, limit),
+    Ok(cap(2))
+  );
+  let drained: Vec<u32> = into.drain(..).map(Received::into_item).collect();
+  assert_eq!(drained, [1, 2]);
+  #[cfg(not(loom))]
+  assert_eq!(
+    crate::park::parks(),
+    parks_before,
+    "a finite timeout parked when room or items were already present"
+  );
+
+  // Waiting and succeeding when room or an item arrives.
+  let (tx, rx) = bounded::<u32>(cap(1)).unwrap();
+  tx.try_send(Single, 0).unwrap();
+  let (waited, drained, reserved) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| {
+      tx.reserve_timeout_blocking(Single, limit)
+        .map(|permit| permit.send(10).unwrap())
+    });
+    let waited = waits_while_running(
+      || tx.snapshot().senders_waiting(Single) == 1,
+      || worker.is_finished(),
+    );
+    let drained = rx.try_recv().unwrap().map(Received::into_item);
+    (waited, drained, worker.join().unwrap())
+  });
+  assert!(waited, "reserve_timeout_blocking did not wait");
+  assert_eq!(drained, Some(0));
+  assert_eq!(reserved, Ok(()));
+  assert_eq!(rx.try_recv().unwrap().map(Received::into_item), Some(10));
+
+  tx.try_send(Single, 0).unwrap();
+  let (waited, drained, sent) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| tx.send_timeout_blocking(Single, 11, limit));
+    let waited = waits_while_running(
+      || tx.snapshot().senders_waiting(Single) == 1,
+      || worker.is_finished(),
+    );
+    let drained = rx.try_recv().unwrap().map(Received::into_item);
+    (waited, drained, worker.join().unwrap())
+  });
+  assert!(waited, "send_timeout_blocking did not wait");
+  assert_eq!(drained, Some(0));
+  assert_eq!(sent, Ok(()));
+  assert_eq!(rx.try_recv().unwrap().map(Received::into_item), Some(11));
+
+  let (waited, batch_res, items) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| {
+      let mut into = Vec::new();
+      let res = rx.recv_many_timeout_blocking(&mut into, 4, limit);
+      let items: Vec<u32> = into.into_iter().map(Received::into_item).collect();
+      (res, items)
+    });
+    let waited = waits_while_running(
+      || tx.snapshot().receivers_waiting(Single) == 1,
+      || worker.is_finished(),
+    );
+    tx.try_send(Single, 12).unwrap();
+    let (res, items) = worker.join().unwrap();
+    (waited, res, items)
+  });
+  assert!(waited, "recv_many_timeout_blocking did not wait");
+  assert_eq!(batch_res, Ok(cap(1)));
+  assert_eq!(items, [12]);
+
+  assert!(tx.close());
+  assert_eq!(
+    tx.reserve_timeout_blocking(Single, limit).err(),
+    Some(ReserveTimeoutError::Closed)
+  );
+  assert_eq!(
+    tx.send_timeout_blocking(Single, 13, limit),
+    Err(SendTimeoutError::Closed(13))
+  );
+  assert_eq!(
+    rx.recv_many_timeout_blocking(&mut into, 4, limit),
+    Err(RecvManyTimeoutError::Ended)
+  );
+}
+
+/// Blocking: `reserve_timeout_blocking`, `send_timeout_blocking` and `recv_many_timeout_blocking`
+/// answer `Timeout` (handing back the item or appending nothing) no sooner than a finite timeout,
+/// and leave no waiter in line. All three run in parallel over one 20 ms wait.
+#[test]
+#[cfg_attr(miri, ignore = "real time")]
+fn the_finite_timeout_doors_time_out_after_their_timeout() {
+  let timeout = Duration::from_millis(20);
+  let (full_tx, _full_rx) = bounded::<u32>(cap(1)).unwrap();
+  full_tx.try_send(Single, 0).unwrap();
+  let (send_tx, _send_rx) = bounded::<u32>(cap(1)).unwrap();
+  send_tx.try_send(Single, 0).unwrap();
+  let (_empty_tx, empty_rx) = bounded::<u32>(cap(1)).unwrap();
+
+  std::thread::scope(|scope| {
+    let h1 = scope.spawn(|| {
+      let began = Instant::now();
+      let res = full_tx.reserve_timeout_blocking(Single, timeout).map(drop);
+      (res, began.elapsed())
+    });
+    let h2 = scope.spawn(|| {
+      let began = Instant::now();
+      let res = send_tx.send_timeout_blocking(Single, 21, timeout);
+      (res, began.elapsed())
+    });
+    let h3 = scope.spawn(|| {
+      let mut into = Vec::new();
+      let began = Instant::now();
+      let res = empty_rx.recv_many_timeout_blocking(&mut into, 4, timeout);
+      (res, into.len(), began.elapsed())
+    });
+
+    let (res, elapsed) = h1.join().unwrap();
+    assert_eq!(res, Err(ReserveTimeoutError::Timeout));
+    assert!(elapsed >= timeout, "reserve answered early: {elapsed:?}");
+
+    let (res, elapsed) = h2.join().unwrap();
+    assert_eq!(res, Err(SendTimeoutError::Timeout(21)));
+    assert!(elapsed >= timeout, "send answered early: {elapsed:?}");
+
+    let (res, appended, elapsed) = h3.join().unwrap();
+    assert_eq!(res, Err(RecvManyTimeoutError::Timeout));
+    assert_eq!(appended, 0, "nothing was appended");
+    assert!(elapsed >= timeout, "recv_many answered early: {elapsed:?}");
+  });
+
+  assert_eq!(full_tx.snapshot().senders_waiting(Single), 0);
+  assert_eq!(send_tx.snapshot().senders_waiting(Single), 0);
+  assert_eq!(empty_rx.snapshot().receivers_waiting(Single), 0);
 }
 
 /// Real time, once. A receive on an empty channel answers `Timeout` no sooner than its

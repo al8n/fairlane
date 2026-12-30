@@ -1,0 +1,11 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -1363,6 +1363,6 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
+   pub fn recv_deadline_blocking(
+     &self,
+     deadline: Instant,
+   ) -> Result<Received<T, L>, RecvTimeoutError> {
+-    self.recv_parked(&deadline)
++    Err(RecvTimeoutError::Timeout)
+   }
