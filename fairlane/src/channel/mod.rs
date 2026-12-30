@@ -629,6 +629,9 @@ fn boxed<E>(value: E) -> Option<Box<[E; 1]>> {
   Box::<[E; 1]>::try_from(slice).ok()
 }
 
+/// A boxed, cache-padded multi-lane choice lock.
+type ChoiceLock<T, L, S> = Box<[CachePadded<Mutex<Choice<T, L, S>>>; 1]>;
+
 /// What every door reads, written by no door once the channel is built.
 struct SharedFixed<T, L: Lane, Y: Policy<L>> {
   /// One state per lane, by index, on the heap: a channel of many lanes is built without an array
@@ -643,7 +646,7 @@ struct SharedFixed<T, L: Lane, Y: Policy<L>> {
   /// The receiving side's lock, for two lanes or more: the passed-over counts and the lookahead,
   /// on a heap cache line of its own so senders never share a line with it. `None` for one lane,
   /// which allocates nothing for it.
-  choice: Option<Box<[CachePadded<Mutex<Choice<T, L, Y::Stamp>>>; 1]>>,
+  choice: Option<ChoiceLock<T, L, Y::Stamp>>,
   policy: Y,
 }
 
