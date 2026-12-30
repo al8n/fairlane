@@ -6,7 +6,7 @@
 //! parked ends with the process.
 
 use core::{
-  future::{Future, ready},
+  future::{Future, pending, ready},
   pin::Pin,
   sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
   task::{Context, Poll, Waker},
@@ -18,7 +18,7 @@ use std::{
   time::Instant,
 };
 
-use super::{kept, made, park_on};
+use super::{kept, made, park_on, park_on_until, parks};
 
 /// How long a law waits for a wait's answer, and how long its watchdog waits before it wakes a
 /// frame a second time.
@@ -258,37 +258,67 @@ fn the_pool_keeps_four_parkers_and_drops_the_rest() {
   assert_eq!(kept, 4, "the pool keeps four parkers, and drops the fifth");
 }
 
-/// A stale wake costs one poll. A first wait keeps a clone of its waker past its frame; the clone,
-/// woken once that frame has ended, sets the flag of the parker back in the thread's pool. The
-/// thread's next wait takes that parker, and returns its future's answer, which a helper thread
-/// gives: polled once more than it needed, and no more.
+/// A timed wait parks until its deadline instead of spinning. Over one wait of 50 ms on a future
+/// that never completes, `park_on_until` answers `None` no sooner than its deadline, and parks at
+/// least once and only a handful of times (allowing spurious wakeups).
+#[cfg_attr(miri, ignore = "real time")]
 #[test]
-fn a_stale_wake_costs_one_poll() {
-  let (polls, made) = thread::spawn(|| {
-    let mut stale = None;
-    park_on(Keeps(&mut stale));
-    stale.take().expect("the first wait kept its waker").wake();
-    let flag = Arc::new(AtomicBool::new(false));
-    let (wakers, handed) = mpsc::channel();
-    let (flagged, _) = Flagged::new(&flag, wakers);
-    let helper = thread::spawn(move || {
-      let waker = handed.recv().expect("the future handed its waker on");
-      flag.store(true, SeqCst);
-      waker.wake();
-    });
-    let polls = park_on(flagged);
-    helper.join().unwrap();
-    (polls, made())
+fn a_timed_wait_parks_until_its_deadline() {
+  let timeout = Duration::from_millis(50);
+  let (answer, elapsed, parked) = thread::spawn(move || {
+    let mut never = pending::<()>();
+    let began = Instant::now();
+    let deadline = began + timeout;
+    let answer = park_on_until(&mut never, &deadline);
+    (answer, began.elapsed(), parks())
   })
   .join()
   .unwrap();
+  assert_eq!(answer, None, "a pending future times out at its deadline");
+  assert!(
+    elapsed >= timeout,
+    "the timed wait answered before its deadline: {elapsed:?}"
+  );
+  assert!(
+    (1..=16).contains(&parked),
+    "a timed wait of {timeout:?} parked {parked} times (expected 1..=16)"
+  );
+}
+
+/// A stale wake costs at most one extra poll, and never stalls the next wait. A first wait keeps a
+/// clone of its waker past its frame; the clone, woken once that frame has ended, sets the flag of
+/// the parker back in the thread's pool. The thread's next wait takes that parker and returns its
+/// future's answer, which this thread gives: 2 polls if the flag is set before the stale wake's
+/// extra poll, or 3 if it is set after, bounded by `WATCHDOG`.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn a_stale_wake_costs_at_most_one_extra_poll() {
+  let flag = Arc::new(AtomicBool::new(false));
+  let (wakers, handed) = mpsc::channel();
+  let (flagged, _) = Flagged::new(&flag, wakers);
+  let (answers, answer) = mpsc::channel();
+  thread::spawn(move || {
+    let mut stale = None;
+    park_on(Keeps(&mut stale));
+    stale.take().expect("the first wait kept its waker").wake();
+    let polls = park_on(flagged);
+    let _ = answers.send((polls, made()));
+  });
+  let waker = handed
+    .recv_timeout(WATCHDOG)
+    .expect("the future handed its waker on");
+  flag.store(true, SeqCst);
+  waker.wake();
+  let (polls, made) = answer
+    .recv_timeout(WATCHDOG)
+    .expect("a stale wake left the next wait parked");
   assert_eq!(
     made, 1,
     "the second wait did not take the parker its stale wake had flagged"
   );
   assert!(
     (2..=3).contains(&polls),
-    "a stale wake cost more than one poll, or none: polled {polls} times"
+    "a stale wake cost more than one extra poll (expected 2..=3 polls, got {polls})"
   );
 }
 
