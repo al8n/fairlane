@@ -80,7 +80,7 @@ use crossbeam_utils::CachePadded;
 use crate::{
   counters::{self, Event},
   grants::Sealed,
-  sync::{AtomicU64, HintBackoff, Ordering, Spin, UnsafeCell},
+  sync::{AtomicU64, Ordering, Spin, UnsafeCell},
 };
 
 /// The close mark: the top bit of the tail.
@@ -131,13 +131,6 @@ pub(crate) struct Popped<T, S> {
   pub(crate) item: T,
   /// `None` for a ring made without stamps.
   pub(crate) stamp: Option<S>,
-}
-
-/// The outcome of one pass up to a compare-and-swap of the head.
-enum Claim<T> {
-  Taken(T),
-  Empty,
-  Lost,
 }
 
 /// A run: consecutive positions that one compare-and-swap of the head claimed, each of them
@@ -348,18 +341,6 @@ impl<T, S: Copy> Ring<T, S> {
     counters::hit(Event::PopCalls);
     // One for the whole call, lent to each look: a second wait backs off further than the first.
     let spin = Spin::new();
-    match self.try_pop(&spin) {
-      Claim::Taken(popped) => Some(popped),
-      Claim::Empty => None,
-      Claim::Lost => self.pop_after_loss(&spin),
-    }
-  }
-
-  /// One pass of [`pop`](Self::pop) up to its claim: answers [`Claim::Taken`] on a won claim,
-  /// [`Claim::Empty`] where the ring is empty, and [`Claim::Lost`] where the compare-and-swap of
-  /// the head lost to another pop.
-  #[inline(always)]
-  fn try_pop(&self, spin: &Spin) -> Claim<Popped<T, S>> {
     // `Relaxed`: this load decides nothing. It only names the cell to read; a head that is stale
     // by then fails the compare-and-swap below, or is read again by the look's `SeqCst` load, and
     // reaches no cell's item.
@@ -372,14 +353,12 @@ impl<T, S: Copy> Ring<T, S> {
       // `S` (see the module's orderings).
       let sequence = cell.sequence.load(Ordering::Acquire);
       if sequence != head + 1 {
-        let Some(next) = self.look(head, sequence, spin) else {
-          return Claim::Empty;
-        };
-        head = next;
+        head = self.look(head, sequence, &spin)?;
         continue;
       }
       // `SeqCst`, as every modification of the head: the look's `SeqCst` loads read the last of
-      // them in `S`, and the move of the tail past `head` comes before this one there.
+      // them in `S`, and the move of the tail past `head` comes before this one there. On failure
+      // the head it read is checked by the next compare-and-swap.
       match self
         .head
         .compare_exchange_weak(head, head + 1, Ordering::SeqCst, Ordering::SeqCst)
@@ -393,28 +372,12 @@ impl<T, S: Copy> Ring<T, S> {
           // `Release`: the push of the next lap reads this with `Acquire` before it writes the
           // cell, so the reads above happen before that write.
           cell.sequence.store(head + self.mask + 1, Ordering::Release);
-          return Claim::Taken(popped);
+          return Some(popped);
         }
-        Err(_) => {
+        Err(seen) => {
           counters::hit(Event::PopCasFail);
-          return Claim::Lost;
+          head = seen
         }
-      }
-    }
-  }
-
-  /// Retries [`pop`](Self::pop) after a lost claim of the head, backing off with spin hints alone
-  /// before each reload so the winner keeps the cache line and uncontended calls pay nothing.
-  #[cold]
-  #[inline(never)]
-  fn pop_after_loss(&self, spin: &Spin) -> Option<Popped<T, S>> {
-    let mut lost = HintBackoff::new();
-    loop {
-      lost.wait();
-      match self.try_pop(spin) {
-        Claim::Taken(popped) => return Some(popped),
-        Claim::Empty => return None,
-        Claim::Lost => {}
       }
     }
   }
@@ -506,68 +469,37 @@ impl<T, S: Copy> Ring<T, S> {
     // Each position of a run holds its cell until the run reads it, so a run takes no more
     // positions than the ring has cells: one more than its mask.
     let limit = max.min(NonZeroUsize::MIN.saturating_add(self.mask as usize));
-    match self.try_pop_run(limit, &spin) {
-      Claim::Taken(run) => Some(run),
-      Claim::Empty => None,
-      Claim::Lost => self.pop_run_after_loss(limit, &spin),
-    }
-  }
-
-  /// One pass of [`pop_run`](Self::pop_run) up to its claim: answers [`Claim::Taken`] on a won
-  /// claim, [`Claim::Empty`] where the ring is empty, and [`Claim::Lost`] where the
-  /// compare-and-swap of the head lost to another pop.
-  #[inline(always)]
-  fn try_pop_run(&self, limit: NonZeroUsize, spin: &Spin) -> Claim<Run<'_, T, S>> {
     // `Relaxed`, as `pop`'s first load: it decides nothing. A head that is stale by then fails the
     // claim below, or is read again by the look's `SeqCst` load, and reaches no cell's item.
     let mut head = self.head.load(Ordering::Relaxed);
     loop {
       let (count, sequence) = self.scan(head, limit);
       if count == 0 {
-        let Some(next) = self.look(head, sequence, spin) else {
-          return Claim::Empty;
-        };
-        head = next;
+        head = self.look(head, sequence, &spin)?;
         continue;
       }
       let end = head + count as u64;
       // `SeqCst`, as every modification of the head, and strong: a failure that is spurious would
       // scan again for nothing. It is the claim that makes the run the owner of its positions, and
       // not the scan: a cell that the scan read published may since have been claimed by another
-      // pop, which then moved the head, and this compare-and-swap fails.
+      // pop, which then moved the head, and this compare-and-swap fails. On failure the head it
+      // read is checked by the next claim.
       match self
         .head
         .compare_exchange(head, end, Ordering::SeqCst, Ordering::SeqCst)
       {
         Ok(_) => {
           counters::hit(Event::RunClaims);
-          return Claim::Taken(Run {
+          return Some(Run {
             ring: self,
             next: head,
             end,
           });
         }
-        Err(_) => {
+        Err(seen) => {
           counters::hit(Event::RunCasFail);
-          return Claim::Lost;
+          head = seen
         }
-      }
-    }
-  }
-
-  /// Retries [`pop_run`](Self::pop_run) after a lost claim of the head, backing off with spin
-  /// hints alone before each reload so the winner keeps the cache line and uncontended calls pay
-  /// nothing.
-  #[cold]
-  #[inline(never)]
-  fn pop_run_after_loss(&self, limit: NonZeroUsize, spin: &Spin) -> Option<Run<'_, T, S>> {
-    let mut lost = HintBackoff::new();
-    loop {
-      lost.wait();
-      match self.try_pop_run(limit, spin) {
-        Claim::Taken(run) => return Some(run),
-        Claim::Empty => return None,
-        Claim::Lost => {}
       }
     }
   }
