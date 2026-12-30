@@ -24,8 +24,8 @@ use crate::{
 type Policy1 = DefaultPolicy<Single>;
 type Channel = Model<u64, Single, ()>;
 
-/// How many channels a walk has to subscribe.
-const CHANNELS: usize = 5;
+/// How many channels a walk has to subscribe: above `SLOTS_INLINE` so commits exercise heap slots.
+const CHANNELS: usize = 7;
 
 /// One subscription, as the model knows it: the channel, and the id the broadcast gave it. A
 /// channel that left and subscribed again is another subscription.
