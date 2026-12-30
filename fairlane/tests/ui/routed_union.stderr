@@ -1,0 +1,5 @@
+error: `Routed` can only be derived for an enum
+ --> tests/ui/routed_union.rs:2:7
+  |
+2 | union Job {
+  |       ^^^

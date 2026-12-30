@@ -1,0 +1,5 @@
+error: `Lane` can only be derived for an enum
+ --> tests/ui/union.rs:2:7
+  |
+2 | union Urgency {
+  |       ^^^^^^^
