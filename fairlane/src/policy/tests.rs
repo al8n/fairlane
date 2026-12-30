@@ -256,6 +256,46 @@ fn elapsed_default_is_the_constant() {
   assert_eq!(DEFAULT_MAX_WAIT, Duration::from_secs(2));
 }
 
+/// `Elapsed::owed` reads each lane's threshold from its atomic without taking the setter lock:
+/// holding a lane's setter lock on this thread does not hold up `Elapsed::owed` or a channel
+/// receive on another thread.
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
+#[test]
+fn elapsed_owed_takes_no_lock_while_a_setter_holds_its_lock() {
+  use core::num::NonZeroUsize;
+  use std::sync::mpsc;
+
+  let bound = Duration::from_secs(2);
+  let options =
+    crate::Options::<Three>::from_fn(|_| crate::LaneOptions::new(NonZeroUsize::new(2).unwrap()));
+  let policy = Elapsed::<Three>::new(Duration::from_millis(10));
+  let (tx, rx) = crate::channel_with::<u32, Three, _>(options, policy).unwrap();
+  tx.try_send(Three::B, 1).unwrap();
+  tx.try_send(Three::C, 2).unwrap();
+
+  let held = rx.policy().max_waits.get(Three::B).lock();
+  let (done, finished) = mpsc::channel();
+  let rx_other = rx.clone();
+  let worker = std::thread::spawn(move || {
+    let view = LaneView::<Three, Moment>::new(ms(20))
+      .with_lane(Three::B, 1, Some(ms(0)), 0)
+      .with_lane(Three::C, 1, Some(ms(15)), 0);
+    let owed = rx_other.policy().owed(&view);
+    let received = rx_other.try_recv().unwrap().map(|item| item.into_item());
+    let _ = done.send((owed, received));
+  });
+  let outcome = finished.recv_timeout(bound);
+  drop(held);
+  assert!(
+    outcome.is_ok(),
+    "a receive or `Elapsed::owed` waited on a setter's lock"
+  );
+  worker.join().unwrap();
+  let (owed, received) = outcome.unwrap();
+  assert_eq!(owed, Some(Three::B));
+  assert!(received.is_some(), "the receive took an item");
+}
+
 #[cfg(feature = "test-util")]
 #[test]
 fn elapsed_stamps_from_its_clock() {
