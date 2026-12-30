@@ -4,7 +4,7 @@
 use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::thread;
 
-use super::{Mutex, lock, try_lock};
+use super::{HintBackoff, Mutex, lock, try_lock};
 
 /// A held lock reads as held through `try_lock`, and as free once it is let go.
 #[test]
@@ -74,4 +74,14 @@ fn a_poisoned_lock_is_locked_and_tried_through_its_poison() {
     Some(&3),
     "`try_lock` did not read through the poison"
   );
+}
+
+/// `HintBackoff` doubles its spin count up to four hints and holds there.
+#[test]
+fn hint_backoff_doubles_to_four_and_holds() {
+  let mut backoff = HintBackoff::new();
+  for expected in [1, 2, 4, 4, 4] {
+    assert_eq!(backoff.hints, expected);
+    backoff.wait();
+  }
 }

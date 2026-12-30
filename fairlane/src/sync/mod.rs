@@ -314,30 +314,39 @@ impl Spin {
   }
 }
 
-/// A short, growing spin-only backoff after a lost compare-and-swap.
+/// Maximum number of spin hints a single [`HintBackoff::wait`] runs.
+#[cfg(not(loom))]
+const MAX_HINTS: u8 = 4;
+
+/// A short, capped spin-only backoff after a lost compare-and-swap.
 ///
-/// Outside loom it runs `1, 2, 4, …, 64` spin hints per wait and never yields the thread. Under
+/// Outside loom it runs `1, 2, 4, 4, …` spin hints per wait and never yields the thread. Under
 /// loom it is empty: a lost compare-and-swap means another thread already made progress, so the
 /// caller's loop cannot run without end.
 pub(crate) struct HintBackoff {
   #[cfg(not(loom))]
-  backoff: crossbeam_utils::Backoff,
+  hints: u8,
 }
 
 impl HintBackoff {
   #[inline]
-  pub(crate) fn new() -> Self {
+  pub(crate) const fn new() -> Self {
     Self {
       #[cfg(not(loom))]
-      backoff: crossbeam_utils::Backoff::new(),
+      hints: 1,
     }
   }
 
   /// One spin-only wait.
   #[inline]
-  pub(crate) fn wait(&self) {
+  pub(crate) fn wait(&mut self) {
     #[cfg(not(loom))]
-    self.backoff.spin();
+    {
+      for _ in 0..self.hints {
+        core::hint::spin_loop();
+      }
+      self.hints = (self.hints << 1).min(MAX_HINTS);
+    }
   }
 }
 

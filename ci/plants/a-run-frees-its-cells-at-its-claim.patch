@@ -1,8 +1,7 @@
 diff --git a/fairlane/src/ring/mod.rs b/fairlane/src/ring/mod.rs
-index 447aef2..cafcade 100644
 --- a/fairlane/src/ring/mod.rs
 +++ b/fairlane/src/ring/mod.rs
-@@ -463,6 +463,11 @@ impl<T, S: Copy> Ring<T, S> {
+@@ -540,6 +540,11 @@ impl<T, S: Copy> Ring<T, S> {
        {
          Ok(_) => {
            counters::hit(Event::RunClaims);
@@ -11,10 +10,10 @@ index 447aef2..cafcade 100644
 +              .sequence
 +              .store(position + self.mask + 1, Ordering::Release);
 +          }
-           return Some(Run {
+           return Claim::Taken(Run {
              ring: self,
              next: head,
-@@ -615,9 +620,6 @@ impl<T, S: Copy> Iterator for Run<'_, T, S> {
+@@ -743,9 +748,6 @@ impl<T, S: Copy> Iterator for Run<'_, T, S> {
      // `Release`, as `pop`'s: the push of the next lap reads it with `Acquire` before it writes the
      // cell, so the reads above happen before that write. A run that holds every cell of the ring
      // frees each as it reads it, so no item is written over before it is read.
