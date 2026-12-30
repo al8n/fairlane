@@ -103,6 +103,14 @@ fn refuses_a_struct() {
 }
 
 #[test]
+fn refuses_a_union() {
+  let lane_message = refusal(parse_quote! { union Urgency { a: u8 } });
+  assert_eq!(lane_message, "`Lane` can only be derived for an enum");
+  let routed_message = routed_refusal(parse_quote! { union Job { a: u8 } });
+  assert_eq!(routed_message, "`Routed` can only be derived for an enum");
+}
+
+#[test]
 fn refuses_generics() {
   let message = refusal(parse_quote! { enum Urgency<T> { One(T) } });
   assert!(

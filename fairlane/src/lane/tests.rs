@@ -220,4 +220,68 @@ mod serde_tests {
       "{error}"
     );
   }
+
+  #[test]
+  fn serde_refuses_a_missing_from_index_before_writing() {
+    let table = PerLane::<u32, Gapped>::filled(1);
+    let mut written = Vec::new();
+    let error = serde::Serialize::serialize(&table, &mut serde_json::Serializer::new(&mut written))
+      .unwrap_err();
+    assert!(
+      error
+        .to_string()
+        .contains("Gapped::from_index(1)` is `None` below its `Lane::N`"),
+      "{error}"
+    );
+    assert!(written.is_empty(), "nothing is written");
+  }
+
+  #[test]
+  fn serde_refuses_a_missing_from_index_before_reading() {
+    for input in [r#"{"gapped":1}"#, r#"{}"#] {
+      let error = serde_json::from_str::<PerLane<u32, Gapped>>(input).unwrap_err();
+      assert!(
+        error
+          .to_string()
+          .contains("Gapped::from_index(1)` is `None` below its `Lane::N`"),
+        "{input}: {error}"
+      );
+    }
+    let error =
+      serde_json::from_str::<crate::Options<Gapped>>(r#"{"gapped":{"capacity":1}}"#).unwrap_err();
+    assert!(
+      error
+        .to_string()
+        .contains("Gapped::from_index(1)` is `None` below its `Lane::N`"),
+      "{error}"
+    );
+  }
+
+  #[test]
+  fn serde_reads_lane_keys_from_bytes() {
+    use serde_test::{Token, assert_de_tokens, assert_de_tokens_error};
+
+    let expected = PerLane::<u32, Urgency>::from_fn(|lane| lane.index() as u32 + 1);
+    assert_de_tokens(
+      &expected,
+      &[
+        Token::Map { len: Some(3) },
+        Token::Bytes(b"interactive"),
+        Token::U32(1),
+        Token::BorrowedBytes(b"batch"),
+        Token::U32(2),
+        Token::Bytes(b"bulk"),
+        Token::U32(3),
+        Token::MapEnd,
+      ],
+    );
+    assert_de_tokens_error::<PerLane<u32, Urgency>>(
+      &[Token::Map { len: Some(1) }, Token::Bytes(b"urgent")],
+      "unknown lane `urgent`, expected one of `interactive`, `batch`, `bulk`",
+    );
+    assert_de_tokens_error::<PerLane<u32, Urgency>>(
+      &[Token::Map { len: Some(1) }, Token::Bytes(&[0xff])],
+      "invalid value: byte array, expected the name of a lane",
+    );
+  }
 }
