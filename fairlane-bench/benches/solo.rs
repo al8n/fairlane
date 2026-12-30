@@ -7,15 +7,17 @@
 //! allocator's thread-local bookkeeping never enters an instruction count. Here one target (`solo`,
 //! `harness = false`) serves every single-thread stage, and that is sound for `fairlane`'s corpus:
 //!
-//! - Nine of the eleven workloads (`fill_drain`, `reserve_send`, `recv_many`,
-//!   `three_lanes_default`, `three_lanes_strict`, `express_and_one`, `broadcast_1_4`,
+//! - Twelve of the sixteen workloads (`fill_drain`, `reserve_send`, `recv_many`,
+//!   `owned_reserve_batch_1`, `owned_reserve_batch_8`, `three_lanes_default`,
+//!   `three_lanes_strict`, `express_and_one`, `two_express_owned_batch`, `broadcast_1_4`,
 //!   `awaited_fill_drain` and `handoff_reserve`) allocate nothing inside their measured region.
-//! - Two allocate inside it, under the same allocator on both sides of an A/B comparison:
-//!   `handoff_recv`, once for each receive that waits; and `broadcast_1_8`, for the slots beyond
-//!   those a commit keeps inline. A build whose handle keeps those slots allocates them once, in
-//!   the allocations job's warm-up; one whose handle keeps none allocates them at every commit.
-//!   Where one side allocates fewer times, its instruction count carries less bookkeeping, and the
-//!   allocations job is the exact reading.
+//! - Four allocate inside it, under the same allocator on both sides of an A/B comparison:
+//!   `handoff_recv`, once for each receive that waits; `broadcast_1_8`, for the slots beyond
+//!   those a commit keeps inline; and `short_lived_channel_8` and `short_lived_channel_128`,
+//!   which build and drop a channel for every item they measure. A build whose handle keeps those
+//!   slots allocates them once, in the allocations job's warm-up; one whose handle keeps none
+//!   allocates them at every commit. Where one side allocates fewer times, its instruction count
+//!   carries less bookkeeping, and the allocations job is the exact reading.
 //!
 //! # Modes
 //!

@@ -263,10 +263,11 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     continue-on-error: true
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       PERF_ONLY: concurrent
       PERF_RUNNER_IMAGE: ubuntu-latest
+      PERF_CONCURRENT_ROUNDS: 5
     steps:
       - uses: actions/checkout@v7
         with:

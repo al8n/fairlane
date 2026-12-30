@@ -1,9 +1,11 @@
 //! Single-thread workloads for instruction counts, allocations and single-thread wall clock.
 //!
-//! Every workload runs on one thread, builds its channel and buffers once outside the measured
-//! region, checks every call's answer, and leaves the channel at the end of each iteration in the
-//! state it started from. No call spins, parks or waits, and no workload reads a machine clock, so
-//! two runs of one binary execute the same instructions.
+//! Every workload runs on one thread, checks every call's answer, and leaves the channel at the
+//! end of each iteration in the state it started from. Except for the short-lived channel
+//! workloads (which measure channel creation, one item, and drop inside the region), each
+//! workload builds its channel and buffers once outside the measured region. No call spins, parks
+//! or waits, and no workload reads a machine clock, so two runs of one binary execute the same
+//! instructions.
 
 use core::{
   future::Future,
@@ -78,6 +80,34 @@ pub const WORKLOADS: &[Workload] = &[
     run: recv_many,
   },
   Workload {
+    name: "owned_reserve_batch_1",
+    family: Family::Single,
+    lo: 1024,
+    hi: 2048,
+    run: owned_reserve_batch_1,
+  },
+  Workload {
+    name: "owned_reserve_batch_8",
+    family: Family::Single,
+    lo: 1024,
+    hi: 2048,
+    run: owned_reserve_batch_8,
+  },
+  Workload {
+    name: "short_lived_channel_8",
+    family: Family::Single,
+    lo: 64,
+    hi: 128,
+    run: short_lived_channel_8,
+  },
+  Workload {
+    name: "short_lived_channel_128",
+    family: Family::Single,
+    lo: 64,
+    hi: 128,
+    run: short_lived_channel_128,
+  },
+  Workload {
     name: "three_lanes_default",
     family: Family::Lanes,
     lo: 1023,
@@ -97,6 +127,13 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 1024,
     hi: 2048,
     run: express_and_one,
+  },
+  Workload {
+    name: "two_express_owned_batch",
+    family: Family::Lanes,
+    lo: 1024,
+    hi: 2048,
+    run: two_express_owned_batch,
   },
   Workload {
     name: "broadcast_1_4",
@@ -180,6 +217,15 @@ enum ExpressAndOne {
   Data,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Lane)]
+enum TwoExpressAndOne {
+  #[fairlane(express)]
+  First,
+  #[fairlane(express)]
+  Second,
+  Plain,
+}
+
 /// One lane with room for `n` items: `try_send` all `n`, then `try_recv` them all.
 fn fill_drain(n: usize, region: &mut Region<'_>) {
   let (tx, rx) = single_channel(n);
@@ -237,6 +283,78 @@ fn recv_many(n: usize, region: &mut Region<'_>) {
         assert_eq!(black_box(received.into_item()), seen as u64);
         seen += 1;
       }
+    }
+  });
+}
+
+/// One lane of capacity 8: `reserve_owned` and `send`, then `try_recv_many` of 1.
+fn owned_reserve_batch_1(n: usize, region: &mut Region<'_>) {
+  owned_reserve_batch::<1>(n, region);
+}
+
+/// One lane of capacity 8: `reserve_owned` and `send`, then `try_recv_many` of 8.
+fn owned_reserve_batch_8(n: usize, region: &mut Region<'_>) {
+  owned_reserve_batch::<8>(n, region);
+}
+
+/// One lane of capacity 8: send `BATCH` items through `reserve_owned` and `send`, then drain them
+/// with `try_recv_many(BATCH)`, repeated until `n` items have passed through.
+fn owned_reserve_batch<const BATCH: usize>(n: usize, region: &mut Region<'_>) {
+  assert!(
+    n.is_multiple_of(BATCH),
+    "owned_reserve_batch size must be a multiple of its batch"
+  );
+  let (tx, rx) = single_channel(8);
+  let mut batch: Vec<Received<u64, Single>> = Vec::with_capacity(BATCH);
+  region(&mut || {
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut seen = 0usize;
+    while seen < n {
+      for offset in 0..BATCH {
+        let fut = pin!(tx.reserve_owned(Single));
+        let permit = match fut.poll(&mut cx) {
+          Poll::Ready(Ok(permit)) => permit,
+          Poll::Ready(Err(_)) => panic!("channel closed during reserve_owned"),
+          Poll::Pending => panic!("reserve_owned returned Pending when lane had room"),
+        };
+        permit
+          .send(black_box((seen + offset) as u64))
+          .expect("channel is open");
+      }
+      let took = rx
+        .try_recv_many(&mut batch, Quota::up_to(BATCH))
+        .expect("channel is open and quota admits Single");
+      assert_eq!(took, BATCH);
+      assert_eq!(batch.len(), BATCH);
+      for received in batch.drain(..) {
+        assert_eq!(black_box(received.into_item()), seen as u64);
+        seen += 1;
+      }
+    }
+  });
+}
+
+/// Build a one-lane channel of capacity 8, move one item through it, and drop it, `n` times.
+fn short_lived_channel_8(n: usize, region: &mut Region<'_>) {
+  short_lived_channel::<8>(n, region);
+}
+
+/// Build a one-lane channel of capacity 128, move one item through it, and drop it, `n` times.
+fn short_lived_channel_128(n: usize, region: &mut Region<'_>) {
+  short_lived_channel::<128>(n, region);
+}
+
+/// Build a one-lane channel of `CAP`, move one item through it, and drop both halves, `n` times.
+fn short_lived_channel<const CAP: usize>(n: usize, region: &mut Region<'_>) {
+  region(&mut || {
+    for i in 0..n as u64 {
+      let (tx, rx) = single_channel(CAP);
+      tx.try_send(Single, black_box(i)).expect("channel has room");
+      let received = rx
+        .try_recv()
+        .expect("channel is open")
+        .expect("channel holds an item");
+      assert_eq!(black_box(received.into_item()), i);
     }
   });
 }
@@ -329,6 +447,47 @@ fn express_and_one(n: usize, region: &mut Region<'_>) {
         .expect("data item is queued");
       assert_eq!(received.lane(), ExpressAndOne::Data);
       assert_eq!(black_box(received.into_item()), expected);
+    }
+  });
+}
+
+/// Two idle express lanes beside one plain lane, under `FirstOf<PassLimit, Elapsed<Still>>`:
+/// fill `n` items on the plain lane through `reserve_owned` and `send`, then drain in batches of
+/// 8 through `try_recv_many`.
+fn two_express_owned_batch(n: usize, region: &mut Region<'_>) {
+  const BATCH: usize = 8;
+  assert!(
+    n.is_multiple_of(BATCH),
+    "two_express_owned_batch size must be a multiple of 8"
+  );
+  let cap = NonZeroUsize::new(n).expect("workload capacity is non-zero");
+  let options = Options::<TwoExpressAndOne>::from_fn(|_| LaneOptions::new(cap));
+  let (tx, rx) =
+    channel_with::<u64, TwoExpressAndOne, _>(options, still_policy()).expect("capacity fits");
+  let mut batch: Vec<Received<u64, TwoExpressAndOne>> = Vec::with_capacity(BATCH);
+  region(&mut || {
+    let mut cx = Context::from_waker(Waker::noop());
+    for i in 0..n as u64 {
+      let fut = pin!(tx.reserve_owned(TwoExpressAndOne::Plain));
+      let permit = match fut.poll(&mut cx) {
+        Poll::Ready(Ok(permit)) => permit,
+        Poll::Ready(Err(_)) => panic!("channel closed during reserve_owned"),
+        Poll::Pending => panic!("reserve_owned returned Pending when lane had room"),
+      };
+      permit.send(black_box(i)).expect("channel is open");
+    }
+    let mut seen = 0usize;
+    while seen < n {
+      let took = rx
+        .try_recv_many(&mut batch, Quota::up_to(BATCH))
+        .expect("channel is open and quota admits Plain");
+      assert_eq!(took, BATCH);
+      assert_eq!(batch.len(), BATCH);
+      for received in batch.drain(..) {
+        assert_eq!(received.lane(), TwoExpressAndOne::Plain);
+        assert_eq!(black_box(received.into_item()), seen as u64);
+        seen += 1;
+      }
     }
   });
 }
