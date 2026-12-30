@@ -80,7 +80,7 @@ use crossbeam_utils::CachePadded;
 use crate::{
   counters::{self, Event},
   grants::Sealed,
-  sync::{AtomicU64, Ordering, Spin, UnsafeCell},
+  sync::{AtomicU64, HintBackoff, Ordering, Spin, UnsafeCell},
 };
 
 /// The close mark: the top bit of the tail.
@@ -341,6 +341,8 @@ impl<T, S: Copy> Ring<T, S> {
     counters::hit(Event::PopCalls);
     // One for the whole call, lent to each look: a second wait backs off further than the first.
     let spin = Spin::new();
+    // Separate from `spin`: backs off with spin hints alone after a lost claim of the head.
+    let lost = HintBackoff::new();
     // `Relaxed`: this load decides nothing. It only names the cell to read; a head that is stale
     // by then fails the compare-and-swap below, or is read again by the look's `SeqCst` load, and
     // reaches no cell's item.
@@ -358,7 +360,7 @@ impl<T, S: Copy> Ring<T, S> {
       }
       // `SeqCst`, as every modification of the head: the look's `SeqCst` loads read the last of
       // them in `S`, and the move of the tail past `head` comes before this one there. On failure
-      // the head it read is checked by the next compare-and-swap.
+      // this thread backs off before loading the head again, so the winner keeps the cache line.
       match self
         .head
         .compare_exchange_weak(head, head + 1, Ordering::SeqCst, Ordering::SeqCst)
@@ -374,9 +376,11 @@ impl<T, S: Copy> Ring<T, S> {
           cell.sequence.store(head + self.mask + 1, Ordering::Release);
           return Some(popped);
         }
-        Err(seen) => {
+        Err(_) => {
           counters::hit(Event::PopCasFail);
-          head = seen
+          lost.wait();
+          // `Relaxed`, as the first load: it decides nothing.
+          head = self.head.load(Ordering::Relaxed);
         }
       }
     }
@@ -466,6 +470,8 @@ impl<T, S: Copy> Ring<T, S> {
     counters::hit(Event::RunCalls);
     // One for the whole call, lent to each look, as in `pop`.
     let spin = Spin::new();
+    // Separate from `spin`: backs off with spin hints alone after a lost claim of the head.
+    let lost = HintBackoff::new();
     // Each position of a run holds its cell until the run reads it, so a run takes no more
     // positions than the ring has cells: one more than its mask.
     let limit = max.min(NonZeroUsize::MIN.saturating_add(self.mask as usize));
@@ -482,8 +488,8 @@ impl<T, S: Copy> Ring<T, S> {
       // `SeqCst`, as every modification of the head, and strong: a failure that is spurious would
       // scan again for nothing. It is the claim that makes the run the owner of its positions, and
       // not the scan: a cell that the scan read published may since have been claimed by another
-      // pop, which then moved the head, and this compare-and-swap fails. On failure the head it
-      // read is checked by the next claim.
+      // pop, which then moved the head, and this compare-and-swap fails. On failure this thread
+      // backs off before loading the head again, so the winner keeps the cache line.
       match self
         .head
         .compare_exchange(head, end, Ordering::SeqCst, Ordering::SeqCst)
@@ -496,9 +502,11 @@ impl<T, S: Copy> Ring<T, S> {
             end,
           });
         }
-        Err(seen) => {
+        Err(_) => {
           counters::hit(Event::RunCasFail);
-          head = seen
+          lost.wait();
+          // `Relaxed`, as the first load: it decides nothing.
+          head = self.head.load(Ordering::Relaxed);
         }
       }
     }
