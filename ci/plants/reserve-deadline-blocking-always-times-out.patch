@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -277,7 +277,7 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
+   pub fn reserve_deadline_blocking(
+     &self,
+     lane: L,
+     deadline: Instant,
+   ) -> Result<Permit<'_, T, L, Y>, ReserveTimeoutError> {
+-    self.reserve_parked(lane, &deadline)
++    Err(ReserveTimeoutError::Timeout)
+   }

@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -609,8 +609,8 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
+   pub fn send_deadline_blocking(
+     &self,
+     lane: L,
+     item: T,
+     deadline: Instant,
+   ) -> Result<(), SendTimeoutError<T>> {
+-    self.send_parked(lane, item, &deadline)
++    self.try_send(lane, item).map_err(zero_timeout)
+   }

@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/sender.rs b/fairlane/src/sender.rs
+--- a/fairlane/src/sender.rs
++++ b/fairlane/src/sender.rs
+@@ -1019,7 +1019,7 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
+   pub fn route_deadline_blocking(
+     &self,
+     msg: T,
+     deadline: Instant,
+   ) -> Result<(), SendTimeoutError<T>> {
+-    self.route_parked(msg, &deadline)
++    Err(SendTimeoutError::Timeout(msg))
+   }

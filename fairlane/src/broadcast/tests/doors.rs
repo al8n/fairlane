@@ -1055,19 +1055,75 @@ fn a_route_takes_its_deadline_before_it_reads_its_lane_blocking() {
   assert_eq!(tx.snapshot().queued(Single), 1, "nothing was committed");
 }
 
-/// A timeout too large to add to now is no limit: the door is its `_blocking` form. With room, the
-/// reserve answers its permit. With no subscriber, the reserve, the send and the route each answer
-/// `NoSubscribers` through the conversion of the error of their door with no limit, the send and
-/// the route with their item.
+/// A timeout too large to add to now is no limit: each of the three blocking timeout doors waits
+/// without a limit on a full subscriber, completes once another thread drains it, and with no
+/// subscriber answers `NoSubscribers` through the conversion of the error of its door without a
+/// limit, handing its item back.
 #[test]
+#[cfg_attr(miri, ignore = "real threads and a timeout")]
 fn a_timeout_too_large_to_add_is_no_limit() {
+  fn wait_then_drain(sub: &Sub<Job>, finished: impl Fn() -> bool) -> (usize, Option<Job>) {
+    let bound = Instant::now() + Duration::from_secs(5);
+    while reading(sub).3 == 0 && !finished() && Instant::now() < bound {
+      std::thread::sleep(Duration::from_millis(1));
+    }
+    let waited = reading(sub).3;
+    let drained = take(sub);
+    (waited, drained)
+  }
+
   let broadcast = Broadcast::<Job>::new();
   let sub = join(&broadcast, 1);
-  assert!(
-    broadcast
-      .reserve_timeout_blocking(Single, Duration::MAX)
-      .is_ok()
+
+  // `reserve_timeout_blocking`: waits on a full subscriber until drained.
+  sub.tx.try_send(Single, Job(0)).unwrap();
+  let (waited, drained, reserved) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| {
+      broadcast
+        .reserve_timeout_blocking(Single, Duration::MAX)
+        .map(|permit| permit.send(Job(1)).unwrap())
+    });
+    let (waited, drained) = wait_then_drain(&sub, || worker.is_finished());
+    (waited, drained, worker.join().unwrap())
+  });
+  assert_eq!(
+    waited, 1,
+    "reserve_timeout_blocking(Duration::MAX) did not wait"
   );
+  assert_eq!(drained, Some(Job(0)));
+  assert_eq!(reserved, Ok(()));
+  assert_eq!(take(&sub), Some(Job(1)));
+
+  // `send_timeout_blocking`: waits on a full subscriber until drained.
+  sub.tx.try_send(Single, Job(0)).unwrap();
+  let (waited, drained, sent) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| broadcast.send_timeout_blocking(Single, Job(2), Duration::MAX));
+    let (waited, drained) = wait_then_drain(&sub, || worker.is_finished());
+    (waited, drained, worker.join().unwrap())
+  });
+  assert_eq!(
+    waited, 1,
+    "send_timeout_blocking(Duration::MAX) did not wait"
+  );
+  assert_eq!(drained, Some(Job(0)));
+  assert_eq!(sent, Ok(()));
+  assert_eq!(take(&sub), Some(Job(2)));
+
+  // `route_timeout_blocking`: waits on a full subscriber until drained.
+  sub.tx.try_send(Single, Job(0)).unwrap();
+  let (waited, drained, routed) = std::thread::scope(|scope| {
+    let worker = scope.spawn(|| broadcast.route_timeout_blocking(Job(3), Duration::MAX));
+    let (waited, drained) = wait_then_drain(&sub, || worker.is_finished());
+    (waited, drained, worker.join().unwrap())
+  });
+  assert_eq!(
+    waited, 1,
+    "route_timeout_blocking(Duration::MAX) did not wait"
+  );
+  assert_eq!(drained, Some(Job(0)));
+  assert_eq!(routed, Ok(()));
+  assert_eq!(take(&sub), Some(Job(3)));
+
   assert!(broadcast.unsubscribe(sub.id));
   assert_eq!(
     broadcast
@@ -1076,12 +1132,12 @@ fn a_timeout_too_large_to_add_is_no_limit() {
     Some(ReserveTimeoutError::NoSubscribers)
   );
   assert_eq!(
-    broadcast.send_timeout_blocking(Single, Job(1), Duration::MAX),
-    Err(SendTimeoutError::NoSubscribers(Job(1)))
+    broadcast.send_timeout_blocking(Single, Job(4), Duration::MAX),
+    Err(SendTimeoutError::NoSubscribers(Job(4)))
   );
   assert_eq!(
-    broadcast.route_timeout_blocking(Job(2), Duration::MAX),
-    Err(SendTimeoutError::NoSubscribers(Job(2)))
+    broadcast.route_timeout_blocking(Job(5), Duration::MAX),
+    Err(SendTimeoutError::NoSubscribers(Job(5)))
   );
 }
 
