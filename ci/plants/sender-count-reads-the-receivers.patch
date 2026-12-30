@@ -1,13 +1,12 @@
 diff --git a/fairlane/src/channel/mod.rs b/fairlane/src/channel/mod.rs
-index f1c5ebf..ca2b4bd 100644
 --- a/fairlane/src/channel/mod.rs
 +++ b/fairlane/src/channel/mod.rs
-@@ -1170,7 +1170,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
+@@ -1267,7 +1267,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
    /// before the drop.
    #[inline]
    pub(crate) fn sender_count(&self) -> usize {
--    self.senders.load(Ordering::SeqCst)
-+    self.receivers.load(Ordering::SeqCst)
+-    self.handles.senders.load(Ordering::SeqCst)
++    self.handles.receivers.load(Ordering::SeqCst)
    }
  
    /// The receivers alive, read once: true at one instant, and no more.
