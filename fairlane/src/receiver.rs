@@ -24,7 +24,7 @@ use crate::{
   reentry::{self, Choosing},
   reserves::Pass,
   snapshot::Snapshot,
-  sync::{Arc, Mutex, Ordering, lock},
+  sync::{Arc, Mutex, Ordering, Spin, lock},
   until::{Door, Stage, Until, polled_after_answer},
   waiters::Key,
   wake::Wakes,
@@ -212,7 +212,9 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// - **Where a batch ends.** A batch that ends short of its limit has seen its lane empty at an
   ///   instant: it ends on a pop's or a run's `None`, which only the ring's look answers, after its
   ///   loads of the head and then the tail; or, holding nothing, on `is_empty`. Where the next
-  ///   position is claimed and not yet published, the claim waits for it, as a pop does.
+  ///   position is claimed and not yet published, the claim waits for it, as a pop does; one
+  ///   backoff serves the whole batch, so repeated waits back off across items as well as within
+  ///   one claim.
   /// - **An empty lane leaves the destination as it was:** a take that holds nothing and finds
   ///   nothing published looks at the lane before it makes any room. That is the only read of the
   ///   tail before a claim.
@@ -228,6 +230,9 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     // Declared first: the pass the take owes runs on every exit, an unwind out of the collector's
     // room among them, after the last item is in the collector.
     let mut passes = Passes::new(self, granted, taken);
+    // One for the whole batch, lent to each claim: consecutive waits behind a sender that has not
+    // published yet back off across items as well as within one claim.
+    let spin = Spin::new();
     let mut held = 0;
     while held < limit {
       // A hint, on which nothing is decided: how many positions from the head read published.
@@ -243,7 +248,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         break;
       };
       if room == NonZeroUsize::MIN {
-        let Some(popped) = state.ring.pop() else {
+        let Some(popped) = state.ring.pop_with(&spin) else {
           break;
         };
         // The pop moved the head: the item's room is back, and the lane is owed its pass. Then
@@ -256,7 +261,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
         });
         held += 1;
       } else {
-        let Some(run) = state.ring.pop_run(room) else {
+        let Some(run) = state.ring.pop_run_with(room, &spin) else {
           break;
         };
         // The claim moved the head over every position of the run: their room is back, and the

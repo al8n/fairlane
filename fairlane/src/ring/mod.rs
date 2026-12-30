@@ -134,7 +134,7 @@ pub(crate) struct Popped<T, S> {
 }
 
 /// A run: consecutive positions that one compare-and-swap of the head claimed, each of them
-/// published before the claim. [`Ring::pop_run`] answers it.
+/// published before the claim. [`Ring::pop_run_with`] answers it.
 ///
 /// It hands its items over in position order, each with its ordinal and its stamp, and frees each
 /// cell as it reads it. Until then it holds the cell: a push of the next lap into that cell waits
@@ -338,9 +338,16 @@ impl<T, S: Copy> Ring<T, S> {
   /// A receive that goes on to wait counts itself before it looks again, and a push reads that
   /// count after it moves the tail, so a push that an empty answer here missed wakes it.
   pub(crate) fn pop(&self) -> Option<Popped<T, S>> {
-    counters::hit(Event::PopCalls);
     // One for the whole call, lent to each look: a second wait backs off further than the first.
-    let spin = Spin::new();
+    self.pop_with(&Spin::new())
+  }
+
+  /// As [`pop`](Self::pop), with a backoff the caller owns: a batch lends one `Spin` across its
+  /// claims, so repeated waits behind a push that has not published back off across items as well
+  /// as within one claim.
+  #[inline]
+  pub(crate) fn pop_with(&self, spin: &Spin) -> Option<Popped<T, S>> {
+    counters::hit(Event::PopCalls);
     // `Relaxed`: this load decides nothing. It only names the cell to read; a head that is stale
     // by then fails the compare-and-swap below, or is read again by the look's `SeqCst` load, and
     // reaches no cell's item.
@@ -353,7 +360,7 @@ impl<T, S: Copy> Ring<T, S> {
       // `S` (see the module's orderings).
       let sequence = cell.sequence.load(Ordering::Acquire);
       if sequence != head + 1 {
-        head = self.look(head, sequence, &spin)?;
+        head = self.look(head, sequence, spin)?;
         continue;
       }
       // `SeqCst`, as every modification of the head: the look's `SeqCst` loads read the last of
@@ -389,9 +396,9 @@ impl<T, S: Copy> Ring<T, S> {
   /// of the tail at or below it, so head and tail met at the tail load's place in `S`. Otherwise
   /// the answer is a head that has moved, or the head as it reads after one wait for the push
   /// that has claimed `head` and not yet published it. `spin` is the caller's, made once for its
-  /// call, so that its waits back off in turn.
+  /// call or batch, so that its waits back off in turn.
   ///
-  /// It is the only place in `pop` and `pop_run` that loads the tail.
+  /// It is the only place in `pop_with` and `pop_run_with` that loads the tail.
   fn look(&self, head: u64, sequence: u64, spin: &Spin) -> Option<u64> {
     // `SeqCst`, the head and then the tail: the two loads of the "empty" decision (see the
     // module's orderings). A head that moved is the answer. Where `sequence` is above
@@ -460,12 +467,11 @@ impl<T, S: Copy> Ring<T, S> {
   ///
   /// A run stops at the first position that is not published, whether a push has claimed it or
   /// not, and never waits for one once it holds a position. Where its first position is claimed
-  /// and not yet published, `pop_run` waits for it, as `pop` does. It loads no tail but in that
-  /// look: it finds its length from its own cells.
-  pub(crate) fn pop_run(&self, max: NonZeroUsize) -> Option<Run<'_, T, S>> {
+  /// and not yet published, `pop_run_with` waits for it through `spin`, as `pop_with` does. It
+  /// loads no tail but in that look: it finds its length from its own cells.
+  #[inline]
+  pub(crate) fn pop_run_with(&self, max: NonZeroUsize, spin: &Spin) -> Option<Run<'_, T, S>> {
     counters::hit(Event::RunCalls);
-    // One for the whole call, lent to each look, as in `pop`.
-    let spin = Spin::new();
     // Each position of a run holds its cell until the run reads it, so a run takes no more
     // positions than the ring has cells: one more than its mask.
     let limit = max.min(NonZeroUsize::MIN.saturating_add(self.mask as usize));
@@ -475,7 +481,7 @@ impl<T, S: Copy> Ring<T, S> {
     loop {
       let (count, sequence) = self.scan(head, limit);
       if count == 0 {
-        head = self.look(head, sequence, &spin)?;
+        head = self.look(head, sequence, spin)?;
         continue;
       }
       let end = head + count as u64;
@@ -502,6 +508,12 @@ impl<T, S: Copy> Ring<T, S> {
         }
       }
     }
+  }
+
+  /// As [`pop_run_with`](Self::pop_run_with), with a backoff of its own.
+  #[cfg(test)]
+  pub(crate) fn pop_run(&self, max: NonZeroUsize) -> Option<Run<'_, T, S>> {
+    self.pop_run_with(max, &Spin::new())
   }
 
   /// How many positions from `head`, up to `limit`, read published, in order: the count stops at
