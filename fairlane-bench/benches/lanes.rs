@@ -1,6 +1,7 @@
 //! Several lanes, what the default policy costs by part, an express lane beside a plain one,
-//! batches (also drained from a deep lane), and the wait of an urgent item behind a saturated lane.
-//! No law asserts a time: these inform a release and gate nothing.
+//! idle express lanes with owned reserves and batches, batches (also drained from a deep lane),
+//! and the wait of an urgent item behind a saturated lane. No law asserts a time: these inform a
+//! release and gate nothing.
 
 use std::{
   hint::black_box,
@@ -30,6 +31,22 @@ enum Three {
   High,
   Mid,
   Low,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Lane)]
+enum TwoExpressAndOne {
+  #[fairlane(express)]
+  First,
+  #[fairlane(express)]
+  Second,
+  Plain,
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+  tokio::runtime::Builder::new_multi_thread()
+    .worker_threads(4)
+    .build()
+    .unwrap()
 }
 
 /// A clock that always reads zero: the default policy's two rules without a clock to read.
@@ -409,5 +426,62 @@ fn s8(c: &mut Criterion) {
   group.finish();
 }
 
-criterion_group!(benches, s5, s6, s8, s9, s10, s11);
+/// Two idle express lanes beside one plain lane: `senders` tasks send `ITEMS` in all to the
+/// plain lane through `reserve_owned().await` and `send`; `receivers` tasks take them with
+/// `try_recv_many(8)` and fall back to `recv_many(8).await` when empty.
+async fn idle_express_owned_batch(senders: u64, receivers: usize) {
+  let (tx, rx) = fairlane::channel::<u64, TwoExpressAndOne>(options()).unwrap();
+  let mut tasks = Vec::new();
+  for _ in 0..senders {
+    let tx = tx.clone();
+    tasks.push(tokio::spawn(async move {
+      for item in 0..ITEMS / senders {
+        tx.reserve_owned(TwoExpressAndOne::Plain)
+          .await
+          .unwrap()
+          .send(item)
+          .unwrap();
+      }
+    }));
+  }
+  drop(tx);
+  for _ in 0..receivers {
+    let rx = rx.clone();
+    tasks.push(tokio::spawn(async move {
+      let mut into = Vec::with_capacity(8);
+      loop {
+        into.clear();
+        match rx.try_recv_many(&mut into, Quota::up_to(8)) {
+          Ok(0) => {
+            if rx.recv_many(&mut into, Quota::up_to(8)).await.is_err() {
+              break;
+            }
+          }
+          Ok(_) => {}
+          Err(_) => break,
+        }
+      }
+    }));
+  }
+  drop(rx);
+  for task in tasks {
+    task.await.unwrap();
+  }
+}
+
+/// Two idle express lanes beside one plain lane, with owned reserves and batches of up to 8.
+fn s13(c: &mut Criterion) {
+  let runtime = runtime();
+  let mut group = c.benchmark_group("s13_idle_express_owned_batch");
+  group.throughput(Throughput::Elements(ITEMS));
+  for (senders, receivers) in [(1, 1), (4, 1), (4, 4), (16, 16)] {
+    let shape = format!("{senders}:{receivers}");
+    group.bench_function(shape, |b| {
+      b.iter(|| runtime.block_on(idle_express_owned_batch(senders, receivers)))
+    });
+  }
+  group.finish();
+}
+
+criterion_group!(benches, s5, s6, s8, s9, s10, s11, s13);
 criterion_main!(benches);

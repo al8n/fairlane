@@ -1,11 +1,19 @@
-//! One lane, against flume, crossbeam-channel, async-channel, kanal and tokio's
-//! mpsc, each bounded alike; and a lone sender that waits on a full lane, against a receiver that
-//! is slower than it. No law asserts a time: these inform a release and gate nothing.
+//! One lane, against flume, crossbeam-channel, async-channel, kanal and tokio's mpsc, each
+//! bounded alike; a lone sender that waits on a full lane against a receiver that is slower than
+//! it; owned reserves into a small lane; and short-lived channels. No law asserts a time: these
+//! inform a release and gate nothing.
 
-use std::{hint::black_box, num::NonZeroUsize, thread};
+use std::{
+  future::Future,
+  hint::black_box,
+  num::NonZeroUsize,
+  pin::pin,
+  task::{Context, Poll, Waker},
+  thread,
+};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use fairlane::Single;
+use fairlane::{Quota, Single};
 
 const ITEMS: u64 = 100_000;
 const CAPACITY: usize = 1024;
@@ -304,6 +312,11 @@ fn s3(c: &mut Criterion) {
       b.iter(|| fairlane_blocking(senders, receivers, false))
     });
     group.bench_with_input(
+      BenchmarkId::new("fairlane/awaited", &shape),
+      &(),
+      |b, ()| b.iter(|| runtime.block_on(fairlane_awaited(senders, receivers))),
+    );
+    group.bench_with_input(
       BenchmarkId::new("crossbeam-channel", &shape),
       &(),
       |b, ()| b.iter(|| crossbeam_blocking(senders, receivers)),
@@ -398,5 +411,96 @@ fn s12(c: &mut Criterion) {
   group.finish();
 }
 
-criterion_group!(benches, s1, s2, s3, s7, s12);
+/// One lane of capacity 8, single-threaded: sends `batch` items through `reserve_owned` and
+/// `send`, then drains them with `try_recv_many(batch)`, for `ITEMS` items in all.
+fn fairlane_owned_batch_single(batch: usize) {
+  let (tx, rx) = fairlane::bounded::<u64>(NonZeroUsize::new(8).unwrap()).unwrap();
+  let mut into = Vec::with_capacity(batch);
+  let mut cx = Context::from_waker(Waker::noop());
+  let rounds = ITEMS / batch as u64;
+  for round in 0..rounds {
+    let base = round * batch as u64;
+    for offset in 0..batch as u64 {
+      let fut = pin!(tx.reserve_owned(Single));
+      let permit = match fut.poll(&mut cx) {
+        Poll::Ready(Ok(permit)) => permit,
+        Poll::Ready(Err(_)) => panic!("channel closed"),
+        Poll::Pending => panic!("lane of 8 had room"),
+      };
+      permit.send(black_box(base + offset)).unwrap();
+    }
+    into.clear();
+    let took = rx.try_recv_many(&mut into, Quota::up_to(batch)).unwrap();
+    assert_eq!(took, batch);
+  }
+}
+
+/// One lane of capacity 8, 1:1 on the async runtime: one sender reserves owned permits and sends
+/// `ITEMS`; one receiver drains with `try_recv_many(batch)` and falls back to
+/// `recv_many(batch).await` when empty.
+async fn fairlane_owned_batch_concurrent(batch: usize) {
+  let (tx, rx) = fairlane::bounded::<u64>(NonZeroUsize::new(8).unwrap()).unwrap();
+  let sender = tokio::spawn(async move {
+    for item in 0..ITEMS {
+      tx.reserve_owned(Single).await.unwrap().send(item).unwrap();
+    }
+  });
+  let receiver = tokio::spawn(async move {
+    let mut into = Vec::with_capacity(batch);
+    loop {
+      into.clear();
+      match rx.try_recv_many(&mut into, Quota::up_to(batch)) {
+        Ok(0) => {
+          if rx.recv_many(&mut into, Quota::up_to(batch)).await.is_err() {
+            break;
+          }
+        }
+        Ok(_) => {}
+        Err(_) => break,
+      }
+    }
+  });
+  sender.await.unwrap();
+  receiver.await.unwrap();
+}
+
+/// One lane of capacity 8: `reserve_owned` and `send`, then `try_recv_many` of 1 and of 8.
+fn s14(c: &mut Criterion) {
+  let runtime = runtime();
+  let mut group = c.benchmark_group("s14_owned_reserve_batch");
+  group.throughput(Throughput::Elements(ITEMS));
+  for batch in [1, 8] {
+    group.bench_with_input(
+      BenchmarkId::new("single_thread", batch),
+      &batch,
+      |b, &batch| b.iter(|| fairlane_owned_batch_single(batch)),
+    );
+    group.bench_with_input(BenchmarkId::new("1:1", batch), &batch, |b, &batch| {
+      b.iter(|| runtime.block_on(fairlane_owned_batch_concurrent(batch)))
+    });
+  }
+  group.finish();
+}
+
+/// Builds a one-lane channel of `room`, moves one item through it, and drops both halves.
+fn fairlane_short_lived(room: usize) {
+  let (tx, rx) = fairlane::bounded::<u64>(NonZeroUsize::new(room).unwrap()).unwrap();
+  tx.try_send(Single, black_box(0)).unwrap();
+  let received = rx.try_recv().unwrap().unwrap();
+  black_box(received.into_item());
+}
+
+/// Build a one-lane channel of capacity 8 or 128, move one item through it, and drop it.
+fn s15(c: &mut Criterion) {
+  let mut group = c.benchmark_group("s15_short_lived_channel");
+  group.throughput(Throughput::Elements(1));
+  for room in [8, 128] {
+    group.bench_with_input(BenchmarkId::new("fairlane", room), &room, |b, &room| {
+      b.iter(|| fairlane_short_lived(room))
+    });
+  }
+  group.finish();
+}
+
+criterion_group!(benches, s1, s2, s3, s7, s12, s14, s15);
 criterion_main!(benches);
