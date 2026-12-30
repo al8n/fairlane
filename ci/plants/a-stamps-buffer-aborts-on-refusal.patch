@@ -1,0 +1,12 @@
+diff --git a/fairlane/src/ring/mod.rs b/fairlane/src/ring/mod.rs
+--- a/fairlane/src/ring/mod.rs
++++ b/fairlane/src/ring/mod.rs
+@@ -201,7 +201,7 @@ impl<T, S: Copy> Ring<T, S> {
+     cells.extend((0..=mask).map(Cell::new));
+     let stamps = if stamped {
+       let mut stamps = Vec::new();
+-      stamps.try_reserve_exact(len).ok()?;
++      stamps.reserve_exact(len);
+       stamps.extend((0..=mask).map(|_| UnsafeCell::new(MaybeUninit::uninit())));
+       Some(stamps.into_boxed_slice())
+     } else {

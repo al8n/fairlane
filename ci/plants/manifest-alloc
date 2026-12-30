@@ -1,0 +1,7 @@
+# One plant per line, for the cases of `fairlane`'s `alloc_refusal` target: a patch of this
+# directory, the name of one case, and then, to the end of the line, the text that the plant
+# predicts. The target has no test harness, since it replaces the global allocator: its `main`
+# announces each case before running it. An allocation refusal that aborts kills the process before
+# it can print `FAILED`, so the line passes where cargo exited non-zero, the case started and did
+# not print `ok`, and the output holds that text.
+a-stamps-buffer-aborts-on-refusal.patch construction_with_stamps_refuses_each_table_by_lane memory allocation of
