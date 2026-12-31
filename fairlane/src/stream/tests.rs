@@ -129,7 +129,7 @@ fn a_dropped_stream_gives_its_notice_again() {
 fn get_ref_lends_the_streams_receiver() {
   let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
   let other = rx.clone();
-  let mut stream = rx.into_stream();
+  let stream = rx.into_stream();
   assert!(stream.get_ref().same_channel(&other));
   assert_eq!(stream.get_ref().sender_count(), 1);
   assert_eq!(stream.get_ref().receiver_count(), 2);

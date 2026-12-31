@@ -77,7 +77,9 @@ fn stress_broadcast_every_subscriber_keeps_order() {
   };
   let producers_done = AtomicBool::new(false);
 
-  let collected: Vec<(usize, Vec<(Two, u64, u64)>)> = std::thread::scope(|scope| {
+  type SubscriberLog = (usize, Vec<(Two, u64, u64)>);
+
+  let collected: Vec<SubscriberLog> = std::thread::scope(|scope| {
     let drainer_handles: Vec<_> = receivers
       .into_iter()
       .map(|(at, rx)| {

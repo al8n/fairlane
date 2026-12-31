@@ -642,7 +642,7 @@ fn both_derives_accept_256_variants() {
   assert_eq!(MaxLanes::from_index(0), Some(MaxLanes::V0));
   assert_eq!(MaxLanes::from_index(255), Some(MaxLanes::V255));
   assert_eq!(MaxLanes::from_index(256), None);
-  assert_eq!(PerLane::<u8, MaxLanes>::filled(1).as_slice().len(), 256);
+  assert_eq!(PerLane::<u8, MaxLanes>::from_fn(|_| 1).iter().count(), 256);
 
   assert_eq!(MaxRouted::V0.lane(), MaxRoutedLane::V0);
   assert_eq!(MaxRouted::V255.lane(), MaxRoutedLane::V255);
@@ -652,7 +652,7 @@ fn both_derives_accept_256_variants() {
   assert_eq!(MaxRoutedLane::from_index(255), Some(MaxRoutedLane::V255));
   assert_eq!(MaxRoutedLane::from_index(256), None);
   assert_eq!(
-    PerLane::<u8, MaxRoutedLane>::filled(1).as_slice().len(),
+    PerLane::<u8, MaxRoutedLane>::from_fn(|_| 1).iter().count(),
     256
   );
 }
