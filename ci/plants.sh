@@ -4,7 +4,8 @@
 # turn red.
 #
 #   ci/plants.sh [MANIFEST...]   by default ci/plants/manifest, ci/plants/manifest-bench,
-#                                ci/plants/manifest-hook, then ci/plants/manifest-loom
+#                                ci/plants/manifest-hook, ci/plants/manifest-alloc, then
+#                                ci/plants/manifest-loom
 #
 # Each line of a manifest names a patch of `ci/plants`, and the full path of one test. The lines of
 # `manifest` name unit tests of the `fairlane` crate, run with every feature but `loom`; the lines
@@ -97,7 +98,8 @@ features=derive,either,futures-core,futures-sink,parking_lot,serde,test-util
 manifests=("$@")
 if [ "${#manifests[@]}" -eq 0 ]; then
   manifests=(
-    ci/plants/manifest ci/plants/manifest-bench ci/plants/manifest-hook ci/plants/manifest-loom
+    ci/plants/manifest ci/plants/manifest-bench ci/plants/manifest-hook
+    ci/plants/manifest-alloc ci/plants/manifest-loom
   )
 fi
 
@@ -111,6 +113,11 @@ run_law() {
       # The case's name, and nothing after it: the target takes every argument that is no flag as
       # a name, and runs each case whose name holds one of them.
       cargo test -p fairlane --test panic_hook --features "$features" -- "$2" < /dev/null 2>&1
+      ;;
+    *manifest-alloc)
+      # The case's name, and nothing after it: as `panic_hook`, the target runs each case whose
+      # name holds an argument.
+      cargo test -p fairlane --test alloc_refusal --features "$features" -- "$2" < /dev/null 2>&1
       ;;
     *manifest-loom)
       RUSTFLAGS="--cfg loom" LOOM_MAX_PREEMPTIONS=3 \
@@ -142,16 +149,16 @@ for manifest in "${manifests[@]}"; do
       '' | '#'*) continue ;;
     esac
     lines=$((lines + 1))
-    # A line of a loom model, or of a case of the hook's target, goes on with the panic that its
-    # plant predicts: the rest of the line.
+    # A line of a loom model, or of a case of the hook or alloc targets, goes on with the text that
+    # its plant predicts: the rest of the line.
     predicted=""
     case "$manifest" in
-      *manifest-loom | *manifest-hook)
+      *manifest-loom | *manifest-hook | *manifest-alloc)
         predicted=${rest:-}
         rest=""
         if [ -z "${test:-}" ] || [ -z "$predicted" ]; then
           echo "::error::$manifest: \`$patch\` must be followed by one test path, and then" \
-            "by the panic its plant predicts"
+            "by the text its plant predicts"
           failed=1
           continue
         fi
@@ -186,16 +193,38 @@ for manifest in "${manifests[@]}"; do
       echo "::error::$patch could not be taken back out"
       exit 1
     fi
-    if ! grep -qxF "test $test ... FAILED" <<<"$output"; then
-      echo "::error::$patch: the run did not print \`test $test ... FAILED\` (cargo exited $status)"
-      failed=1
-    elif [ -n "$predicted" ] && ! grep -qF -- "$predicted" <<<"$output"; then
-      echo "::error::$patch: \`$test\` failed, and not with the panic its line predicts:" \
-        "$predicted"
-      failed=1
-    else
-      echo "$patch: \`$test\` was seen red"
-    fi
+    case "$manifest" in
+      *manifest-alloc)
+        # An allocation refusal that aborts kills the process before it can print `FAILED`, so the
+        # case announces `test <case> ... ` before running and the line passes where cargo exited
+        # non-zero, that case started and did not print `ok`, and the output holds the predicted
+        # text.
+        if [ "$status" -eq 0 ] \
+          || ! grep -qF -- "test $test ... " <<<"$output" \
+          || grep -qxF "test $test ... ok" <<<"$output"; then
+          echo "::error::$patch: \`$test\` did not fail (cargo exited $status)"
+          failed=1
+        elif ! grep -qF -- "$predicted" <<<"$output"; then
+          echo "::error::$patch: \`$test\` failed, and not with the text its line predicts:" \
+            "$predicted"
+          failed=1
+        else
+          echo "$patch: \`$test\` was seen red"
+        fi
+        ;;
+      *)
+        if ! grep -qxF "test $test ... FAILED" <<<"$output"; then
+          echo "::error::$patch: the run did not print \`test $test ... FAILED\` (cargo exited $status)"
+          failed=1
+        elif [ -n "$predicted" ] && ! grep -qF -- "$predicted" <<<"$output"; then
+          echo "::error::$patch: \`$test\` failed, and not with the panic its line predicts:" \
+            "$predicted"
+          failed=1
+        else
+          echo "$patch: \`$test\` was seen red"
+        fi
+        ;;
+    esac
     echo "::endgroup::"
   done < "$manifest"
   if [ "$lines" -eq 0 ]; then
