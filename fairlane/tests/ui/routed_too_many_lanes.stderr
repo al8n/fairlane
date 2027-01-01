@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: `TooMany` has 257 variants, so `TooManyLane` would have 257 lanes, more than a fairlane channel holds (see `Lane::N`)
+ --> tests/ui/routed_too_many_lanes.rs:1:10
+  |
+1 | #[derive(fairlane::Routed)]
+  |          ^^^^^^^^^^^^^^^^ evaluation of `_` failed here

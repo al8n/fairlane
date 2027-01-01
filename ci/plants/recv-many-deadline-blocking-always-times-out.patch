@@ -1,0 +1,13 @@
+diff --git a/fairlane/src/receiver.rs b/fairlane/src/receiver.rs
+--- a/fairlane/src/receiver.rs
++++ b/fairlane/src/receiver.rs
+@@ -1104,8 +1104,8 @@ impl<T, L: Lane, Y: Policy<L>> Receiver<T, L, Y> {
+   pub fn recv_many_deadline_blocking(
+     &self,
+     into: &mut Vec<Received<T, L>>,
+     quota: impl Into<Quota<L>>,
+     deadline: Instant,
+   ) -> Result<NonZeroUsize, RecvManyTimeoutError> {
+-    self.recv_many_parked(into, quota.into(), &deadline)
++    Err(RecvManyTimeoutError::Timeout)
+   }

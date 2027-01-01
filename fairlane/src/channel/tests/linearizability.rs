@@ -247,6 +247,208 @@ fn x2_stamped_histories_with_permits_and_waits_are_linearizable() {
   }
 }
 
+/// Two concurrent phases separated by a barrier where `ManualClock` advances past `Elapsed`'s
+/// `max_wait`, so items left queued in phase 0 are overdue in phase 1 and `Elapsed::owed` drives
+/// real choices.
+#[cfg(feature = "test-util")]
+fn history_elapsed(seed: u64, options: &Options<Three>) {
+  use core::time::Duration;
+
+  use crate::{Clock, Elapsed, ManualClock, Moment, model::check::linearizable_stamped};
+
+  let mut rng = Rng::new(seed);
+  let phases: Vec<[Vec<Op<Three>>; 2]> = (0..3_u64)
+    .map(|thread| {
+      [
+        (0..2_u64)
+          .map(|step| random_op(&mut rng, thread * 10 + step + 1))
+          .collect(),
+        (0..2_u64)
+          .map(|step| random_op(&mut rng, thread * 10 + step + 3))
+          .collect(),
+      ]
+    })
+    .collect();
+  let clock = ManualClock::new();
+  let max_wait = Duration::from_millis(5);
+  let step = Duration::from_millis(6);
+  let policy = Elapsed::<Three, _>::with_clock(max_wait, clock.clone());
+  let model = Elapsed::<Three, _>::with_clock(max_wait, clock.clone());
+  let (tx, rx) = channel_with::<u64, Three, _>(options.clone(), policy).unwrap();
+  let order = AtomicU64::new(0);
+  let start = Barrier::new(phases.len());
+  let advance = Barrier::new(phases.len());
+  let resumed = Barrier::new(phases.len());
+  let (events, stamps): (Vec<Event<Three>>, Vec<Moment>) = std::thread::scope(|scope| {
+    let handles: Vec<_> = phases
+      .iter()
+      .map(|ops| {
+        let (tx, rx, order, clock, start, advance, resumed) =
+          (&tx, &rx, &order, &clock, &start, &advance, &resumed);
+        scope.spawn(move || {
+          start.wait();
+          let t0 = clock.now();
+          let mut out = Vec::with_capacity(4);
+          for op in &ops[0] {
+            let call = order.fetch_add(1, SeqCst);
+            let answer = perform(tx, rx, op);
+            let ret = order.fetch_add(1, SeqCst);
+            out.push((
+              Event {
+                call,
+                ret,
+                op: op.clone(),
+                answer,
+              },
+              t0,
+            ));
+          }
+          if advance.wait().is_leader() {
+            clock.advance(step);
+          }
+          resumed.wait();
+          let t1 = clock.now();
+          for op in &ops[1] {
+            let call = order.fetch_add(1, SeqCst);
+            let answer = perform(tx, rx, op);
+            let ret = order.fetch_add(1, SeqCst);
+            out.push((
+              Event {
+                call,
+                ret,
+                op: op.clone(),
+                answer,
+              },
+              t1,
+            ));
+          }
+          out
+        })
+      })
+      .collect();
+    handles
+      .into_iter()
+      .flat_map(|handle| handle.join().unwrap())
+      .unzip()
+  });
+  assert!(
+    linearizable_stamped(options, &model, &events, &stamps),
+    "seed {seed}: no order of the model explains {events:#?}"
+  );
+}
+
+/// [`history_elapsed`] with permits and waiting reserves carried across the clock step.
+#[cfg(feature = "test-util")]
+fn history_elapsed_with_holds(seed: u64, options: &Options<Three>) {
+  use core::time::Duration;
+
+  use crate::{Clock, Elapsed, ManualClock, Moment, model::check::linearizable_stamped};
+
+  let mut rng = Rng::new(seed);
+  let phases: Vec<[Vec<Op<Three>>; 2]> = (0..3_usize)
+    .map(|thread| {
+      [
+        (0..2_u64)
+          .map(|step| random_op_with_holds(&mut rng, thread, thread as u64 * 10 + step + 1))
+          .collect(),
+        (0..2_u64)
+          .map(|step| random_op_with_holds(&mut rng, thread, thread as u64 * 10 + step + 3))
+          .collect(),
+      ]
+    })
+    .collect();
+  let clock = ManualClock::new();
+  let max_wait = Duration::from_millis(5);
+  let step = Duration::from_millis(6);
+  let policy = Elapsed::<Three, _>::with_clock(max_wait, clock.clone());
+  let model = Elapsed::<Three, _>::with_clock(max_wait, clock.clone());
+  let (tx, rx) = channel_with::<u64, Three, _>(options.clone(), policy).unwrap();
+  let order = AtomicU64::new(0);
+  let start = Barrier::new(phases.len());
+  let advance = Barrier::new(phases.len());
+  let resumed = Barrier::new(phases.len());
+  let end = Barrier::new(phases.len());
+  let (events, stamps): (Vec<Event<Three>>, Vec<Moment>) = std::thread::scope(|scope| {
+    let handles: Vec<_> = phases
+      .iter()
+      .map(|ops| {
+        let (tx, rx, order, clock, start, advance, resumed, end) =
+          (&tx, &rx, &order, &clock, &start, &advance, &resumed, &end);
+        scope.spawn(move || {
+          start.wait();
+          let mut held = Held::Nothing;
+          let t0 = clock.now();
+          let mut out = Vec::with_capacity(4);
+          for op in &ops[0] {
+            let call = order.fetch_add(1, SeqCst);
+            let answer = perform_held(tx, rx, op, &mut held);
+            let ret = order.fetch_add(1, SeqCst);
+            out.push((
+              Event {
+                call,
+                ret,
+                op: op.clone(),
+                answer,
+              },
+              t0,
+            ));
+          }
+          if advance.wait().is_leader() {
+            clock.advance(step);
+          }
+          resumed.wait();
+          let t1 = clock.now();
+          for op in &ops[1] {
+            let call = order.fetch_add(1, SeqCst);
+            let answer = perform_held(tx, rx, op, &mut held);
+            let ret = order.fetch_add(1, SeqCst);
+            out.push((
+              Event {
+                call,
+                ret,
+                op: op.clone(),
+                answer,
+              },
+              t1,
+            ));
+          }
+          end.wait();
+          drop(held);
+          out
+        })
+      })
+      .collect();
+    handles
+      .into_iter()
+      .flat_map(|handle| handle.join().unwrap())
+      .unzip()
+  });
+  assert!(
+    linearizable_stamped(options, &model, &events, &stamps),
+    "seed {seed}: no order of the model explains {events:#?}"
+  );
+}
+
+#[cfg(feature = "test-util")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn x2_elapsed_histories_are_linearizable() {
+  for seed in 0..300 {
+    let options = random_options(&mut Rng::new(seed ^ 0xe1a5));
+    history_elapsed(seed, &options);
+  }
+}
+
+#[cfg(feature = "test-util")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn x2_elapsed_histories_with_permits_and_waits_are_linearizable() {
+  for seed in 0..200 {
+    let options = random_options(&mut Rng::new(seed ^ 0xe1a5));
+    history_elapsed_with_holds(seed, &options);
+  }
+}
+
 /// A history whose operations each return before the next is called.
 fn one_after_another(ops: Vec<(Op<Three>, Answer<Three>)>) -> Vec<Event<Three>> {
   ops

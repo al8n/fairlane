@@ -411,4 +411,52 @@ mod serde_tests {
       "{error}"
     );
   }
+
+  /// A hand-written lane whose `from_index(1)` is `None` below `N`.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  struct Gapped;
+
+  impl Lane for Gapped {
+    type N = typenum::U2;
+
+    fn index(self) -> usize {
+      0
+    }
+
+    fn from_index(index: usize) -> Option<Self> {
+      (index == 0).then_some(Self)
+    }
+
+    fn as_str(self) -> &'static str {
+      "gapped"
+    }
+  }
+
+  #[test]
+  fn serde_options_refuse_a_missing_from_index_on_read_and_write() {
+    let options = Options::<Gapped> {
+      lanes: PerLane::filled(LaneOptions::new(cap(1))),
+    };
+    let mut written = Vec::new();
+    let error =
+      serde::Serialize::serialize(&options, &mut serde_json::Serializer::new(&mut written))
+        .unwrap_err();
+    assert!(
+      error
+        .to_string()
+        .contains("Gapped::from_index(1)` is `None` below its `Lane::N`"),
+      "{error}"
+    );
+    assert!(written.is_empty(), "nothing is written");
+
+    for input in [r#"{"gapped":{"capacity":1}}"#, r#"{}"#] {
+      let error = serde_json::from_str::<Options<Gapped>>(input).unwrap_err();
+      assert!(
+        error
+          .to_string()
+          .contains("Gapped::from_index(1)` is `None` below its `Lane::N`"),
+        "{input}: {error}"
+      );
+    }
+  }
 }

@@ -122,3 +122,41 @@ fn a_dropped_stream_gives_its_notice_again() {
     Poll::Ready(Ok(ref received)) if *received.item() == 3
   ));
 }
+
+/// `get_ref` lends the stream's receiver: its identity, handle counts, snapshot, cloning before
+/// dropping the stream to keep the channel open, and closing through it.
+#[test]
+fn get_ref_lends_the_streams_receiver() {
+  let (tx, rx) = bounded::<u32>(cap(2)).unwrap();
+  let other = rx.clone();
+  let stream = rx.into_stream();
+  assert!(stream.get_ref().same_channel(&other));
+  assert_eq!(stream.get_ref().sender_count(), 1);
+  assert_eq!(stream.get_ref().receiver_count(), 2);
+
+  tx.try_send(crate::Single, 11).unwrap();
+  assert_eq!(stream.get_ref().snapshot().queued(crate::Single), 1);
+
+  let kept = stream.get_ref().clone();
+  drop(other);
+  drop(stream);
+  assert_eq!(kept.receiver_count(), 1);
+  tx.try_send(crate::Single, 12).unwrap();
+  assert_eq!(
+    kept
+      .try_recv()
+      .unwrap()
+      .map(|received| received.into_item()),
+    Some(11)
+  );
+
+  let mut stream = kept.into_stream();
+  let (_, waker) = Probe::new();
+  assert!(stream.get_ref().close());
+  assert!(matches!(
+    next(&mut stream, &waker),
+    Poll::Ready(Some(ref received)) if *received.item() == 12
+  ));
+  assert!(matches!(next(&mut stream, &waker), Poll::Ready(None)));
+  assert!(stream.is_terminated());
+}

@@ -13,14 +13,16 @@
 use std::{
   alloc::{GlobalAlloc, Layout, System},
   future::Future,
+  io::Write as _,
   num::NonZeroUsize,
+  panic,
   pin::Pin,
   sync::atomic::{AtomicUsize, Ordering::SeqCst},
   task::{Context, Poll, Waker},
 };
 
 use fairlane::{
-  Broadcast, Lane, LaneOptions, Malformed, Options, Received, Receiver, Single, Strict,
+  Broadcast, Elapsed, Lane, LaneOptions, Malformed, Options, Received, Receiver, Single, Strict,
   channel_with,
 };
 
@@ -156,21 +158,65 @@ fn construction_refuses_each_table_by_lane() {
       "one lane, request {nth}"
     );
   }
+  // On Linux std's `Mutex` allocates nothing on first use; elsewhere, as on macOS where it boxes a
+  // pthread lock, warming the locks at construction adds allocator requests.
   let (built, requests) = refusing(usize::MAX, move || {
     channel_with::<u8, Single, Strict>(one, Strict).is_ok()
   });
   assert!(built, "unrefused, the one-lane channel is built");
+  #[cfg(target_os = "linux")]
   assert_eq!(
     requests, 3,
     "one lane allocates only the lane state, its ring and the `Arc`"
+  );
+  #[cfg(not(target_os = "linux"))]
+  assert!(
+    requests >= 3,
+    "one lane allocates at least the lane state, its ring and the `Arc`"
   );
   let (built, requests) = refusing(usize::MAX, || {
     fairlane::bounded::<u8>(NonZeroUsize::MIN).is_ok()
   });
   assert!(built, "unrefused, `bounded` builds the channel");
+  #[cfg(target_os = "linux")]
   assert_eq!(
     requests, 3,
     "`bounded` allocates only the lane state, its ring and the `Arc`"
+  );
+  #[cfg(not(target_os = "linux"))]
+  assert!(
+    requests >= 3,
+    "`bounded` allocates at least the lane state, its ring and the `Arc`"
+  );
+}
+
+/// Each table the constructor allocates under a policy that keeps stamps, including every ring's
+/// stamps buffer, is refused as `Malformed::Capacity` by its lane.
+fn construction_with_stamps_refuses_each_table_by_lane() {
+  let three = Options::<Three>::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
+  // The lane states, then each lane's ring cells and stamps (A, B, C), the names, the lookahead
+  // and the choice lock.
+  let expected = [0, 0, 0, 1, 1, 2, 2, 0, 0, 0];
+  for (nth, lane) in expected.into_iter().enumerate() {
+    let options = three.clone();
+    let policy = Elapsed::<Three>::default();
+    let (built, _) = refusing(nth, move || {
+      channel_with::<u8, Three, Elapsed<Three>>(options, policy).err()
+    });
+    assert_eq!(
+      built,
+      Some(Malformed::Capacity(lane)),
+      "three stamped lanes, request {nth}"
+    );
+  }
+  let policy = Elapsed::<Three>::default();
+  let (built, requests) = refusing(usize::MAX, move || {
+    channel_with::<u8, Three, Elapsed<Three>>(three, policy).is_ok()
+  });
+  assert!(built, "unrefused, the stamped channel is built");
+  assert!(
+    requests > expected.len(),
+    "the `Arc` comes after the tables"
   );
 }
 
@@ -253,11 +299,64 @@ fn a_broadcast_send_that_wakes_sixteen_makes_no_allocator_request() {
   }
 }
 
+/// A case of this binary: its name, as libtest would print it, and the case.
+type Case = (&'static str, fn());
+
+const CASES: [Case; 5] = [
+  (
+    "construction_refuses_each_table_by_lane",
+    construction_refuses_each_table_by_lane,
+  ),
+  (
+    "construction_with_stamps_refuses_each_table_by_lane",
+    construction_with_stamps_refuses_each_table_by_lane,
+  ),
+  (
+    "a_batch_with_nobody_waiting_makes_no_allocator_request",
+    a_batch_with_nobody_waiting_makes_no_allocator_request,
+  ),
+  (
+    "a_broadcast_send_to_eight_makes_no_allocator_request",
+    a_broadcast_send_to_eight_makes_no_allocator_request,
+  ),
+  (
+    "a_broadcast_send_that_wakes_sixteen_makes_no_allocator_request",
+    a_broadcast_send_that_wakes_sixteen_makes_no_allocator_request,
+  ),
+];
+
 fn main() {
-  construction_refuses_each_table_by_lane();
-  a_batch_with_nobody_waiting_makes_no_allocator_request();
-  a_broadcast_send_to_eight_makes_no_allocator_request();
-  a_broadcast_send_that_wakes_sixteen_makes_no_allocator_request();
+  let wanted: Vec<String> = std::env::args()
+    .skip(1)
+    .filter(|argument| !argument.starts_with('-'))
+    .collect();
+  let mut ran = 0;
+  let mut failed = 0;
+  for (name, case) in CASES {
+    let named = wanted.is_empty() || wanted.iter().any(|want| name.contains(want.as_str()));
+    if !named {
+      continue;
+    }
+    ran += 1;
+    print!("test {name} ... ");
+    let _ = std::io::stdout().flush();
+    let verdict = panic::catch_unwind(case);
+    REFUSE.store(usize::MAX, SeqCst);
+    if verdict.is_ok() {
+      println!("ok");
+    } else {
+      failed += 1;
+      println!("FAILED");
+    }
+  }
+  if ran == 0 {
+    eprintln!("alloc_refusal: no case has such a name");
+    std::process::exit(1);
+  }
+  if failed > 0 {
+    eprintln!("alloc_refusal: {failed} of {ran} cases failed");
+    std::process::exit(1);
+  }
   println!(
     "alloc_refusal: every construction refusal answered, and a batch and a broadcast's send \
      allocated nothing"

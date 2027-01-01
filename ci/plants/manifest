@@ -291,3 +291,11 @@ a-routed-flush-names-held-as-refused.patch sink::tests::broadcast::a_held_messag
 lane-options-reads-a-sequence-in-text.patch options::tests::serde_tests::serde_refuses_a_sequence_in_human_readable_formats
 lane-options-reads-null-express-in-text.patch options::tests::serde_tests::serde_refuses_null_express_in_human_readable_formats
 per-lane-reader-skips-name-check.patch lane::tests::serde_tests::serde_refuses_two_lanes_of_one_name_before_reading
+reserve-deadline-blocking-always-times-out.patch channel::tests::limit::the_deadline_doors_wait_and_answer_when_room_or_an_item_comes
+send-deadline-blocking-never-waits.patch channel::tests::limit::the_deadline_doors_wait_and_answer_when_room_or_an_item_comes
+route-deadline-blocking-always-times-out.patch channel::tests::limit::the_deadline_doors_wait_and_answer_when_room_or_an_item_comes
+recv-deadline-blocking-always-times-out.patch channel::tests::limit::the_deadline_doors_wait_and_answer_when_room_or_an_item_comes
+recv-many-deadline-blocking-always-times-out.patch channel::tests::limit::the_deadline_doors_wait_and_answer_when_room_or_an_item_comes
+a-timed-park-uses-zero-timeout.patch park::tests::a_timed_wait_parks_until_its_deadline
+the-last-heap-slot-keeps-no-item.patch broadcast::tests::stress::stress_broadcast_every_subscriber_keeps_order
+the-last-heap-slot-keeps-no-item.patch broadcast::tests::differential::differential_fan_out

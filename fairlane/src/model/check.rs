@@ -148,8 +148,8 @@ enum Hold {
 /// The search's state: the model, every operation's progress, the receive whose run is open, and
 /// what each thread holds in the model.
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct State<L: Lane> {
-  model: Model<u64, L, ()>,
+struct State<L: Lane, S> {
+  model: Model<u64, L, S>,
   progress: Vec<Progress>,
   open: Option<usize>,
   held: Vec<Hold>,
@@ -161,6 +161,35 @@ pub(crate) fn linearizable<L: Lane + Hash, Y: Policy<L, Stamp = ()>>(
   policy: &Y,
   history: &[Event<L>],
 ) -> bool {
+  let stamps = vec![(); history.len()];
+  check_stamped(options, policy, history, &stamps)
+}
+
+/// Whether `history`, whose operations each ran at the corresponding stamp in `stamps`, is
+/// linearizable against a fresh model of `options` under `policy`.
+#[cfg(feature = "test-util")]
+pub(crate) fn linearizable_stamped<L: Lane + Hash, Y: Policy<L>>(
+  options: &Options<L>,
+  policy: &Y,
+  history: &[Event<L>],
+  stamps: &[Y::Stamp],
+) -> bool
+where
+  Y::Stamp: Eq + Hash,
+{
+  assert_eq!(history.len(), stamps.len());
+  check_stamped(options, policy, history, stamps)
+}
+
+fn check_stamped<L: Lane + Hash, Y: Policy<L>>(
+  options: &Options<L>,
+  policy: &Y,
+  history: &[Event<L>],
+  stamps: &[Y::Stamp],
+) -> bool
+where
+  Y::Stamp: Eq + Hash,
+{
   let threads = history
     .iter()
     .filter_map(|event| event.op.thread())
@@ -173,15 +202,19 @@ pub(crate) fn linearizable<L: Lane + Hash, Y: Policy<L, Stamp = ()>>(
     held: vec![Hold::Nothing; threads],
   };
   let mut refuted = HashSet::new();
-  search(state, policy, history, &mut refuted)
+  search(state, policy, history, stamps, &mut refuted)
 }
 
-fn search<L: Lane + Hash, Y: Policy<L, Stamp = ()>>(
-  state: State<L>,
+fn search<L: Lane + Hash, Y: Policy<L>>(
+  state: State<L, Y::Stamp>,
   policy: &Y,
   history: &[Event<L>],
-  refuted: &mut HashSet<State<L>>,
-) -> bool {
+  stamps: &[Y::Stamp],
+  refuted: &mut HashSet<State<L, Y::Stamp>>,
+) -> bool
+where
+  Y::Stamp: Eq + Hash,
+{
   if state
     .progress
     .iter()
@@ -203,8 +236,8 @@ fn search<L: Lane + Hash, Y: Policy<L, Stamp = ()>>(
     if !ready {
       continue;
     }
-    for next in steps(&state, at, policy, &history[at]) {
-      if search(next, policy, history, refuted) {
+    for next in steps(&state, at, policy, &history[at], stamps[at]) {
+      if search(next, policy, history, stamps, refuted) {
         return true;
       }
     }
@@ -215,14 +248,15 @@ fn search<L: Lane + Hash, Y: Policy<L, Stamp = ()>>(
 
 /// Every state that one step of operation `at` can lead to, where that step answers as the
 /// history says.
-fn steps<L: Lane + Hash, Y: Policy<L, Stamp = ()>>(
-  state: &State<L>,
+fn steps<L: Lane + Hash, Y: Policy<L>>(
+  state: &State<L, Y::Stamp>,
   at: usize,
   policy: &Y,
   event: &Event<L>,
-) -> Vec<State<L>> {
+  stamp: Y::Stamp,
+) -> Vec<State<L, Y::Stamp>> {
   let mut next = Vec::new();
-  let with = |model: Model<u64, L, ()>, progress: Progress, open: Option<usize>| {
+  let with = |model: Model<u64, L, Y::Stamp>, progress: Progress, open: Option<usize>| {
     let mut after = state.clone();
     after.model = model;
     after.progress[at] = progress;
@@ -230,7 +264,7 @@ fn steps<L: Lane + Hash, Y: Policy<L, Stamp = ()>>(
     after
   };
   // The one step of an operation on what `thread` holds, which leaves it holding `hold`.
-  let done = |model: Model<u64, L, ()>, thread: usize, hold: Hold| {
+  let done = |model: Model<u64, L, Y::Stamp>, thread: usize, hold: Hold| {
     let mut after = state.clone();
     after.model = model;
     after.progress[at] = Progress::Done;
@@ -253,7 +287,7 @@ fn steps<L: Lane + Hash, Y: Policy<L, Stamp = ()>>(
     }
     (Op::Send { item, .. }, Progress::Reserved(permit)) => {
       let mut model = state.model.clone();
-      let sent = model.send(permit, *item, ()).is_ok();
+      let sent = model.send(permit, *item, stamp).is_ok();
       if sent == (event.answer == Answer::Sent) {
         next.push(with(model, Progress::Done, state.open));
       }
@@ -283,7 +317,7 @@ fn steps<L: Lane + Hash, Y: Policy<L, Stamp = ()>>(
       if !closed && state.open.is_none_or(|open| open == at) {
         let mut model = state.model.clone();
         let mut batch = batch;
-        match model.choose_held(quota, (), policy, &mut batch) {
+        match model.choose_held(quota, stamp, policy, &mut batch) {
           Choice::Took(item) => {
             if expected.get(taken) == Some(&(item.lane, item.ordinal, item.item)) {
               let run = Progress::Run {
@@ -352,7 +386,7 @@ fn steps<L: Lane + Hash, Y: Policy<L, Stamp = ()>>(
     (Op::SendPermit { thread, item }, Progress::Start) => match state.held[*thread] {
       Hold::Permit(permit) => {
         let mut model = state.model.clone();
-        let answer = match model.send(permit, *item, ()) {
+        let answer = match model.send(permit, *item, stamp) {
           Ok(_) => Answer::Sent,
           Err(_) => Answer::Closed,
         };
