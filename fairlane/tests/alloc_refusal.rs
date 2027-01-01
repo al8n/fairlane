@@ -158,21 +158,35 @@ fn construction_refuses_each_table_by_lane() {
       "one lane, request {nth}"
     );
   }
+  // On Linux std's `Mutex` allocates nothing on first use; elsewhere, as on macOS where it boxes a
+  // pthread lock, warming the locks at construction adds allocator requests.
   let (built, requests) = refusing(usize::MAX, move || {
     channel_with::<u8, Single, Strict>(one, Strict).is_ok()
   });
   assert!(built, "unrefused, the one-lane channel is built");
+  #[cfg(target_os = "linux")]
   assert_eq!(
     requests, 3,
     "one lane allocates only the lane state, its ring and the `Arc`"
+  );
+  #[cfg(not(target_os = "linux"))]
+  assert!(
+    requests >= 3,
+    "one lane allocates at least the lane state, its ring and the `Arc`"
   );
   let (built, requests) = refusing(usize::MAX, || {
     fairlane::bounded::<u8>(NonZeroUsize::MIN).is_ok()
   });
   assert!(built, "unrefused, `bounded` builds the channel");
+  #[cfg(target_os = "linux")]
   assert_eq!(
     requests, 3,
     "`bounded` allocates only the lane state, its ring and the `Arc`"
+  );
+  #[cfg(not(target_os = "linux"))]
+  assert!(
+    requests >= 3,
+    "`bounded` allocates at least the lane state, its ring and the `Arc`"
   );
 }
 
