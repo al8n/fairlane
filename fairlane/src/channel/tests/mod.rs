@@ -705,29 +705,13 @@ fn span_of<T>(value: &T) -> (usize, usize) {
   (core::ptr::from_ref(value).addr(), size_of::<T>())
 }
 
-/// Each group of a lane's state that moves together sits on cache lines of its own: the room's,
-/// `taken`, the reserve line and its counts, the arrivals line and its count, and the fixed
-/// fields. Each group's bytes begin on a line and cover whole lines, and no two groups share one.
-/// The ring's own lines are the ring's, and are not read here.
-#[test]
-fn the_lanes_groups_share_no_line() {
+/// Checks that each group's bytes begin on a cache line and cover whole lines, and that no two
+/// groups share a line.
+fn assert_groups_share_no_line(groups: &[(&str, (usize, usize))]) {
   let line = align_of::<CachePadded<u8>>();
-  let (tx, _rx) = bounded::<u32>(cap(4)).unwrap();
-  let state = tx.shared().lane_at(0);
-  let [reserve_line, reserve_counts] = state.reserves.spans();
-  let [arrivals_line, arrivals_count] = state.arrivals.spans();
-  let groups = [
-    ("the room", span_of(&state.grants)),
-    ("`taken`", span_of(&state.taken)),
-    ("the reserve line", reserve_line),
-    ("the reserve line's counts", reserve_counts),
-    ("the arrivals line", arrivals_line),
-    ("the arrivals line's count", arrivals_count),
-    ("the fixed fields", span_of(&state.fixed)),
-  ];
   // The lines that a group's bytes touch, first and last.
   let lines = |(start, len): (usize, usize)| (start / line, (start + len - 1) / line);
-  for (name, (start, len)) in groups {
+  for &(name, (start, len)) in groups {
     let (first, last) = lines((start, len));
     assert!(
       first * line == start && (last + 1) * line == start + len,
@@ -744,6 +728,70 @@ fn the_lanes_groups_share_no_line() {
       );
     }
   }
+}
+
+/// Each group of a lane's state that moves together sits on cache lines of its own: the room's,
+/// `taken`, the reserve line and its counts, the arrivals line and its count, and the fixed
+/// fields. Each group's bytes begin on a line and cover whole lines, and no two groups share one.
+/// The ring's own lines are the ring's, and are not read here.
+#[test]
+fn the_lanes_groups_share_no_line() {
+  let (tx, _rx) = bounded::<u32>(cap(4)).unwrap();
+  let state = tx.shared().lane_at(0);
+  let [reserve_line, reserve_counts] = state.reserves.spans();
+  let [arrivals_line, arrivals_count] = state.arrivals.spans();
+  assert_groups_share_no_line(&[
+    ("the room", span_of(&state.grants)),
+    ("`taken`", span_of(&state.taken)),
+    ("the reserve line", reserve_line),
+    ("the reserve line's counts", reserve_counts),
+    ("the arrivals line", arrivals_line),
+    ("the arrivals line's count", arrivals_count),
+    ("the fixed fields", span_of(&state.fixed)),
+  ]);
+}
+
+/// Each group of `Shared` that moves together sits on cache lines of its own: the fixed fields
+/// that sends read, the choice lock (for two lanes or more), the handle counts and close flags,
+/// and the closers line. `Shared` is aligned to a cache line, so the `Arc`'s own counts sit on a
+/// line ahead of it too.
+#[test]
+fn the_shared_groups_share_no_line() {
+  use crate::testing::Three;
+
+  let line = align_of::<CachePadded<u8>>();
+  assert!(
+    align_of::<Shared<u32, Single, DefaultPolicy<Single>>>() >= line,
+    "one-lane `Shared` is aligned to a cache line so `Arc` counts sit ahead of it"
+  );
+  assert!(
+    align_of::<Shared<u32, Three, DefaultPolicy<Three>>>() >= line,
+    "multi-lane `Shared` is aligned to a cache line so `Arc` counts sit ahead of it"
+  );
+
+  let (tx, _rx) = bounded::<u32>(cap(4)).unwrap();
+  let shared = tx.shared();
+  assert!(shared.fixed.choice.is_none(), "one lane has no choice lock");
+  assert_groups_share_no_line(&[
+    ("the fixed fields", span_of(&shared.fixed)),
+    ("the handles", span_of(&shared.handles)),
+    ("the closers line", span_of(&shared.closers)),
+  ]);
+
+  let options = Options::from_fn(|_| LaneOptions::new(cap(4)));
+  let (tx, _rx) = channel::<u32, Three>(options).unwrap();
+  let shared = tx.shared();
+  let [choice] = shared
+    .fixed
+    .choice
+    .as_deref()
+    .expect("several lanes hold a choice lock");
+  assert_groups_share_no_line(&[
+    ("the fixed fields", span_of(&shared.fixed)),
+    ("the choice lock", span_of(choice)),
+    ("the handles", span_of(&shared.handles)),
+    ("the closers line", span_of(&shared.closers)),
+  ]);
 }
 
 /// Runs `commit` on another thread while the arrivals line of `tx`'s lane is held, and answers
