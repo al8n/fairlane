@@ -131,7 +131,7 @@ pub(crate) fn pair_from<T, L: Lane, Y: Policy<L>>(
   start: impl Fn(usize) -> u64,
 ) -> Result<Halves<T, L, Y>, Malformed> {
   let mut shared = Shared::new(options, policy)?;
-  for (index, state) in shared.lanes.iter_mut().enumerate() {
+  for (index, state) in shared.fixed.lanes.iter_mut().enumerate() {
     state.skip_to(start(index));
   }
   let shared = Arc::new(shared);
@@ -620,7 +620,20 @@ pub(crate) struct Shut {
   channel: usize,
 }
 
-pub(crate) struct Shared<T, L: Lane, Y: Policy<L>> {
+/// Allocates `value` on the heap, answering `None` where the system refuses its memory.
+fn boxed<E>(value: E) -> Option<Box<[E; 1]>> {
+  let mut slot = Vec::new();
+  slot.try_reserve_exact(1).ok()?;
+  slot.push(value);
+  let slice: Box<[E]> = slot.into_boxed_slice();
+  Box::<[E; 1]>::try_from(slice).ok()
+}
+
+/// A boxed, cache-padded multi-lane choice lock.
+type ChoiceLock<T, L, S> = Box<[CachePadded<Mutex<Choice<T, L, S>>>; 1]>;
+
+/// What every door reads, written by no door once the channel is built.
+struct SharedFixed<T, L: Lane, Y: Policy<L>> {
   /// One state per lane, by index, on the heap: a channel of many lanes is built without an array
   /// of lane states on the stack.
   lanes: Box<[LaneState<T, Y::Stamp>]>,
@@ -630,10 +643,15 @@ pub(crate) struct Shared<T, L: Lane, Y: Policy<L>> {
   names: Box<[L]>,
   /// Each lane's express flag, as the options resolved it.
   express: PerLane<bool, L>,
-  /// The receiving side's lock, for two lanes or more: the passed-over counts and the lookahead.
-  /// Senders never take it.
-  choice: Option<Mutex<Choice<T, L, Y::Stamp>>>,
+  /// The receiving side's lock, for two lanes or more: the passed-over counts and the lookahead,
+  /// on a heap cache line of its own so senders never share a line with it. `None` for one lane,
+  /// which allocates nothing for it.
+  choice: Option<ChoiceLock<T, L, Y::Stamp>>,
   policy: Y,
+}
+
+/// The handle counts and close flags, written by handle clones, drops and close.
+struct Handles {
   senders: AtomicUsize,
   receivers: AtomicUsize,
   /// Set by the first `close` of a channel that is not closed yet, so that one call at most
@@ -642,8 +660,25 @@ pub(crate) struct Shared<T, L: Lane, Y: Policy<L>> {
   /// Set once every lane is marked, by a close or by the last lane to close alone: the memo of
   /// `is_closed`, which reads the marks themselves until it is stored.
   closed: AtomicBool,
+}
+
+/// What the channel's two halves share.
+///
+/// **Each group of what moves together sits on cache lines of its own,** so that no write of a
+/// take, a handle or a close moves the line that a send reads, and the `Arc`'s own counts sit on
+/// a line ahead of `Shared` too:
+///
+/// - the fixed fields (`lanes`, `names`, `express`, `choice`, `policy`), written by no door once
+///   the channel is built;
+/// - the choice lock, on a heap allocation of its own for two lanes or more (`None` for one
+///   lane);
+/// - the handles' counts and close flags, written by handle clones, drops and close;
+/// - the closers line, its lock and its waiters, written under its lock.
+pub(crate) struct Shared<T, L: Lane, Y: Policy<L>> {
+  fixed: CachePadded<SharedFixed<T, L, Y>>,
+  handles: CachePadded<Handles>,
   /// The `closed()` futures that wait, notified once the channel is closed.
-  closers: Mutex<Waiters>,
+  closers: CachePadded<Mutex<Waiters>>,
 }
 
 impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
@@ -688,21 +723,26 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     }
     let names = table(count, lane_at::<L>).ok_or(Malformed::Capacity(0))?;
     let choice = if lanes {
-      Some(Mutex::new(Choice::new().ok_or(Malformed::Capacity(0))?))
+      let choice = Choice::new().ok_or(Malformed::Capacity(0))?;
+      Some(boxed(CachePadded::new(Mutex::new(choice))).ok_or(Malformed::Capacity(0))?)
     } else {
       None
     };
     let shared = Self {
-      lanes: states.into_boxed_slice(),
-      names,
-      express,
-      choice,
-      policy,
-      senders: AtomicUsize::new(1),
-      receivers: AtomicUsize::new(1),
-      closing: AtomicBool::new(false),
-      closed: AtomicBool::new(false),
-      closers: Mutex::new(Waiters::new()),
+      fixed: CachePadded::new(SharedFixed {
+        lanes: states.into_boxed_slice(),
+        names,
+        express,
+        choice,
+        policy,
+      }),
+      handles: CachePadded::new(Handles {
+        senders: AtomicUsize::new(1),
+        receivers: AtomicUsize::new(1),
+        closing: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+      }),
+      closers: CachePadded::new(Mutex::new(Waiters::new())),
     };
     shared.warm();
     Ok(shared)
@@ -710,12 +750,12 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
 
   /// Takes every lock once, before the channel is shared: each lock's first use is at construction.
   fn warm(&self) {
-    for state in self.lanes.iter() {
+    for state in self.fixed.lanes.iter() {
       state.reserves.warm();
       state.arrivals.warm();
     }
     drop(lock(&self.closers));
-    if let Some(choice) = &self.choice {
+    if let Some(choice) = self.choice() {
       drop(lock(choice));
     }
   }
@@ -730,7 +770,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
 
   #[inline]
   pub(crate) fn lane_at(&self, index: usize) -> &LaneState<T, Y::Stamp> {
-    &self.lanes[index]
+    &self.fixed.lanes[index]
   }
 
   /// The channel's address: the name the re-entry marker knows it by.
@@ -742,24 +782,25 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// The lane at `index`, as read at the construction.
   #[inline]
   pub(crate) fn name(&self, index: usize) -> L {
-    self.names[index]
+    self.fixed.names[index]
   }
 
   /// Whether lane `index` is express.
   #[inline]
   pub(crate) fn is_express_at(&self, index: usize) -> bool {
-    *self.express.at(index)
+    *self.fixed.express.at(index)
   }
 
   /// The choice lock, for a channel of two lanes or more.
   #[inline]
   pub(crate) fn choice(&self) -> Option<&Mutex<Choice<T, L, Y::Stamp>>> {
-    self.choice.as_ref()
+    let [choice] = self.fixed.choice.as_deref()?;
+    Some(choice)
   }
 
   #[inline]
   pub(crate) fn policy(&self) -> &Y {
-    &self.policy
+    &self.fixed.policy
   }
 
   /// The stamp a commit to lane `index` takes: the policy's, where the lane's ring takes stamps
@@ -770,7 +811,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   pub(crate) fn stamp(&self, index: usize) -> Option<Y::Stamp> {
     self.lane_at(index).ring.takes_stamp().then(|| {
       counters::hit(Event::StampSome);
-      self.policy.stamp()
+      self.fixed.policy.stamp()
     })
   }
 
@@ -991,12 +1032,12 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     // Read before the swap: a channel whose lanes have all closed alone is closed already, and no
     // call closes it. One that reads it open and wins the swap closes it, whoever marks its last
     // lane: every lane is marked before this call returns.
-    let first = !self.is_closed() && !self.closing.swap(true, Ordering::SeqCst);
+    let first = !self.is_closed() && !self.handles.closing.swap(true, Ordering::SeqCst);
     let mut sealed = PerLane::<bool, L>::filled(false);
-    for (state, mine) in self.lanes.iter().zip(sealed.as_mut_slice()) {
+    for (state, mine) in self.fixed.lanes.iter().zip(sealed.as_mut_slice()) {
       *mine = state.close();
     }
-    for state in self.lanes.iter() {
+    for state in self.fixed.lanes.iter() {
       state.arrivals.close();
     }
     self.finish();
@@ -1012,7 +1053,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
     // `SeqCst` step, or read the flag set by a thread that did. So each such step strongly
     // happens before every `SeqCst` step that a reader of the flag makes after its load, and
     // comes before it in `S`, the one total order of the `SeqCst` operations.
-    self.closed.store(true, Ordering::Release);
+    self.handles.closed.store(true, Ordering::Release);
     lock(&self.closers).notify_all();
   }
 
@@ -1020,7 +1061,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// lane's receivers, then the `closed()` futures. The reserves of a lane that another call
   /// sealed are that call's to wake, and their line's lock is not taken here.
   fn dispatch_close(&self, sealed: &PerLane<bool, L>, wakes: &mut Wakes) {
-    for (state, &mine) in self.lanes.iter().zip(sealed.as_slice()) {
+    for (state, &mine) in self.fixed.lanes.iter().zip(sealed.as_slice()) {
       if mine {
         state.reserves.dispatch(wakes);
       }
@@ -1044,8 +1085,13 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// or read each mark ([`finish`](Self::finish)).
   #[inline]
   pub(crate) fn is_closed(&self) -> bool {
-    self.closed.load(Ordering::Acquire)
-      || self.lanes.iter().rev().all(|state| state.ring.is_closed())
+    self.handles.closed.load(Ordering::Acquire)
+      || self
+        .fixed
+        .lanes
+        .iter()
+        .rev()
+        .all(|state| state.ring.is_closed())
   }
 
   /// Polls a `closed()` future, whose place in the closers' line is `key`: ready once the channel
@@ -1151,7 +1197,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
 
   pub(crate) fn snapshot(&self) -> Snapshot<L> {
     let readings = Array::from_fn(|index| {
-      let state = &self.lanes[index];
+      let state = &self.fixed.lanes[index];
       // In this order: `received`, `committed`, then the grant word. An item the choice lock holds
       // ahead is popped and not taken, so a lane with a lookahead counts its takes apart: its head
       // moves when an item moves into the lookahead, before any receive takes it. The lane's one
@@ -1186,7 +1232,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// Counts one more sender: a clone of one alive. `SeqCst`, as every step of the count
   /// ([`sender_count`](Self::sender_count)).
   pub(crate) fn add_sender(&self) {
-    self.senders.fetch_add(1, Ordering::SeqCst);
+    self.handles.senders.fetch_add(1, Ordering::SeqCst);
   }
 
   /// Counts one more sender where one is still alive, never from none: the last sender's drop
@@ -1198,12 +1244,14 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// add and the last sender's decrement. Where the add lands first, the decrement does not reach 0
   /// and closes nothing; where the decrement lands first, the count reads 0, now and for ever.
   pub(crate) fn try_add_sender(&self) -> bool {
-    let mut count = self.senders.load(Ordering::SeqCst);
+    let mut count = self.handles.senders.load(Ordering::SeqCst);
     while count != 0 {
-      match self
-        .senders
-        .compare_exchange_weak(count, count + 1, Ordering::SeqCst, Ordering::SeqCst)
-      {
+      match self.handles.senders.compare_exchange_weak(
+        count,
+        count + 1,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+      ) {
         Ok(_) => return true,
         Err(now) => count = now,
       }
@@ -1223,7 +1271,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// before the drop.
   #[inline]
   pub(crate) fn sender_count(&self) -> usize {
-    self.senders.load(Ordering::SeqCst)
+    self.handles.senders.load(Ordering::SeqCst)
   }
 
   /// The receivers alive, read once: true at one instant, and no more.
@@ -1233,13 +1281,13 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// `S`.
   #[inline]
   pub(crate) fn receiver_count(&self) -> usize {
-    self.receivers.load(Ordering::SeqCst)
+    self.handles.receivers.load(Ordering::SeqCst)
   }
 
   /// The last sender gone closes the channel; what is queued can still be received. `SeqCst`, as
   /// every step of the count ([`sender_count`](Self::sender_count)).
   pub(crate) fn drop_sender(&self) {
-    if self.senders.fetch_sub(1, Ordering::SeqCst) == 1 {
+    if self.handles.senders.fetch_sub(1, Ordering::SeqCst) == 1 {
       self.close();
     }
   }
@@ -1247,7 +1295,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// Counts one more receiver: a clone of one alive. `SeqCst`, as every step of the count
   /// ([`receiver_count`](Self::receiver_count)).
   pub(crate) fn add_receiver(&self) {
-    self.receivers.fetch_add(1, Ordering::SeqCst);
+    self.handles.receivers.fetch_add(1, Ordering::SeqCst);
   }
 
   /// The last receiver gone closes the channel and lets go of every queued item, as a `Vec` drops
@@ -1267,7 +1315,7 @@ impl<T, L: Lane, Y: Policy<L>> Shared<T, L, Y> {
   /// already, the first is disposed of too ([`Wakes::finish`]).
   pub(crate) fn drop_receiver(&self) {
     // `SeqCst`, as every step of the count (see `receiver_count`).
-    if self.receivers.fetch_sub(1, Ordering::SeqCst) != 1 {
+    if self.handles.receivers.fetch_sub(1, Ordering::SeqCst) != 1 {
       return;
     }
     let (_, sealed) = self.shut();
@@ -1309,9 +1357,9 @@ impl<T, L: Lane, Y: Policy<L>> Leftovers<'_, T, L, Y> {
   /// into the same lane waits on no cell that its own thread holds.
   fn next(&mut self) -> Option<T> {
     let shared = self.shared;
-    if let Some(choice) = &shared.choice {
+    if let Some(choice) = shared.choice() {
       // No re-entry check: a receive inside this choice borrows a live receiver, so none is last.
-      while let Some(state) = shared.lanes.get(self.ahead) {
+      while let Some(state) = shared.fixed.lanes.get(self.ahead) {
         let index = self.ahead;
         // A slot holds one item at most.
         self.ahead += 1;
@@ -1324,7 +1372,7 @@ impl<T, L: Lane, Y: Policy<L>> Leftovers<'_, T, L, Y> {
         }
       }
     }
-    while let Some(state) = shared.lanes.get(self.ring) {
+    while let Some(state) = shared.fixed.lanes.get(self.ring) {
       if let Some(popped) = state.ring.pop() {
         if state.fixed.lookahead {
           // `SeqCst`, as every store of `taken`.

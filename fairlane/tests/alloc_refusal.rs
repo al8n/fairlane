@@ -118,11 +118,12 @@ impl Lane for Three {
 ///
 /// With `Strict`, whose stamp is `()`, no ring has stamps. The constructor's own requests come
 /// first, in order: the lane states, each lane's ring, the names, and, for several lanes, the
-/// lookahead. Whatever follows is std's or the channel's `Arc`, and is not refused here.
+/// lookahead and the choice lock. Whatever follows is std's or the channel's `Arc`, and is not
+/// refused here. A channel of one lane allocates neither lookahead nor choice lock.
 fn construction_refuses_each_table_by_lane() {
   let three = Options::<Three>::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
-  // The lane states, the rings of A, B and C, the names and the lookahead.
-  let expected = [0, 0, 1, 2, 0, 0];
+  // The lane states, the rings of A, B and C, the names, the lookahead and the choice lock.
+  let expected = [0, 0, 1, 2, 0, 0, 0];
   for (nth, lane) in expected.into_iter().enumerate() {
     let options = three.clone();
     let (built, _) = refusing(nth, move || {
@@ -145,7 +146,7 @@ fn construction_refuses_each_table_by_lane() {
 
   let one = Options::<Single>::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
   // The lane states and the ring. The names of a zero-sized lane need no memory, and one lane has
-  // no lookahead.
+  // no lookahead or choice lock.
   for nth in 0..2 {
     let options = one.clone();
     let (built, _) = refusing(nth, move || {
@@ -157,15 +158,31 @@ fn construction_refuses_each_table_by_lane() {
       "one lane, request {nth}"
     );
   }
+  let (built, requests) = refusing(usize::MAX, move || {
+    channel_with::<u8, Single, Strict>(one, Strict).is_ok()
+  });
+  assert!(built, "unrefused, the one-lane channel is built");
+  assert_eq!(
+    requests, 3,
+    "one lane allocates only the lane state, its ring and the `Arc`"
+  );
+  let (built, requests) = refusing(usize::MAX, || {
+    fairlane::bounded::<u8>(NonZeroUsize::MIN).is_ok()
+  });
+  assert!(built, "unrefused, `bounded` builds the channel");
+  assert_eq!(
+    requests, 3,
+    "`bounded` allocates only the lane state, its ring and the `Arc`"
+  );
 }
 
 /// Each table the constructor allocates under a policy that keeps stamps, including every ring's
 /// stamps buffer, is refused as `Malformed::Capacity` by its lane.
 fn construction_with_stamps_refuses_each_table_by_lane() {
   let three = Options::<Three>::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
-  // The lane states, then each lane's ring cells and stamps (A, B, C), the names and the
-  // lookahead.
-  let expected = [0, 0, 0, 1, 1, 2, 2, 0, 0];
+  // The lane states, then each lane's ring cells and stamps (A, B, C), the names, the lookahead
+  // and the choice lock.
+  let expected = [0, 0, 0, 1, 1, 2, 2, 0, 0, 0];
   for (nth, lane) in expected.into_iter().enumerate() {
     let options = three.clone();
     let policy = Elapsed::<Three>::default();
