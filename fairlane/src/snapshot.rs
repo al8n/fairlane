@@ -20,6 +20,24 @@ use crate::lane::{Lane, PerLane};
 ///   dropped permit gave back. Before that call returns they go to the waiting reserves, oldest
 ///   first, and what is left once none waits is free.
 /// - The lanes are read one after another too, so a snapshot is not one instant of the channel.
+///
+/// ```
+/// use core::num::NonZeroUsize;
+///
+/// use fairlane::Single;
+///
+/// let (tx, rx) = fairlane::bounded::<u32>(NonZeroUsize::new(4).unwrap())?;
+/// tx.try_send(Single, 1)?;
+/// tx.try_send(Single, 2)?;
+/// assert_eq!(rx.try_recv()?.unwrap().into_item(), 1);
+/// let _permit = tx.try_reserve(Single)?;
+/// let snap = tx.snapshot();
+/// assert_eq!((snap.queued(Single), snap.reserved(Single), snap.remaining(Single)), (1, 1, 2));
+/// assert_eq!((snap.committed(Single), snap.received(Single)), (2, 1));
+/// assert_eq!((snap.senders_waiting(Single), snap.receivers_waiting(Single)), (0, 0));
+/// assert!(!snap.is_closed());
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Clone, PartialEq, Eq)]
 pub struct Snapshot<L: Lane> {
   lanes: PerLane<Reading, L>,

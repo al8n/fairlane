@@ -3,6 +3,32 @@
 //! The channel calls them for each item it takes, under its choice lock. Any other queue that
 //! serves lanes may call them too, so that one rule decides everywhere: build a view of the lanes
 //! that wait, [`choose`] one, and [`count`] the choice.
+//!
+//! ```
+//! use core::num::NonZeroU32;
+//! use fairlane::{LaneView, PassLimit, PerLane, choice};
+//! # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+//! # enum Urgency { Interactive, Batch }
+//! # impl fairlane::Lane for Urgency {
+//! #   type N = typenum::U2;
+//! #   fn index(self) -> usize { self as usize }
+//! #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+//! #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+//! # }
+//!
+//! let policy = PassLimit::new(NonZeroU32::new(1).unwrap());
+//! let mut passed = PerLane::<u64, Urgency>::default();
+//! let mut served = Vec::new();
+//! for _ in 0..2 {
+//!   let view = LaneView::new(())
+//!     .with_lane(Urgency::Interactive, 1, None, *passed.get(Urgency::Interactive))
+//!     .with_lane(Urgency::Batch, 1, None, *passed.get(Urgency::Batch));
+//!   let lane = choice::choose(&view, &policy).unwrap();
+//!   choice::count(&mut passed, lane, &view);
+//!   served.push(lane);
+//! }
+//! assert_eq!(served, [Urgency::Interactive, Urgency::Batch]);
+//! ```
 
 use crate::{
   lane::{Lane, PerLane, lane_count},
@@ -15,6 +41,28 @@ use crate::{
 ///
 /// The view holds the lanes that may be served now: admitted, not express, and not empty.
 /// Express lanes are served before this choice is made.
+///
+/// ```
+/// use core::num::NonZeroU32;
+///
+/// use fairlane::{LaneView, PassLimit, choice};
+/// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// # enum Urgency { Interactive, Batch }
+/// # impl fairlane::Lane for Urgency {
+/// #   type N = typenum::U2;
+/// #   fn index(self) -> usize { self as usize }
+/// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+/// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+/// # }
+///
+/// let policy = PassLimit::new(NonZeroU32::new(2).unwrap());
+/// let fresh = LaneView::new(())
+///   .with_lane(Urgency::Interactive, 1, None, 0)
+///   .with_lane(Urgency::Batch, 1, None, 1);
+/// assert_eq!(choice::choose(&fresh, &policy), Some(Urgency::Interactive));
+/// let overdue = fresh.with_lane(Urgency::Batch, 1, None, 2);
+/// assert_eq!(choice::choose(&overdue, &policy), Some(Urgency::Batch));
+/// ```
 #[inline]
 pub fn choose<L: Lane, Y: Policy<L>>(view: &LaneView<L, Y::Stamp>, policy: &Y) -> Option<L> {
   policy
@@ -33,6 +81,26 @@ pub fn choose<L: Lane, Y: Policy<L>>(view: &LaneView<L, Y::Stamp>, policy: &Y) -
 /// # Panics
 ///
 /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
+///
+/// ```
+/// use fairlane::{LaneView, PerLane, choice};
+/// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// # enum Urgency { Interactive, Batch }
+/// # impl fairlane::Lane for Urgency {
+/// #   type N = typenum::U2;
+/// #   fn index(self) -> usize { self as usize }
+/// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+/// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+/// # }
+///
+/// let mut passed = PerLane::from_fn(|_| 3_u64);
+/// let view = LaneView::new(())
+///   .with_lane(Urgency::Interactive, 1, None, 3)
+///   .with_lane(Urgency::Batch, 1, None, 3);
+/// choice::count(&mut passed, Urgency::Interactive, &view);
+/// assert_eq!(*passed.get(Urgency::Interactive), 0);
+/// assert_eq!(*passed.get(Urgency::Batch), 4);
+/// ```
 #[inline]
 pub fn count<L: Lane, S: Copy>(
   passed_over: &mut PerLane<u64, L>,

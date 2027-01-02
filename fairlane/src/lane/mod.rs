@@ -25,6 +25,24 @@ use typenum::Unsigned;
 ///
 /// [`channel`](crate::channel) checks the round trip and refuses a vocabulary that breaks it with
 /// [`Malformed::Indices`](crate::Malformed::Indices).
+///
+/// ```
+/// use fairlane::Lane;
+/// #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// enum Urgency { Control, Batch }
+/// impl Lane for Urgency {
+///   type N = typenum::U2;
+///   fn index(self) -> usize { self as usize }
+///   fn from_index(i: usize) -> Option<Self> { [Self::Control, Self::Batch].get(i).copied() }
+///   fn as_str(self) -> &'static str {
+///     match self { Self::Control => "control", Self::Batch => "batch" }
+///   }
+///   fn is_express(self) -> bool { matches!(self, Self::Control) }
+/// }
+/// assert_eq!(Urgency::from_index(Urgency::Batch.index()), Some(Urgency::Batch));
+/// assert_eq!(Urgency::Control.as_str(), "control");
+/// assert!(Urgency::Control.is_express() && !Urgency::Batch.is_express());
+/// ```
 pub trait Lane: Copy + Eq + fmt::Debug + Send + Sync + 'static {
   /// How many lanes there are, as a type: from 1 to 256. The derive writes it and needs no
   /// `typenum` dependency; a hand-written implementation names a `typenum` constant, such as
@@ -58,6 +76,19 @@ pub trait Lane: Copy + Eq + fmt::Debug + Send + Sync + 'static {
 }
 
 /// The vocabulary of one lane: a plain bounded channel that keeps permits and batched receives.
+///
+/// ```
+/// use core::num::NonZeroUsize;
+///
+/// use fairlane::{Lane, Single};
+///
+/// assert_eq!(Single.index(), 0);
+/// assert_eq!(Single.as_str(), "single");
+/// let (tx, rx) = fairlane::bounded::<u32>(NonZeroUsize::new(2).unwrap())?;
+/// tx.try_send(Single, 9)?;
+/// assert_eq!(rx.try_recv()?.unwrap().into_item(), 9);
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Single;
 
@@ -84,6 +115,27 @@ impl Lane for Single {
 ///
 /// It is the public shape of every per-lane table, so no `typenum` type appears in a signature
 /// that uses it.
+///
+/// ```
+/// use fairlane::PerLane;
+/// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// # enum Urgency { Interactive, Batch }
+/// # impl fairlane::Lane for Urgency {
+/// #   type N = typenum::U2;
+/// #   fn index(self) -> usize { self as usize }
+/// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+/// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+/// # }
+///
+/// let mut weights = PerLane::from_fn(|lane| match lane {
+///   Urgency::Interactive => 4_u32,
+///   Urgency::Batch => 1,
+/// });
+/// *weights.get_mut(Urgency::Batch) = 2;
+/// assert_eq!(*weights.get(Urgency::Batch), 2);
+/// let pairs: Vec<(Urgency, u32)> = weights.iter().map(|(lane, &w)| (lane, w)).collect();
+/// assert_eq!(pairs, [(Urgency::Interactive, 4), (Urgency::Batch, 2)]);
+/// ```
 pub struct PerLane<T, L: Lane> {
   values: Array<T, L::N>,
   _lane: PhantomData<L>,

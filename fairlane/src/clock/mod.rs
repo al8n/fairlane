@@ -6,6 +6,18 @@ use std::{sync::OnceLock, time::Instant};
 /// Every [`Monotonic`] counts from one start, so the moments of any two of them compare. Any other
 /// [`Clock`] has a start of its own, and its moments mean nothing beside another clock's. A policy
 /// compares only the moments its own clock gave.
+///
+/// ```
+/// use core::time::Duration;
+///
+/// use fairlane::Moment;
+///
+/// let earlier = Moment::from_nanos(1_000_000);
+/// let later = Moment::from_nanos(3_500_000);
+/// assert_eq!(earlier.as_nanos(), 1_000_000);
+/// assert_eq!(later.saturating_since(earlier), Duration::from_micros(2_500));
+/// assert_eq!(earlier.saturating_since(later), Duration::ZERO);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Moment(u64);
 
@@ -32,6 +44,23 @@ impl Moment {
 /// A source of [`Moment`]s, never going back.
 ///
 /// It is read on whichever thread commits or receives, so it must not depend on that thread.
+///
+/// ```
+/// use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+///
+/// use fairlane::{Clock, Moment};
+///
+/// #[derive(Clone)]
+/// struct StepClock(Arc<AtomicU64>);
+/// impl Clock for StepClock {
+///   fn now(&self) -> Moment { Moment::from_nanos(self.0.load(Ordering::Relaxed)) }
+/// }
+///
+/// let clock = StepClock(Arc::new(AtomicU64::new(0)));
+/// assert_eq!(clock.now(), Moment::from_nanos(0));
+/// clock.0.store(5_000, Ordering::Relaxed);
+/// assert_eq!(clock.now(), Moment::from_nanos(5_000));
+/// ```
 pub trait Clock: Send + Sync + 'static {
   /// The present moment.
   fn now(&self) -> Moment;
@@ -49,6 +78,15 @@ static START: OnceLock<Instant> = OnceLock::new();
 /// [`now`](Clock::now) panics in `Instant::now`. In a channel whose policy reads this clock, that
 /// is at a commit to a lane that takes stamps ([`Policy::stamp`](crate::Policy::stamp)), or at a
 /// receive that finds two lanes or more that are not express holding an item.
+///
+/// ```
+/// use fairlane::{Clock, Monotonic};
+///
+/// let clock = Monotonic::new();
+/// let first = clock.now();
+/// let second = clock.now();
+/// assert!(second >= first);
+/// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Monotonic(());
 
@@ -91,6 +129,32 @@ mod manual {
 
   /// A clock that a test sets. Its clones share one reading, so a test keeps one and hands
   /// another to the policy.
+  ///
+  /// ```
+  /// use core::{num::NonZeroUsize, time::Duration};
+  ///
+  /// use fairlane::{Clock, Elapsed, LaneOptions, ManualClock, Moment, Options};
+  /// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+  /// # enum Urgency { Interactive, Batch }
+  /// # impl fairlane::Lane for Urgency {
+  /// #   type N = typenum::U2;
+  /// #   fn index(self) -> usize { self as usize }
+  /// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+  /// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+  /// # }
+  ///
+  /// let clock = ManualClock::new();
+  /// let policy = Elapsed::with_clock(Duration::from_secs(1), clock.clone());
+  /// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(4).unwrap()));
+  /// let (tx, rx) = fairlane::channel_with::<&str, Urgency, _>(options, policy)?;
+  /// tx.try_send(Urgency::Batch, "old")?;
+  /// clock.advance(Duration::from_secs(2));
+  /// tx.try_send(Urgency::Interactive, "fresh")?;
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), "old");
+  /// clock.set(Moment::from_nanos(5_000_000_000));
+  /// assert_eq!(clock.now(), Moment::from_nanos(5_000_000_000));
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   #[derive(Debug, Clone, Default)]
   pub struct ManualClock {
     nanos: Arc<AtomicU64>,

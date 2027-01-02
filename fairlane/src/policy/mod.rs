@@ -44,6 +44,33 @@ pub const DEFAULT_MAX_WAIT: Duration = Duration::from_secs(2);
 /// The lanes of one view are those that waited at one instant of the choice. A lane's
 /// [`queued`](LaneView::queued) is read after that instant: it may count an item committed since,
 /// and is never below what the lane held then.
+///
+/// ```
+/// use core::num::NonZeroUsize;
+/// use fairlane::{Lane, LaneOptions, LaneView, Options, Policy};
+/// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// # enum Urgency { Interactive, Batch }
+/// # impl Lane for Urgency {
+/// #   type N = typenum::U2;
+/// #   fn index(self) -> usize { self as usize }
+/// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+/// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+/// # }
+/// struct Deepest;
+/// impl<L: Lane> Policy<L> for Deepest {
+///   type Stamp = ();
+///   fn stamp(&self) {}
+///   fn owed(&self, v: &LaneView<L, ()>) -> Option<L> { v.lanes().max_by_key(|&l| v.queued(l)) }
+/// }
+/// assert!(!Policy::<Urgency>::needs_stamp(&Deepest));
+/// let opts = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(4).unwrap()));
+/// let (tx, rx) = fairlane::channel_with::<&str, Urgency, _>(opts, Deepest)?;
+/// tx.try_send(Urgency::Interactive, "i1")?;
+/// tx.try_send(Urgency::Batch, "b1")?;
+/// tx.try_send(Urgency::Batch, "b2")?;
+/// assert_eq!(rx.try_recv()?.unwrap().into_item(), "b1");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 pub trait Policy<L: Lane>: Send + Sync + 'static {
   /// What is recorded with an item at its commit to a lane that takes stamps
   /// ([`stamp`](Self::stamp)). `()` records nothing and costs nothing.
@@ -82,6 +109,27 @@ pub trait Policy<L: Lane>: Send + Sync + 'static {
 ///
 /// The channel builds one for each choice. A policy's tests, and any queue that is not a channel,
 /// build one by hand.
+///
+/// ```
+/// use fairlane::LaneView;
+/// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// # enum Urgency { Interactive, Batch }
+/// # impl fairlane::Lane for Urgency {
+/// #   type N = typenum::U2;
+/// #   fn index(self) -> usize { self as usize }
+/// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+/// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+/// # }
+///
+/// let view = LaneView::new(10_u64)
+///   .with_lane(Urgency::Interactive, 2, Some(8), 0)
+///   .with_lane(Urgency::Batch, 5, Some(3), 4);
+/// assert_eq!(view.now(), 10);
+/// assert_eq!(view.lanes().collect::<Vec<_>>(), [Urgency::Interactive, Urgency::Batch]);
+/// assert_eq!(view.queued(Urgency::Batch), 5);
+/// assert_eq!(view.oldest(Urgency::Batch), Some(3));
+/// assert_eq!(view.passed_over(Urgency::Batch), 4);
+/// ```
 pub struct LaneView<L: Lane, S> {
   readings: PerLane<Option<Reading<S>>, L>,
   now: S,
@@ -196,6 +244,16 @@ impl<L: Lane, S: Copy> LaneView<L, S> {
 
   /// The same view with every stamp mapped through `f`: how a policy of two parts hands each
   /// part its own stamps.
+  ///
+  /// ```
+  /// use fairlane::{LaneView, Single};
+  ///
+  /// let view = LaneView::new((1_u32, 100_u64)).with_lane(Single, 2, Some((0, 40)), 3);
+  /// let second = view.map(|(_, ts)| ts);
+  /// assert_eq!(second.now(), 100);
+  /// assert_eq!(second.oldest(Single), Some(40));
+  /// assert_eq!(second.passed_over(Single), 3);
+  /// ```
   pub fn map<U: Copy>(&self, f: impl Fn(S) -> U) -> LaneView<L, U> {
     let readings = Array::from_fn(|index| {
       self.readings.at(index).map(|reading| Reading {
@@ -264,6 +322,32 @@ impl<L: Lane, S: Copy + fmt::Debug> fmt::Debug for LaneView<L, S> {
 }
 
 /// No lane is ever owed: strict priority. Its stamp is `()`.
+///
+/// ```
+/// use core::num::NonZeroUsize;
+///
+/// use fairlane::{LaneOptions, Options, Strict};
+/// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// # enum Urgency { Interactive, Batch }
+/// # impl fairlane::Lane for Urgency {
+/// #   type N = typenum::U2;
+/// #   fn index(self) -> usize { self as usize }
+/// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+/// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+/// # }
+///
+/// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(16).unwrap()));
+/// let (tx, rx) = fairlane::channel_with::<&str, Urgency, _>(options, Strict)?;
+/// for _ in 0..10 {
+///   tx.try_send(Urgency::Interactive, "hi")?;
+/// }
+/// tx.try_send(Urgency::Batch, "lo")?;
+/// for _ in 0..10 {
+///   assert_eq!(rx.try_recv()?.unwrap().into_item(), "hi");
+/// }
+/// assert_eq!(rx.try_recv()?.unwrap().into_item(), "lo");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Strict;
 
@@ -289,6 +373,32 @@ impl<L: Lane> Policy<L> for Strict {
 /// The limits are live. They are read when the policy is asked, one lane at a time, after the
 /// view's instant: a choice made while limits change may combine limits read at different
 /// instants. Each [`set_limit`](Self::set_limit) takes effect from the next choice that reads it.
+///
+/// ```
+/// use core::num::{NonZeroU32, NonZeroUsize};
+///
+/// use fairlane::{LaneOptions, Options, PassLimit};
+/// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// # enum Urgency { Interactive, Batch }
+/// # impl fairlane::Lane for Urgency {
+/// #   type N = typenum::U2;
+/// #   fn index(self) -> usize { self as usize }
+/// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+/// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+/// # }
+///
+/// let policy = PassLimit::new(NonZeroU32::new(8).unwrap())
+///   .with_lane(Urgency::Batch, NonZeroU32::new(1));
+/// assert_eq!(policy.limit(Urgency::Batch), NonZeroU32::new(1));
+/// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(4).unwrap()));
+/// let (tx, rx) = fairlane::channel_with::<&str, Urgency, _>(options, policy)?;
+/// tx.try_send(Urgency::Interactive, "i1")?;
+/// tx.try_send(Urgency::Interactive, "i2")?;
+/// tx.try_send(Urgency::Batch, "b1")?;
+/// let got: Vec<&str> = (0..3).map(|_| rx.try_recv().unwrap().unwrap().into_item()).collect();
+/// assert_eq!(got, ["i1", "b1", "i2"]);
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 pub struct PassLimit<L: Lane> {
   /// One limit per lane; 0 is no limit.
   limits: PerLane<AtomicU32, L>,
@@ -329,6 +439,30 @@ impl<L: Lane> PassLimit<L> {
   /// # Panics
   ///
   /// Only for a hand-written [`Lane`] whose `index` is not below `N`: nothing is set.
+  ///
+  /// ```
+  /// use core::num::{NonZeroU32, NonZeroUsize};
+  ///
+  /// use fairlane::{LaneOptions, Options, PassLimit};
+  /// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+  /// # enum Urgency { Interactive, Batch }
+  /// # impl fairlane::Lane for Urgency {
+  /// #   type N = typenum::U2;
+  /// #   fn index(self) -> usize { self as usize }
+  /// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+  /// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+  /// # }
+  ///
+  /// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(4).unwrap()));
+  /// let (tx, rx) = fairlane::channel_with::<&str, Urgency, _>(options, PassLimit::default())?;
+  /// tx.policy().set_limit(Urgency::Batch, NonZeroU32::new(1));
+  /// tx.try_send(Urgency::Interactive, "i1")?;
+  /// tx.try_send(Urgency::Interactive, "i2")?;
+  /// tx.try_send(Urgency::Batch, "b1")?;
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), "i1");
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), "b1");
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   #[inline]
   pub fn set_limit(&self, lane: L, limit: Option<NonZeroU32>) {
     self
@@ -406,6 +540,29 @@ impl<L: Lane> Policy<L> for PassLimit<L> {
 /// A wait is kept in whole nanoseconds, and reads back exactly as set up to `u64::MAX` of them,
 /// about 584 years. A longer one is kept, and read back, as `u64::MAX` nanoseconds: no wait a
 /// [`Moment`] can measure exceeds either, so the lane is owed exactly when it would be.
+///
+/// ```
+/// use core::time::Duration;
+///
+/// use fairlane::{Elapsed, LaneView, Moment, Policy};
+/// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// # enum Urgency { Interactive, Batch }
+/// # impl fairlane::Lane for Urgency {
+/// #   type N = typenum::U2;
+/// #   fn index(self) -> usize { self as usize }
+/// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+/// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+/// # }
+///
+/// let policy = Elapsed::new(Duration::from_secs(2))
+///   .with_lane(Urgency::Batch, Some(Duration::from_millis(50)));
+/// assert_eq!(policy.max_wait(Urgency::Batch), Some(Duration::from_millis(50)));
+/// let ms = |n: u64| Moment::from_nanos(n * 1_000_000);
+/// let view = LaneView::new(ms(100))
+///   .with_lane(Urgency::Interactive, 1, Some(ms(90)), 0)
+///   .with_lane(Urgency::Batch, 1, Some(ms(40)), 0);
+/// assert_eq!(policy.owed(&view), Some(Urgency::Batch));
+/// ```
 pub struct Elapsed<L: Lane, C = Monotonic> {
   max_waits: PerLane<MaxWait, L>,
   clock: C,
@@ -474,6 +631,33 @@ impl<L: Lane> Elapsed<L> {
 
 impl<L: Lane, C> Elapsed<L, C> {
   /// `max_wait` for every lane, on `clock`.
+  ///
+  /// ```
+  /// use core::{num::NonZeroUsize, time::Duration};
+  /// use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+  /// use fairlane::{Clock, Elapsed, LaneOptions, Moment, Options};
+  /// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+  /// # enum Urgency { Interactive, Batch }
+  /// # impl fairlane::Lane for Urgency {
+  /// #   type N = typenum::U2;
+  /// #   fn index(self) -> usize { self as usize }
+  /// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+  /// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+  /// # }
+  /// #[derive(Clone)] struct FakeClock(Arc<AtomicU64>);
+  /// impl Clock for FakeClock {
+  ///   fn now(&self) -> Moment { Moment::from_nanos(self.0.load(Ordering::Relaxed)) }
+  /// }
+  /// let clock = FakeClock(Arc::new(AtomicU64::new(0)));
+  /// let opts = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(4).unwrap()));
+  /// let policy = Elapsed::with_clock(Duration::from_millis(10), clock.clone());
+  /// let (tx, rx) = fairlane::channel_with::<&str, Urgency, _>(opts, policy)?;
+  /// tx.try_send(Urgency::Batch, "old")?;
+  /// clock.0.store(20_000_000, Ordering::Relaxed);
+  /// tx.try_send(Urgency::Interactive, "fresh")?;
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), "old");
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   pub fn with_clock(max_wait: Duration, clock: C) -> Self {
     Self {
       max_waits: PerLane::from_array(Array::from_fn(|_| MaxWait::new(Some(max_wait)))),
@@ -508,6 +692,19 @@ impl<L: Lane, C> Elapsed<L, C> {
   /// # Panics
   ///
   /// Only for a hand-written [`Lane`] whose `index` is not below `N`: nothing is set.
+  ///
+  /// ```
+  /// use core::time::Duration;
+  ///
+  /// use fairlane::{Elapsed, LaneView, Moment, Policy, Single};
+  ///
+  /// let policy = Elapsed::<Single>::new(Duration::from_secs(10));
+  /// let view = LaneView::new(Moment::from_nanos(5_000_000_000))
+  ///   .with_lane(Single, 1, Some(Moment::from_nanos(0)), 0);
+  /// assert_eq!(policy.owed(&view), None);
+  /// policy.set_max_wait(Single, Some(Duration::from_secs(1)));
+  /// assert_eq!(policy.owed(&view), Some(Single));
+  /// ```
   #[inline]
   pub fn set_max_wait(&self, lane: L, max_wait: Option<Duration>) {
     self.max_waits.get(lane).set(max_wait);
@@ -577,6 +774,18 @@ impl<L: Lane, C: Clock> Policy<L> for Elapsed<L, C> {
 
 /// Owed when either policy is: both apply, and whichever names a lane first wins. `first` is
 /// asked first, so where both name a lane, `first`'s is taken.
+///
+/// ```
+/// use core::num::NonZeroU32;
+///
+/// use fairlane::{FirstOf, LaneView, PassLimit, Policy, Single, Stamps, Strict};
+///
+/// let policy = FirstOf::new(PassLimit::<Single>::new(NonZeroU32::new(2).unwrap()), Strict);
+/// assert_eq!(policy.first().limit(Single), NonZeroU32::new(2));
+/// assert_eq!(*policy.second(), Strict);
+/// let view = LaneView::new(Stamps::new((), ())).with_lane(Single, 1, Some(Stamps::new((), ())), 2);
+/// assert_eq!(policy.owed(&view), Some(Single));
+/// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct FirstOf<A, B> {
   first: A,
@@ -604,6 +813,14 @@ impl<A, B> FirstOf<A, B> {
 }
 
 /// [`FirstOf`]'s stamp: one of each.
+///
+/// ```
+/// use fairlane::{Moment, Stamps};
+///
+/// let stamp = Stamps::new((), Moment::from_nanos(42));
+/// assert_eq!(stamp.first(), ());
+/// assert_eq!(stamp.second(), Moment::from_nanos(42));
+/// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Stamps<A, B> {
   first: A,
@@ -677,6 +894,18 @@ impl<L: Lane, A: Policy<L>, B: Policy<L>> Policy<L> for FirstOf<A, B> {
 ///
 /// Its `Default` is [`DEFAULT_PASS_LIMIT`] and [`DEFAULT_MAX_WAIT`] for every lane. Both numbers
 /// are live through [`first`](FirstOf::first) and [`second`](FirstOf::second).
+///
+/// ```
+/// use core::num::NonZeroU32;
+///
+/// use fairlane::{DEFAULT_MAX_WAIT, DEFAULT_PASS_LIMIT, DefaultPolicy, Single};
+///
+/// let policy = DefaultPolicy::<Single>::default();
+/// assert_eq!(policy.first().limit(Single), Some(DEFAULT_PASS_LIMIT));
+/// assert_eq!(policy.second().max_wait(Single), Some(DEFAULT_MAX_WAIT));
+/// policy.first().set_limit(Single, NonZeroU32::new(4));
+/// assert_eq!(policy.first().limit(Single), NonZeroU32::new(4));
+/// ```
 pub type DefaultPolicy<L> = FirstOf<PassLimit<L>, Elapsed<L>>;
 
 #[cfg(feature = "either")]

@@ -79,6 +79,31 @@ pub fn channel<T, L: Lane>(
 /// # Errors
 ///
 /// As [`channel`].
+///
+/// ```
+/// use core::num::{NonZeroU32, NonZeroUsize};
+///
+/// use fairlane::{LaneOptions, Options, PassLimit};
+/// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// # enum Urgency { Interactive, Batch }
+/// # impl fairlane::Lane for Urgency {
+/// #   type N = typenum::U2;
+/// #   fn index(self) -> usize { self as usize }
+/// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+/// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+/// # }
+///
+/// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(4).unwrap()));
+/// let policy = PassLimit::new(NonZeroU32::new(2).unwrap());
+/// let (tx, rx) = fairlane::channel_with::<&str, Urgency, _>(options, policy)?;
+/// for item in ["i1", "i2", "i3"] {
+///   tx.try_send(Urgency::Interactive, item)?;
+/// }
+/// tx.try_send(Urgency::Batch, "b1")?;
+/// let got: Vec<&str> = (0..4).map(|_| rx.try_recv().unwrap().unwrap().into_item()).collect();
+/// assert_eq!(got, ["i1", "i2", "b1", "i3"]);
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 pub fn channel_with<T, L: Lane, Y: Policy<L>>(
   options: Options<L>,
   policy: Y,
