@@ -33,6 +33,22 @@ use crate::{
 /// Every door takes the lane, also on a channel of one lane: `tx.send(Single, item)`. The
 /// exception is the routed doors ([`route`](Self::route) and its forms), whose message names the
 /// lane.
+///
+/// ```
+/// use core::num::NonZeroUsize;
+///
+/// use fairlane::{Ended, Single};
+///
+/// let (tx, rx) = fairlane::bounded::<&str>(NonZeroUsize::new(4).unwrap())?;
+/// let tx2 = tx.clone();
+/// tx.send_blocking(Single, "a")?;
+/// tx2.send_blocking(Single, "b")?;
+/// drop((tx, tx2));
+/// assert_eq!(rx.recv_blocking()?.into_item(), "a");
+/// assert_eq!(rx.recv_blocking()?.into_item(), "b");
+/// assert!(matches!(rx.recv_blocking(), Err(Ended { .. })));
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 pub struct Sender<T, L: Lane = Single, Y: Policy<L> = DefaultPolicy<L>> {
   shared: Arc<Shared<T, L, Y>>,
 }
@@ -76,6 +92,21 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///
   /// Dropping the future while it waits leaves its line. A grant it held passes to the next reserve
   /// in line, so no unit is lost. It loses its place: a reserve made again joins at the back.
+  ///
+  /// ```
+  /// use core::{future::Future, num::NonZeroUsize, pin::pin, task::{Context, Poll, Waker}};
+  ///
+  /// use fairlane::Single;
+  ///
+  /// let (tx, rx) = fairlane::bounded::<&str>(NonZeroUsize::MIN)?;
+  /// let reserve = pin!(tx.reserve(Single));
+  /// let Poll::Ready(Ok(permit)) = reserve.poll(&mut Context::from_waker(Waker::noop())) else {
+  ///   unreachable!("the lane has room");
+  /// };
+  /// permit.send("built-after-reserve")?;
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), "built-after-reserve");
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   #[inline]
   pub fn reserve(&self, lane: L) -> Reserve<'_, T, L, Y> {
     self.reserve_at(self.shared.resolve(lane), lane)
@@ -98,6 +129,19 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// and that is done by the time the call that gave it back returns: a receive that took items,
   /// or a permit dropped unsent. Until then this answers `Full`, even of a lane that another call
   /// has just found empty.
+  ///
+  /// ```
+  /// use core::num::NonZeroUsize;
+  ///
+  /// use fairlane::{Single, TryReserveError};
+  ///
+  /// let (tx, rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN)?;
+  /// let permit = tx.try_reserve(Single)?;
+  /// assert_eq!(tx.try_reserve(Single).unwrap_err(), TryReserveError::Full);
+  /// permit.send(7)?;
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), 7);
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   pub fn try_reserve(&self, lane: L) -> Result<Permit<'_, T, L, Y>, TryReserveError> {
     self.try_reserve_at(self.shared.resolve(lane), lane)
   }
@@ -204,6 +248,25 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// has recorded that the limit completed: the limit is never polled again, and the next poll
   /// answers as the wait, looked at first, answers: a permit where it was granted, or `Closed` once
   /// the lane is closed. Where the wait has no answer, the door answers `Timeout`.
+  ///
+  /// ```
+  /// use core::{
+  ///   future::{Future, ready},
+  ///   num::NonZeroUsize,
+  ///   pin::pin,
+  ///   task::{Context, Poll, Waker},
+  /// };
+  /// use fairlane::{ReserveTimeoutError, Single};
+  ///
+  /// let (tx, _rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN)?;
+  /// tx.try_send(Single, 1)?;
+  /// let wait = pin!(tx.reserve_until(Single, ready(())));
+  /// assert!(matches!(
+  ///   wait.poll(&mut Context::from_waker(Waker::noop())),
+  ///   Poll::Ready(Err(ReserveTimeoutError::Timeout))
+  /// ));
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   #[inline]
   pub fn reserve_until<F: Future + Unpin>(
     &self,
@@ -243,6 +306,23 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///
   /// Where std has no clock, as on `wasm32-unknown-unknown`, a nonzero timeout panics in
   /// `Instant::now`, before the door tries.
+  ///
+  /// ```
+  /// use core::{num::NonZeroUsize, time::Duration};
+  ///
+  /// use fairlane::{ReserveTimeoutError, Single};
+  ///
+  /// let (tx, rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN)?;
+  /// tx.try_send(Single, 1)?;
+  /// assert_eq!(
+  ///   tx.reserve_timeout_blocking(Single, Duration::ZERO).unwrap_err(),
+  ///   ReserveTimeoutError::Timeout
+  /// );
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), 1);
+  /// tx.reserve_timeout_blocking(Single, Duration::ZERO)?.send(2)?;
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), 2);
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   pub fn reserve_timeout_blocking(
     &self,
     lane: L,
@@ -274,6 +354,21 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// As [`reserve_timeout_blocking`](Self::reserve_timeout_blocking):
   /// [`ReserveTimeoutError::Timeout`] where the deadline is seen passed after the wait, looked at
   /// first, was not granted; and [`ReserveTimeoutError::Closed`] once the lane is closed.
+  ///
+  /// ```
+  /// use core::num::NonZeroUsize;
+  /// use std::time::Instant;
+  ///
+  /// use fairlane::{ReserveTimeoutError, Single};
+  ///
+  /// let (tx, _rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN)?;
+  /// tx.try_send(Single, 1)?;
+  /// assert_eq!(
+  ///   tx.reserve_deadline_blocking(Single, Instant::now()).unwrap_err(),
+  ///   ReserveTimeoutError::Timeout
+  /// );
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   pub fn reserve_deadline_blocking(
     &self,
     lane: L,
@@ -322,6 +417,23 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// grant it held passes to the next reserve in line. It loses its place. The drop also drops the
   /// sender the future holds, which is counted as one: where it was the channel's last sender,
   /// that closes the channel.
+  ///
+  /// ```
+  /// use core::{future::Future, num::NonZeroUsize, pin::pin, task::{Context, Poll, Waker}};
+  /// use std::thread;
+  /// use fairlane::Single;
+  ///
+  /// let (tx, rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN)?;
+  /// let reserve = pin!(tx.reserve_owned(Single));
+  /// let Poll::Ready(Ok(permit)) = reserve.poll(&mut Context::from_waker(Waker::noop())) else {
+  ///   unreachable!("the lane has room");
+  /// };
+  /// thread::scope(|s| {
+  ///   s.spawn(move || permit.send(99).unwrap());
+  /// });
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), 99);
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   #[inline]
   pub fn reserve_owned(&self, lane: L) -> ReserveOwned<T, L, Y> {
     let index = self.shared.resolve(lane);
@@ -351,6 +463,18 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// future.** To keep it in a `select!`, [`reserve`](Self::reserve) first, then send through the
   /// permit, whose [`send`](Permit::send) never waits for capacity; or give the other branch to
   /// [`send_until`](Self::send_until) as its limit, which hands the item back.
+  ///
+  /// ```
+  /// use core::{future::Future, num::NonZeroUsize, pin::pin, task::{Context, Poll, Waker}};
+  ///
+  /// use fairlane::Single;
+  ///
+  /// let (tx, rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN)?;
+  /// let sending = pin!(tx.send(Single, 42));
+  /// assert_eq!(sending.poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(Ok(())));
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), 42);
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   #[inline]
   pub fn send(&self, lane: L, item: T) -> Sending<'_, T, L, Y> {
     Sending {
@@ -369,6 +493,18 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// # Panics
   ///
   /// As [`Permit::send`].
+  ///
+  /// ```
+  /// use core::num::NonZeroUsize;
+  ///
+  /// use fairlane::{Single, TrySendError};
+  ///
+  /// let (tx, rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN)?;
+  /// tx.try_send(Single, 1)?;
+  /// assert_eq!(tx.try_send(Single, 2), Err(TrySendError::Full(2)));
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), 1);
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   pub fn try_send(&self, lane: L, item: T) -> Result<(), TrySendError<T>> {
     self.try_send_at(self.shared.resolve(lane), lane, item)
   }
@@ -392,6 +528,24 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// # Panics
   ///
   /// As [`Permit::send`].
+  ///
+  /// ```
+  /// use core::num::NonZeroUsize;
+  /// use std::thread;
+  ///
+  /// use fairlane::Single;
+  ///
+  /// let (tx, rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN)?;
+  /// thread::scope(|s| {
+  ///   s.spawn(|| {
+  ///     tx.send_blocking(Single, 1).unwrap();
+  ///     tx.send_blocking(Single, 2).unwrap();
+  ///   });
+  ///   assert_eq!(rx.recv_blocking().unwrap().into_item(), 1);
+  ///   assert_eq!(rx.recv_blocking().unwrap().into_item(), 2);
+  /// });
+  /// # Ok::<(), fairlane::Malformed>(())
+  /// ```
   pub fn send_blocking(&self, lane: L, item: T) -> Result<(), SendError<T>> {
     let index = self.shared.resolve(lane);
     match self.spin_send_at(index, lane, item) {
@@ -556,6 +710,20 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// wait's drop runs panics, the panic unwinds out of this call, and the item goes with it. Where
   /// std has no clock, as on `wasm32-unknown-unknown`, a nonzero timeout panics in
   /// `Instant::now`, before the door tries, and the item goes with the unwind.
+  ///
+  /// ```
+  /// use core::{num::NonZeroUsize, time::Duration};
+  ///
+  /// use fairlane::{SendTimeoutError, Single};
+  ///
+  /// let (tx, _rx) = fairlane::bounded::<&str>(NonZeroUsize::MIN)?;
+  /// tx.try_send(Single, "first")?;
+  /// assert_eq!(
+  ///   tx.send_timeout_blocking(Single, "drop", Duration::ZERO),
+  ///   Err(SendTimeoutError::Timeout("drop"))
+  /// );
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   pub fn send_timeout_blocking(
     &self,
     lane: L,
@@ -674,6 +842,21 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// delays that wake, and does not lose it. A waiter woken by one lane's close may find a later
   /// lane still open until this call completes. Their wakers must keep the crate's contract
   /// ("Wakers, policies and items").
+  ///
+  /// ```
+  /// use core::num::NonZeroUsize;
+  ///
+  /// use fairlane::Single;
+  ///
+  /// let (tx, rx) = fairlane::bounded::<u32>(NonZeroUsize::new(2).unwrap())?;
+  /// tx.try_send(Single, 1)?;
+  /// assert!(tx.close());
+  /// assert!(!tx.close());
+  /// assert!(tx.is_closed());
+  /// assert!(tx.try_send(Single, 2).is_err());
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), 1);
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   #[inline]
   pub fn close(&self) -> bool {
     self.shared.close()
@@ -690,6 +873,18 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// # Cancel safety
   ///
   /// Dropping the future while it waits leaves its line. It held nothing else.
+  ///
+  /// ```
+  /// use core::{future::Future, num::NonZeroUsize, pin::pin, task::{Context, Poll, Waker}};
+  ///
+  /// let (tx, rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN)?;
+  /// let mut cx = Context::from_waker(Waker::noop());
+  /// let mut closed = pin!(tx.closed());
+  /// assert_eq!(closed.as_mut().poll(&mut cx), Poll::Pending);
+  /// rx.close();
+  /// assert_eq!(closed.as_mut().poll(&mut cx), Poll::Ready(()));
+  /// # Ok::<(), fairlane::Malformed>(())
+  /// ```
   #[inline]
   pub fn closed(&self) -> WhenClosed<'_, T, L, Y> {
     WhenClosed {
@@ -700,12 +895,36 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   }
 
   /// The channel's policy. Its numbers are live: the next choice reads them.
+  ///
+  /// ```
+  /// use core::num::{NonZeroU32, NonZeroUsize};
+  ///
+  /// use fairlane::Single;
+  ///
+  /// let (tx, _rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN)?;
+  /// tx.policy().first().set_limit(Single, NonZeroU32::new(3));
+  /// assert_eq!(tx.policy().first().limit(Single), NonZeroU32::new(3));
+  /// # Ok::<(), fairlane::Malformed>(())
+  /// ```
   #[inline]
   pub fn policy(&self) -> &Y {
     self.shared.policy()
   }
 
   /// A reading of the channel's queues.
+  ///
+  /// ```
+  /// use core::num::NonZeroUsize;
+  ///
+  /// use fairlane::Single;
+  ///
+  /// let (tx, _rx) = fairlane::bounded::<u32>(NonZeroUsize::new(4).unwrap())?;
+  /// tx.try_send(Single, 1)?;
+  /// let snap = tx.snapshot();
+  /// assert_eq!(snap.queued(Single), 1);
+  /// assert_eq!(snap.remaining(Single), 3);
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   #[inline]
   pub fn snapshot(&self) -> Snapshot<L> {
     self.shared.snapshot()
@@ -729,6 +948,18 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// have been cloned or dropped. Never decide liveness by a count:
   /// [`is_closed`](Self::is_closed), [`closed`](Self::closed) and a send's answer are the doors for
   /// that.
+  ///
+  /// ```
+  /// use core::num::NonZeroUsize;
+  ///
+  /// let (tx, rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN)?;
+  /// let tx2 = tx.clone();
+  /// let rx2 = rx.clone();
+  /// assert_eq!((tx.sender_count(), tx.receiver_count()), (2, 2));
+  /// drop((tx2, rx2));
+  /// assert_eq!((tx.sender_count(), tx.receiver_count()), (1, 1));
+  /// # Ok::<(), fairlane::Malformed>(())
+  /// ```
   #[inline]
   pub fn sender_count(&self) -> usize {
     self.shared.sender_count()
@@ -743,6 +974,16 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
 
   /// Whether `other` is a sender of the same channel: an identity, true for as long as both
   /// live. Two channels made from equal options are not the same channel.
+  ///
+  /// ```
+  /// use core::num::NonZeroUsize;
+  ///
+  /// let (tx, _rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN)?;
+  /// let (other, _other_rx) = fairlane::bounded::<u32>(NonZeroUsize::MIN)?;
+  /// assert!(tx.same_channel(&tx.clone()));
+  /// assert!(!tx.same_channel(&other));
+  /// # Ok::<(), fairlane::Malformed>(())
+  /// ```
   #[inline]
   pub fn same_channel(&self, other: &Self) -> bool {
     Arc::ptr_eq(&self.shared, &other.shared)
@@ -756,24 +997,22 @@ impl<T, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// On a channel of routed messages, the sink uses `lane` as it is: the message's own lane is not
   /// read. [`into_routed_sink`](Self::into_routed_sink) reads it.
   ///
-  /// ```no_run
-  /// use core::{future::poll_fn, pin::Pin};
-  ///
+  /// ```
+  /// use core::{num::NonZeroUsize, pin::Pin, task::{Context, Poll, Waker}};
   /// use fairlane::Single;
   /// use futures_sink::Sink;
   ///
-  /// async fn feed(tx: fairlane::Sender<u64>, items: Vec<u64>) {
-  ///   let mut sink = tx.into_sink(Single);
-  ///   for item in items {
-  ///     if poll_fn(|cx| Pin::new(&mut sink).poll_ready(cx)).await.is_err() {
-  ///       return;
-  ///     }
-  ///     if Pin::new(&mut sink).start_send(item).is_err() {
-  ///       return;
-  ///     }
-  ///   }
-  ///   let _ = poll_fn(|cx| Pin::new(&mut sink).poll_close(cx)).await;
+  /// let (tx, rx) = fairlane::bounded::<u64>(NonZeroUsize::new(2).unwrap())?;
+  /// let mut sink = tx.into_sink(Single);
+  /// let mut cx = Context::from_waker(Waker::noop());
+  /// for item in [10, 20] {
+  ///   assert_eq!(Pin::new(&mut sink).poll_ready(&mut cx), Poll::Ready(Ok(())));
+  ///   Pin::new(&mut sink).start_send(item)?;
   /// }
+  /// assert_eq!(Pin::new(&mut sink).poll_close(&mut cx), Poll::Ready(Ok(())));
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), 10);
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), 20);
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
   /// ```
   #[cfg(feature = "futures-sink")]
   #[cfg_attr(docsrs, doc(cfg(feature = "futures-sink")))]
@@ -790,41 +1029,35 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// grant and the commit all go to that lane.
   ///
   /// ```
-  /// # #[cfg(feature = "derive")] {
-  /// use fairlane::{Lane, Routed, Sender};
-  ///
-  /// #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Lane)]
-  /// enum Urgency {
-  ///   Interactive,
-  ///   Batch,
-  /// }
-  ///
-  /// enum Job {
-  ///   Query(u32),
-  ///   Rows(Vec<u8>),
-  /// }
-  ///
-  /// impl Routed for Job {
-  ///   type Lane = Urgency;
-  ///
-  ///   fn lane(&self) -> Urgency {
-  ///     match self {
-  ///       Self::Query(_) => Urgency::Interactive,
-  ///       Self::Rows(_) => Urgency::Batch,
-  ///     }
-  ///   }
-  /// }
-  ///
-  /// async fn produce(tx: Sender<Job, Urgency>) {
-  ///   for query in 0..8 {
-  ///     // Waits for room in `Interactive`, the lane a query names.
-  ///     if tx.route(Job::Query(query)).await.is_err() {
-  ///       return;
-  ///     }
-  ///   }
-  ///   let _ = tx.route(Job::Rows(vec![1, 2, 3])).await;
-  /// }
+  /// use core::{future::Future, num::NonZeroUsize, pin::pin, task::{Context, Poll, Waker}};
+  /// use fairlane::{LaneOptions, Options};
+  /// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+  /// # enum Urgency { Interactive, Batch }
+  /// # impl fairlane::Lane for Urgency {
+  /// #   type N = typenum::U2;
+  /// #   fn index(self) -> usize { self as usize }
+  /// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+  /// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
   /// # }
+  /// # #[derive(Debug, PartialEq)]
+  /// # enum Job { Query(u32), Bulk(u32) }
+  /// # impl fairlane::Routed for Job {
+  /// #   type Lane = Urgency;
+  /// #   fn lane(&self) -> Urgency {
+  /// #     match self { Self::Query(_) => Urgency::Interactive, Self::Bulk(_) => Urgency::Batch }
+  /// #   }
+  /// # }
+  ///
+  /// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(4).unwrap()));
+  /// let (tx, rx) = fairlane::channel::<Job, Urgency>(options)?;
+  /// let mut cx = Context::from_waker(Waker::noop());
+  /// let s1 = pin!(tx.route(Job::Bulk(1)));
+  /// assert_eq!(s1.poll(&mut cx), Poll::Ready(Ok(())));
+  /// let s2 = pin!(tx.route(Job::Query(2)));
+  /// assert_eq!(s2.poll(&mut cx), Poll::Ready(Ok(())));
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), Job::Query(2));
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), Job::Bulk(1));
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
   /// ```
   ///
   /// The routed doors exist where the item names lanes of the channel's own type. A channel of
@@ -902,6 +1135,34 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   ///
   /// Where `msg`'s [`lane`](Routed::lane) panics, the panic unwinds out of this call before any
   /// room is taken, and the message goes with it. Otherwise as [`try_send`](Self::try_send).
+  ///
+  /// ```
+  /// use core::num::NonZeroUsize;
+  /// use fairlane::{LaneOptions, Options, TrySendError};
+  /// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+  /// # enum Urgency { Interactive, Batch }
+  /// # impl fairlane::Lane for Urgency {
+  /// #   type N = typenum::U2;
+  /// #   fn index(self) -> usize { self as usize }
+  /// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+  /// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+  /// # }
+  /// # #[derive(Debug, PartialEq)]
+  /// # enum Job { Query(u32), Bulk(u32) }
+  /// # impl fairlane::Routed for Job {
+  /// #   type Lane = Urgency;
+  /// #   fn lane(&self) -> Urgency {
+  /// #     match self { Self::Query(_) => Urgency::Interactive, Self::Bulk(_) => Urgency::Batch }
+  /// #   }
+  /// # }
+  ///
+  /// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
+  /// let (tx, _rx) = fairlane::channel::<Job, Urgency>(options)?;
+  /// tx.try_route(Job::Query(1))?;
+  /// assert_eq!(tx.try_route(Job::Query(2)), Err(TrySendError::Full(Job::Query(2))));
+  /// tx.try_route(Job::Bulk(3))?;
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   pub fn try_route(&self, msg: T) -> Result<(), TrySendError<T>> {
     let lane = <T as Routed>::lane(&msg);
     self.try_send(lane, msg)
@@ -916,6 +1177,35 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// Where `msg`'s [`lane`](Routed::lane) panics, the panic unwinds out of this call before any
   /// room is taken, and the message goes with it. Otherwise as
   /// [`send_blocking`](Self::send_blocking).
+  ///
+  /// ```
+  /// use core::num::NonZeroUsize;
+  /// use fairlane::{LaneOptions, Options};
+  /// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+  /// # enum Urgency { Interactive, Batch }
+  /// # impl fairlane::Lane for Urgency {
+  /// #   type N = typenum::U2;
+  /// #   fn index(self) -> usize { self as usize }
+  /// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+  /// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+  /// # }
+  /// # #[derive(Debug, PartialEq)]
+  /// # enum Job { Query(u32), Bulk(u32) }
+  /// # impl fairlane::Routed for Job {
+  /// #   type Lane = Urgency;
+  /// #   fn lane(&self) -> Urgency {
+  /// #     match self { Self::Query(_) => Urgency::Interactive, Self::Bulk(_) => Urgency::Batch }
+  /// #   }
+  /// # }
+  ///
+  /// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(4).unwrap()));
+  /// let (tx, rx) = fairlane::channel::<Job, Urgency>(options)?;
+  /// tx.route_blocking(Job::Bulk(1))?;
+  /// tx.route_blocking(Job::Query(2))?;
+  /// assert_eq!(rx.recv_blocking()?.into_item(), Job::Query(2));
+  /// assert_eq!(rx.recv_blocking()?.into_item(), Job::Bulk(1));
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   pub fn route_blocking(&self, msg: T) -> Result<(), SendError<T>> {
     let lane = <T as Routed>::lane(&msg);
     self.send_blocking(lane, msg)
@@ -963,6 +1253,37 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// Where `msg`'s [`lane`](Routed::lane) panics, the panic unwinds out of this call before any
   /// room is taken, and the message goes with it. Otherwise as
   /// [`send_until`](Self::send_until).
+  ///
+  /// ```
+  /// use core::{
+  ///   future::{Future, ready}, num::NonZeroUsize, pin::pin, task::{Context, Poll, Waker},
+  /// };
+  /// use fairlane::{LaneOptions, Options, SendTimeoutError};
+  /// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+  /// # enum Urgency { Interactive, Batch }
+  /// # impl fairlane::Lane for Urgency {
+  /// #   type N = typenum::U2;
+  /// #   fn index(self) -> usize { self as usize }
+  /// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+  /// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+  /// # }
+  /// # #[derive(Debug, PartialEq)]
+  /// # struct Msg(Urgency, u32);
+  /// # impl fairlane::Routed for Msg {
+  /// #   type Lane = Urgency;
+  /// #   fn lane(&self) -> Urgency { self.0 }
+  /// # }
+  ///
+  /// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
+  /// let (tx, _rx) = fairlane::channel::<Msg, Urgency>(options)?;
+  /// tx.try_route(Msg(Urgency::Interactive, 1))?;
+  /// let wait = pin!(tx.route_until(Msg(Urgency::Interactive, 2), ready(())));
+  /// assert_eq!(
+  ///   wait.poll(&mut Context::from_waker(Waker::noop())),
+  ///   Poll::Ready(Err(SendTimeoutError::Timeout(Msg(Urgency::Interactive, 2))))
+  /// );
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   #[inline]
   pub fn route_until<F: Future + Unpin>(&self, msg: T, limit: F) -> SendingUntil<'_, T, L, Y, F> {
     let lane = <T as Routed>::lane(&msg);
@@ -987,6 +1308,34 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// Where `msg`'s [`lane`](Routed::lane) panics, the panic unwinds out of this call before any
   /// room is taken, and the message goes with it. Otherwise as
   /// [`send_timeout_blocking`](Self::send_timeout_blocking).
+  ///
+  /// ```
+  /// use core::{num::NonZeroUsize, time::Duration};
+  /// use fairlane::{LaneOptions, Options, SendTimeoutError};
+  /// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+  /// # enum Urgency { Interactive, Batch }
+  /// # impl fairlane::Lane for Urgency {
+  /// #   type N = typenum::U2;
+  /// #   fn index(self) -> usize { self as usize }
+  /// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+  /// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+  /// # }
+  /// # #[derive(Debug, PartialEq)]
+  /// # struct Msg(Urgency, u32);
+  /// # impl fairlane::Routed for Msg {
+  /// #   type Lane = Urgency;
+  /// #   fn lane(&self) -> Urgency { self.0 }
+  /// # }
+  ///
+  /// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
+  /// let (tx, _rx) = fairlane::channel::<Msg, Urgency>(options)?;
+  /// tx.try_route(Msg(Urgency::Interactive, 1))?;
+  /// assert_eq!(
+  ///   tx.route_timeout_blocking(Msg(Urgency::Interactive, 2), Duration::ZERO),
+  ///   Err(SendTimeoutError::Timeout(Msg(Urgency::Interactive, 2)))
+  /// );
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   pub fn route_timeout_blocking(
     &self,
     msg: T,
@@ -1016,6 +1365,35 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// Where `msg`'s [`lane`](Routed::lane) panics, the panic unwinds out of this call before any
   /// room is taken, and the message goes with it. Otherwise as
   /// [`send_deadline_blocking`](Self::send_deadline_blocking).
+  ///
+  /// ```
+  /// use core::num::NonZeroUsize;
+  /// use std::time::Instant;
+  /// use fairlane::{LaneOptions, Options, SendTimeoutError};
+  /// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+  /// # enum Urgency { Interactive, Batch }
+  /// # impl fairlane::Lane for Urgency {
+  /// #   type N = typenum::U2;
+  /// #   fn index(self) -> usize { self as usize }
+  /// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+  /// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+  /// # }
+  /// # #[derive(Debug, PartialEq)]
+  /// # struct Msg(Urgency, u32);
+  /// # impl fairlane::Routed for Msg {
+  /// #   type Lane = Urgency;
+  /// #   fn lane(&self) -> Urgency { self.0 }
+  /// # }
+  ///
+  /// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::MIN));
+  /// let (tx, _rx) = fairlane::channel::<Msg, Urgency>(options)?;
+  /// tx.try_route(Msg(Urgency::Interactive, 1))?;
+  /// assert_eq!(
+  ///   tx.route_deadline_blocking(Msg(Urgency::Interactive, 2), Instant::now()),
+  ///   Err(SendTimeoutError::Timeout(Msg(Urgency::Interactive, 2)))
+  /// );
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   pub fn route_deadline_blocking(
     &self,
     msg: T,
@@ -1028,6 +1406,39 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> Sender<T, L, Y> {
   /// [`RoutedSink`](crate::sink::RoutedSink), whose `start_send` reads each message's lane once
   /// and sends it there, holding one message at most while its lane has no room. The sink owns
   /// the sender, and gives it back by reference, [`get_ref`](crate::sink::RoutedSink::get_ref).
+  ///
+  /// ```
+  /// use core::{num::NonZeroUsize, pin::Pin, task::{Context, Poll, Waker}};
+  /// use fairlane::{LaneOptions, Options};
+  /// use futures_sink::Sink;
+  /// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+  /// # enum Urgency { Interactive, Batch }
+  /// # impl fairlane::Lane for Urgency {
+  /// #   type N = typenum::U2;
+  /// #   fn index(self) -> usize { self as usize }
+  /// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+  /// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+  /// # }
+  /// # #[derive(Debug, PartialEq)]
+  /// # struct Msg(Urgency, u32);
+  /// # impl fairlane::Routed for Msg {
+  /// #   type Lane = Urgency;
+  /// #   fn lane(&self) -> Urgency { self.0 }
+  /// # }
+  ///
+  /// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(2).unwrap()));
+  /// let (tx, rx) = fairlane::channel::<Msg, Urgency>(options)?;
+  /// let mut sink = tx.into_routed_sink();
+  /// let mut cx = Context::from_waker(Waker::noop());
+  /// for msg in [Msg(Urgency::Batch, 1), Msg(Urgency::Interactive, 2)] {
+  ///   assert_eq!(Pin::new(&mut sink).poll_ready(&mut cx), Poll::Ready(Ok(())));
+  ///   Pin::new(&mut sink).start_send(msg)?;
+  /// }
+  /// assert_eq!(Pin::new(&mut sink).poll_close(&mut cx), Poll::Ready(Ok(())));
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), Msg(Urgency::Interactive, 2));
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), Msg(Urgency::Batch, 1));
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   #[cfg(feature = "futures-sink")]
   #[cfg_attr(docsrs, doc(cfg(feature = "futures-sink")))]
   #[inline]
