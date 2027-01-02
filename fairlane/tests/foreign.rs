@@ -486,9 +486,9 @@ fn panicking_receiver_waker_in_permit_send_keeps_item_and_counts() {
   assert!(poll_once(&mut waiting, &panicking_waker).is_pending());
 
   let permit = tx.try_reserve(Single).unwrap();
-  armed.store(true, Ordering::SeqCst);
+  armed.0.store(true, Ordering::SeqCst);
   let unwound = catch_unwind(AssertUnwindSafe(move || permit.send(55)));
-  armed.store(false, Ordering::SeqCst);
+  armed.0.store(false, Ordering::SeqCst);
   assert!(unwound.is_err(), "waker panic must propagate out of send");
 
   let snap = tx.snapshot();
@@ -644,7 +644,7 @@ fn concurrent_timed_send_and_recv_retries_preserve_fifo() {
   assert_eq!(received, expected);
 
   let producers = 4_usize;
-  let per_producer = if cfg!(miri) { 4 } else { 40 };
+  let per_producer: usize = if cfg!(miri) { 4 } else { 40 };
   let (tx, rx) = bounded::<usize>(cap(3)).unwrap();
   let got = thread::scope(|scope| {
     for p in 0..producers {
