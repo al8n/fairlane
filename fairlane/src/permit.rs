@@ -14,6 +14,22 @@ use crate::{
 /// waits for capacity.
 ///
 /// Dropping it unsent gives the room back, to the lane's oldest waiting reserve first.
+///
+/// ```
+/// use core::num::NonZeroUsize;
+///
+/// use fairlane::Single;
+///
+/// let (tx, rx) = fairlane::bounded::<&str>(NonZeroUsize::MIN)?;
+/// let permit = tx.try_reserve(Single)?;
+/// assert_eq!(permit.lane(), Single);
+/// assert_eq!(tx.snapshot().remaining(Single), 0);
+/// drop(permit);
+/// assert_eq!(tx.snapshot().remaining(Single), 1);
+/// tx.try_reserve(Single)?.send("ready")?;
+/// assert_eq!(rx.try_recv()?.unwrap().into_item(), "ready");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[must_use = "dropping a permit gives its room back unused"]
 pub struct Permit<'a, T, L: Lane, Y: Policy<L>> {
   shared: &'a Shared<T, L, Y>,
@@ -228,6 +244,24 @@ impl<T, L: Lane, Y: Policy<L>> fmt::Debug for Permit<'_, T, L, Y> {
 
 /// Room held in one lane, owning its channel: it holds a [`Sender`], so while it is out the
 /// channel stays open even where every other sender is gone.
+///
+/// ```
+/// use core::{future::Future, num::NonZeroUsize, pin::pin, task::{Context, Poll, Waker}};
+/// use fairlane::Single;
+///
+/// let (tx, rx) = fairlane::bounded::<&str>(NonZeroUsize::MIN)?;
+/// let reserve = pin!(tx.reserve_owned(Single));
+/// let Poll::Ready(Ok(permit)) = reserve.poll(&mut Context::from_waker(Waker::noop())) else {
+///   unreachable!("the lane has room");
+/// };
+/// drop(tx);
+/// assert_eq!(permit.lane(), Single);
+/// assert!(!rx.is_closed());
+/// permit.send("last")?;
+/// assert!(rx.is_closed());
+/// assert_eq!(rx.try_recv()?.unwrap().into_item(), "last");
+/// # Ok::<(), Box<dyn core::error::Error>>(())
+/// ```
 #[must_use = "dropping a permit gives its room back unused"]
 pub struct OwnedPermit<T, L: Lane, Y: Policy<L>> {
   /// `None` once sent.
@@ -281,6 +315,36 @@ impl<T: Routed<Lane = L>, L: Lane, Y: Policy<L>> OwnedPermit<T, L, Y> {
   /// # Panics
   ///
   /// As [`Permit::route`].
+  ///
+  /// ```
+  /// use core::{future::Future, num::NonZeroUsize, pin::pin, task::{Context, Poll, Waker}};
+  /// use fairlane::{LaneOptions, Options, RouteError};
+  /// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+  /// # enum Urgency { Interactive, Batch }
+  /// # impl fairlane::Lane for Urgency {
+  /// #   type N = typenum::U2;
+  /// #   fn index(self) -> usize { self as usize }
+  /// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+  /// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+  /// # }
+  /// # #[derive(Debug, PartialEq)]
+  /// # struct Msg(Urgency, u32);
+  /// # impl fairlane::Routed for Msg {
+  /// #   type Lane = Urgency;
+  /// #   fn lane(&self) -> Urgency { self.0 }
+  /// # }
+  /// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(2).unwrap()));
+  /// let (tx, rx) = fairlane::channel::<Msg, Urgency>(options)?;
+  /// let mut cx = Context::from_waker(Waker::noop());
+  /// let r1 = pin!(tx.reserve_owned(Urgency::Interactive));
+  /// let Poll::Ready(Ok(p1)) = r1.poll(&mut cx) else { unreachable!() };
+  /// assert_eq!(p1.route(Msg(Urgency::Batch, 1)), Err(RouteError::WrongLane(Msg(Urgency::Batch, 1))));
+  /// let r2 = pin!(tx.reserve_owned(Urgency::Interactive));
+  /// let Poll::Ready(Ok(p2)) = r2.poll(&mut cx) else { unreachable!() };
+  /// p2.route(Msg(Urgency::Interactive, 2))?;
+  /// assert_eq!(rx.try_recv()?.unwrap().into_item(), Msg(Urgency::Interactive, 2));
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   pub fn route(mut self, msg: T) -> Result<(), RouteError<T>> {
     match self.sender.take() {
       Some(sender) => Permit::new(sender.shared(), self.index, self.lane).route(msg),

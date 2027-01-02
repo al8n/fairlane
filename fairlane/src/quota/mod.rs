@@ -47,6 +47,30 @@ impl<L: Lane> Quota<L> {
   /// # Panics
   ///
   /// Only for a hand-written [`Lane`] whose `index` is not below `N`.
+  ///
+  /// ```
+  /// use core::num::NonZeroUsize;
+  ///
+  /// use fairlane::{LaneOptions, Options, Quota};
+  /// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+  /// # enum Urgency { Interactive, Batch }
+  /// # impl fairlane::Lane for Urgency {
+  /// #   type N = typenum::U2;
+  /// #   fn index(self) -> usize { self as usize }
+  /// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+  /// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+  /// # }
+  ///
+  /// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(4).unwrap()));
+  /// let (tx, rx) = fairlane::channel::<&str, Urgency>(options)?;
+  /// tx.try_send(Urgency::Batch, "b1")?;
+  /// tx.try_send(Urgency::Batch, "b2")?;
+  /// let quota = Quota::up_to(8).limit_with(Urgency::Batch, 1);
+  /// let mut batch = Vec::new();
+  /// assert_eq!(rx.try_recv_many(&mut batch, quota)?, 1);
+  /// assert_eq!(batch[0].item(), &"b1");
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   #[must_use]
   #[inline]
   pub fn limit_with(mut self, lane: L, n: usize) -> Self {
@@ -56,6 +80,31 @@ impl<L: Lane> Quota<L> {
 
   /// The same quota, admitting only the lanes in `range`, by their order: `..=Urgency::Interactive`
   /// admits the interactive lane and every lane before it. It replaces any earlier range.
+  ///
+  /// ```
+  /// use core::num::NonZeroUsize;
+  ///
+  /// use fairlane::{LaneOptions, Options, Quota};
+  /// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+  /// # enum Urgency { Interactive, Batch }
+  /// # impl fairlane::Lane for Urgency {
+  /// #   type N = typenum::U2;
+  /// #   fn index(self) -> usize { self as usize }
+  /// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+  /// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+  /// # }
+  ///
+  /// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(4).unwrap()));
+  /// let (tx, rx) = fairlane::channel::<&str, Urgency>(options)?;
+  /// tx.try_send(Urgency::Interactive, "now")?;
+  /// tx.try_send(Urgency::Batch, "later")?;
+  /// let mut batch = Vec::new();
+  /// let quota = Quota::up_to(8).lanes(..=Urgency::Interactive);
+  /// assert_eq!(rx.try_recv_many(&mut batch, quota)?, 1);
+  /// assert_eq!(batch[0].item(), &"now");
+  /// assert_eq!(rx.snapshot().queued(Urgency::Batch), 1);
+  /// # Ok::<(), Box<dyn core::error::Error>>(())
+  /// ```
   #[must_use]
   pub fn lanes(mut self, range: impl RangeBounds<L>) -> Self {
     self.start = match range.start_bound() {

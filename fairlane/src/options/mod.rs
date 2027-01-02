@@ -6,6 +6,19 @@ use crate::{
 };
 
 /// One lane's options.
+///
+/// ```
+/// use core::num::NonZeroUsize;
+///
+/// use fairlane::LaneOptions;
+///
+/// let plain = LaneOptions::new(NonZeroUsize::new(16).unwrap());
+/// assert_eq!(plain.capacity().get(), 16);
+/// assert_eq!(plain.express(), None);
+///
+/// let express = plain.with_express(true);
+/// assert_eq!(express.express(), Some(true));
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LaneOptions {
   capacity: NonZeroUsize,
@@ -51,6 +64,27 @@ impl LaneOptions {
 ///
 /// It has no `Default`, because a capacity is a required decision. [`from_fn`](Self::from_fn) is
 /// the one constructor, so a lane cannot silently take another lane's numbers.
+///
+/// ```
+/// use core::num::NonZeroUsize;
+///
+/// use fairlane::{LaneOptions, Options};
+/// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// # enum Urgency { Interactive, Batch }
+/// # impl fairlane::Lane for Urgency {
+/// #   type N = typenum::U2;
+/// #   fn index(self) -> usize { self as usize }
+/// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+/// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+/// # }
+///
+/// let options = Options::from_fn(|_| LaneOptions::new(NonZeroUsize::new(8).unwrap()))
+///   .with_lane(Urgency::Interactive, LaneOptions::new(NonZeroUsize::new(32).unwrap()));
+/// assert_eq!(options.lane(Urgency::Interactive).capacity().get(), 32);
+/// assert_eq!(options.lane(Urgency::Batch).capacity().get(), 8);
+/// let (_tx, _rx) = fairlane::channel::<u32, Urgency>(options)?;
+/// # Ok::<(), fairlane::Malformed>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options<L: Lane> {
   lanes: PerLane<LaneOptions, L>,
@@ -162,6 +196,26 @@ pub(crate) const MAX_CAPACITY: usize = if usize::BITS < 64 {
 
 /// Options no channel can be made from, refused by name. Each payload is the index of the first
 /// lane at fault.
+///
+/// ```
+/// use core::num::NonZeroUsize;
+///
+/// use fairlane::{LaneOptions, Malformed, Options};
+/// # #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// # enum Urgency { Interactive, Batch }
+/// # impl fairlane::Lane for Urgency {
+/// #   type N = typenum::U2;
+/// #   fn index(self) -> usize { self as usize }
+/// #   fn from_index(i: usize) -> Option<Self> { [Self::Interactive, Self::Batch].get(i).copied() }
+/// #   fn as_str(self) -> &'static str { match self { Self::Interactive => "interactive", Self::Batch => "batch" } }
+/// # }
+///
+/// let options = Options::from_fn(|lane| match lane {
+///   Urgency::Interactive => LaneOptions::new(NonZeroUsize::MIN),
+///   Urgency::Batch => LaneOptions::new(NonZeroUsize::MIN).with_express(true),
+/// });
+/// assert_eq!(fairlane::channel::<u32, Urgency>(options).unwrap_err(), Malformed::ExpressBehind(1));
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Malformed {
